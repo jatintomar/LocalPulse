@@ -28,38 +28,102 @@ object NetworkUtils {
         }.ifBlank { "Android" }
     }
 
+    data class LanInterfaceInfo(
+        val networkInterface: NetworkInterface,
+        val name: String,
+        val ipAddress: String,
+        val broadcastAddress: String?,
+        val prefixLength: Int,
+        val isHotspot: Boolean,
+        val priority: Int
+    )
+
+    private val excludedPrefixes = listOf(
+        "rmnet", "v4-rmnet", "ccmni", "pdp", "tun", "tap", "ppp", "dummy", "lo", "ipsec", "sit"
+    )
+
     /**
-     * Returns all non-loopback site-local IPv4 addresses sorted with Wi-Fi (wlan*) first.
+     * Enumerates active LAN and Android Mobile Hotspot IPv4 interfaces (Wi-Fi, SoftAP/Hotspot,
+     * USB tethering, Ethernet) while excluding cellular data & VPN interfaces so multicast,
+     * subnet broadcast, and HTTP subnet discovery always target the real local network.
      */
-    fun getLocalIpv4Addresses(): List<String> {
-        val candidates = mutableListOf<Pair<Int, String>>()
+    fun getActiveLanInterfaces(): List<LanInterfaceInfo> {
+        val result = mutableListOf<LanInterfaceInfo>()
         runCatching {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
             while (interfaces.hasMoreElements()) {
                 val iface = interfaces.nextElement()
                 if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
                 val name = iface.name.lowercase(Locale.US)
+                if (excludedPrefixes.any { name.startsWith(it) }) continue
+
+                val isHotspot = name.startsWith("ap") ||
+                    name.startsWith("swlan") ||
+                    name.startsWith("softap") ||
+                    name.startsWith("tether") ||
+                    name.startsWith("rndis") ||
+                    name == "wlan1" ||
+                    name == "wlan2"
+
                 val priority = when {
-                    name.startsWith("wlan") || name.startsWith("wifi") -> 0
-                    name.startsWith("ap") || name.startsWith("swlan") -> 1
+                    isHotspot -> 0
+                    name.startsWith("wlan") || name.startsWith("wifi") -> 1
                     name.startsWith("eth") || name.startsWith("en") -> 2
-                    name.startsWith("tun") || name.startsWith("rmnet") -> 4
                     else -> 3
                 }
-                val addrs = iface.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
+
+                for (ifaceAddr in iface.interfaceAddresses) {
+                    val addr = ifaceAddr.address
                     if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
-                        val host = addr.hostAddress ?: continue
-                        candidates.add(priority to host)
+                        val ip = addr.hostAddress ?: continue
+                        val prefix = ifaceAddr.networkPrefixLength.toInt().coerceIn(8, 30)
+                        val broadcast = ifaceAddr.broadcast?.hostAddress
+                            ?: computeDirectedBroadcast(ip, prefix)
+                        result.add(
+                            LanInterfaceInfo(
+                                networkInterface = iface,
+                                name = iface.name,
+                                ipAddress = ip,
+                                broadcastAddress = broadcast,
+                                prefixLength = prefix,
+                                isHotspot = isHotspot || isTypicalHotspotIp(ip),
+                                priority = if (isTypicalHotspotIp(ip)) 0 else priority
+                            )
+                        )
                     }
                 }
             }
         }
-        return candidates
-            .sortedBy { it.first }
-            .map { it.second }
-            .distinct()
+        return result
+            .sortedBy { it.priority }
+            .distinctBy { it.ipAddress }
+    }
+
+    private fun isTypicalHotspotIp(ip: String): Boolean {
+        return ip.startsWith("192.168.43.") ||
+            ip.startsWith("192.168.49.") ||
+            ip.startsWith("192.168.137.") ||
+            ip.startsWith("172.20.10.")
+    }
+
+    private fun computeDirectedBroadcast(ip: String, prefixLength: Int): String? {
+        val parts = ip.split('.')
+        if (parts.size != 4) return null
+        val octets = parts.map { it.toIntOrNull() ?: return null }
+        if (prefixLength == 24) {
+            return "${octets[0]}.${octets[1]}.${octets[2]}.255"
+        }
+        val ipInt = (octets[0] shl 24) or (octets[1] shl 16) or (octets[2] shl 8) or octets[3]
+        val mask = if (prefixLength == 0) 0 else (-1 shl (32 - prefixLength))
+        val bcast = ipInt or mask.inv()
+        return "${(bcast ushr 24) and 0xFF}.${(bcast ushr 16) and 0xFF}.${(bcast ushr 8) and 0xFF}.${bcast and 0xFF}"
+    }
+
+    /**
+     * Returns all active Wi-Fi / Hotspot / LAN IPv4 addresses sorted with Hotspot & Wi-Fi first.
+     */
+    fun getLocalIpv4Addresses(): List<String> {
+        return getActiveLanInterfaces().map { it.ipAddress }
     }
 
     fun getPrimaryLocalIp(): String {
