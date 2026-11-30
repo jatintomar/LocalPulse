@@ -1,0 +1,282 @@
+package com.example.model
+
+import com.squareup.moshi.JsonClass
+
+enum class ThemeMode {
+    SYSTEM, LIGHT, DARK
+}
+
+enum class TransferDirection {
+    SEND, RECEIVE
+}
+
+enum class FileTransferStatus {
+    QUEUED,
+    HASHING,
+    TRANSFERRING,
+    PAUSED,
+    RETRYING,
+    FINALIZING,
+    COMPLETED,
+    SKIPPED_COMPLETED,
+    FAILED,
+    CANCELLED
+}
+
+enum class SessionStatus {
+    PREPARING,
+    WAITING_APPROVAL,
+    ACTIVE,
+    PAUSED,
+    RETRYING,
+    COMPLETED,
+    FAILED,
+    CANCELLED
+}
+
+/**
+ * LocalSend v2 compatible device announcement / info payload.
+ */
+@JsonClass(generateAdapter = true)
+data class DeviceInfoDto(
+    val alias: String,
+    val version: String = "2.1",
+    val deviceModel: String? = null,
+    val deviceType: String = "mobile",
+    val fingerprint: String,
+    val port: Int = 53317,
+    val protocol: String = "http",
+    val download: Boolean = false,
+    val announce: Boolean? = null,
+    val resumableV1: Boolean = true
+)
+
+/**
+ * LocalSend v2 compatible file descriptor with folder relativePath & resume support.
+ */
+@JsonClass(generateAdapter = true)
+data class FileMetaDto(
+    val id: String,
+    val fileName: String,
+    val size: Long,
+    val fileType: String = "application/octet-stream",
+    val sha256: String? = null,
+    val preview: String? = null,
+    val relativePath: String? = null,
+    val lastModified: Long? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class PrepareUploadRequestDto(
+    val info: DeviceInfoDto,
+    val files: Map<String, FileMetaDto>,
+    val sessionId: String? = null
+)
+
+/**
+ * LocalSend v2 response extended with optional byte-level & folder-level resume maps.
+ * Fully backward-compatible with standard LocalSend v2 peers (unknown fields are ignored).
+ */
+@JsonClass(generateAdapter = true)
+data class PrepareUploadResponseDto(
+    val sessionId: String,
+    val files: Map<String, String>,
+    val resumeOffsets: Map<String, Long>? = null,
+    val completedFiles: List<String>? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class OffsetMismatchErrorDto(
+    val message: String,
+    val receivedBytes: Long,
+    val expectedOffset: Long
+)
+
+@JsonClass(generateAdapter = true)
+data class ResumeStatusResponseDto(
+    val sessionId: String,
+    val resumeOffsets: Map<String, Long>,
+    val completedFiles: List<String>
+)
+
+@JsonClass(generateAdapter = true)
+data class SimpleErrorDto(
+    val message: String
+)
+
+/**
+ * Sidecar metadata stored next to every `.part` file in app-private staging directory.
+ */
+@JsonClass(generateAdapter = true)
+data class PartialStagingMeta(
+    val stagingKey: String,
+    val sessionId: String,
+    val senderFingerprint: String,
+    val senderAlias: String,
+    val fileId: String,
+    val fileName: String,
+    val relativePath: String?,
+    val mimeType: String,
+    val totalSize: Long,
+    val receivedBytes: Long,
+    val sha256: String?,
+    val lastModified: Long?,
+    val updatedAtEpochMs: Long
+)
+
+/**
+ * Persisted outbound or inbound transfer session surviving network drops and app restarts.
+ */
+@JsonClass(generateAdapter = true)
+data class PersistedFileEntry(
+    val fileId: String,
+    val fileName: String,
+    val relativePath: String?,
+    val mimeType: String,
+    val size: Long,
+    val bytesTransferred: Long,
+    val status: String,
+    val uriString: String? = null,
+    val textContent: String? = null,
+    val sha256: String? = null,
+    val lastModified: Long? = null,
+    val savedDestination: String? = null,
+    val verifiedSha256: Boolean = false
+)
+
+@JsonClass(generateAdapter = true)
+data class PersistedSessionRecord(
+    val sessionId: String,
+    val direction: String,
+    val peerAlias: String,
+    val peerIp: String,
+    val peerPort: Int,
+    val peerFingerprint: String,
+    val createdAtEpochMs: Long,
+    val updatedAtEpochMs: Long,
+    val status: String,
+    val files: List<PersistedFileEntry>
+)
+
+@JsonClass(generateAdapter = true)
+data class CompletedTransferRecord(
+    val id: String,
+    val direction: String,
+    val fileName: String,
+    val relativePath: String?,
+    val size: Long,
+    val mimeType: String,
+    val peerAlias: String,
+    val savedUriOrPath: String?,
+    val verifiedSha256: Boolean,
+    val resumedFromBytes: Long,
+    val completedAtEpochMs: Long
+)
+
+@JsonClass(generateAdapter = true)
+data class PersistedStoreEnvelope(
+    val resumableSessions: List<PersistedSessionRecord> = emptyList(),
+    val history: List<CompletedTransferRecord> = emptyList()
+)
+
+// In-memory UI models
+
+data class DiscoveredDevice(
+    val alias: String,
+    val ip: String,
+    val port: Int,
+    val fingerprint: String,
+    val deviceModel: String?,
+    val deviceType: String,
+    val protocol: String = "http",
+    val supportsResume: Boolean = true,
+    val isManual: Boolean = false,
+    val lastSeenMs: Long = System.currentTimeMillis()
+)
+
+data class SelectedTransferItem(
+    val id: String,
+    val fileName: String,
+    val relativePath: String? = null,
+    val size: Long,
+    val mimeType: String,
+    val uriString: String? = null,
+    val textContent: String? = null,
+    val lastModified: Long? = null
+)
+
+data class FileProgressItem(
+    val fileId: String,
+    val fileName: String,
+    val relativePath: String? = null,
+    val size: Long,
+    val bytesTransferred: Long = 0L,
+    val resumedFromBytes: Long = 0L,
+    val status: FileTransferStatus = FileTransferStatus.QUEUED,
+    val verifiedSha256: Boolean = false,
+    val errorMessage: String? = null,
+    val savedLocation: String? = null
+)
+
+data class ActiveTransferSession(
+    val sessionId: String,
+    val direction: TransferDirection,
+    val peerAlias: String,
+    val peerIp: String,
+    val peerPort: Int,
+    val peerFingerprint: String,
+    val status: SessionStatus,
+    val files: List<FileProgressItem>,
+    val bytesPerSecond: Long = 0L,
+    val retryAttempt: Int = 0,
+    val retryDelaySeconds: Int = 0,
+    val statusBanner: String? = null,
+    val startedAtMs: Long = System.currentTimeMillis()
+) {
+    val totalBytes: Long get() = files.sumOf { it.size.coerceAtLeast(0L) }
+    val transferredBytes: Long get() = files.sumOf {
+        when (it.status) {
+            FileTransferStatus.COMPLETED, FileTransferStatus.SKIPPED_COMPLETED -> it.size
+            else -> it.bytesTransferred.coerceAtMost(it.size)
+        }
+    }
+    val progressFraction: Float get() = if (totalBytes <= 0L) {
+        val done = files.count {
+            it.status == FileTransferStatus.COMPLETED || it.status == FileTransferStatus.SKIPPED_COMPLETED
+        }
+        if (files.isEmpty()) 0f else done.toFloat() / files.size.toFloat()
+    } else {
+        (transferredBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+    }
+    val completedCount: Int get() = files.count {
+        it.status == FileTransferStatus.COMPLETED || it.status == FileTransferStatus.SKIPPED_COMPLETED
+    }
+    val skippedCount: Int get() = files.count { it.status == FileTransferStatus.SKIPPED_COMPLETED }
+    val resumedFilesCount: Int get() = files.count { it.resumedFromBytes > 0L }
+}
+
+data class PendingIncomingRequest(
+    val sessionId: String,
+    val senderAlias: String,
+    val senderIp: String,
+    val senderModel: String?,
+    val senderFingerprint: String,
+    val files: List<FileMetaDto>,
+    val resumableFileCount: Int,
+    val resumableBytes: Long,
+    val alreadyCompletedCount: Int,
+    val requiresPin: Boolean
+)
+
+data class AppSettings(
+    val alias: String = "Pulse Device",
+    val fingerprint: String = "",
+    val port: Int = 53317,
+    val quickSave: Boolean = false,
+    val pin: String = "",
+    val saveTreeUri: String? = null,
+    val saveFolderDisplayName: String = "Downloads/LocalPulse",
+    val verifySha256: Boolean = true,
+    val autoRetryBackoff: Boolean = true,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM
+)

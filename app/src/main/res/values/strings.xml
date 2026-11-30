@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">LocalPulse</string>
+    <string name="tab_receive">Receive</string>
+    <string name="tab_send">Send</string>
+    <string name="tab_transfers">Transfers</string>
+    <string name="tab_settings">Settings</string>
+    <string name="notification_channel_transfer_name">Active File Transfers</string>
+    <string name="notification_channel_transfer_desc">Shows live progress and keeps LAN file transfers running while screen is off</string>
+    <string name="notification_transfer_title">LocalPulse Transfer Active</string>
+    <string name="notification_action_pause">Pause</string>
+    <string name="notification_action_cancel">Cancel</string>
+</resources>
