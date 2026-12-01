@@ -203,6 +203,30 @@ object NetworkUtils {
         }.getOrNull()
     }
 
+    fun computeQuickHash(file: File): String? {
+        return runCatching {
+            val fileLen = file.length().coerceAtLeast(0L)
+            val digest = MessageDigest.getInstance("SHA-256")
+            digest.update(fileLen.toString().toByteArray(Charsets.UTF_8))
+            val sampleSize = 64 * 1024
+            FileInputStream(file).use { fis ->
+                val headBuf = ByteArray(sampleSize)
+                val headRead = fis.read(headBuf)
+                if (headRead > 0) digest.update(headBuf, 0, headRead)
+                if (fileLen > sampleSize.toLong()) {
+                    val tailStart = (fileLen - sampleSize).coerceAtLeast(0L)
+                    runCatching {
+                        fis.channel.position(tailStart)
+                        val tailBuf = ByteArray(sampleSize)
+                        val tailRead = fis.read(tailBuf)
+                        if (tailRead > 0) digest.update(tailBuf, 0, tailRead)
+                    }
+                }
+            }
+            digest.digest().toHexString().take(32)
+        }.getOrNull()
+    }
+
     fun computeQuickHash(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256")
         digest.update(bytes.size.toString().toByteArray(Charsets.UTF_8))

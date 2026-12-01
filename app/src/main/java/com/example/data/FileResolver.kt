@@ -3,18 +3,41 @@ package com.example.data
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import com.example.model.SelectedTransferItem
 import com.example.network.NetworkUtils
+import java.io.File
+import java.util.Locale
 
 /**
- * Resolves URIs from Android Photo Picker, SAF OpenMultipleDocuments, and SAF OpenDocumentTree
- * (recursively preserving folder relative paths for Feature 2: Folder Resume).
+ * Resolves URIs from Android Photo Picker, SAF OpenMultipleDocuments, SAF OpenDocumentTree,
+ * and direct local filesystem directories (e.g. complete Download/ folder when All Files Access
+ * is granted on Android 11+, bypassing SAF's root Download restriction).
  */
 class FileResolver(private val context: Context) {
 
+    fun hasAllFilesAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun getDownloadsDirectory(): File =
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+
+    @Suppress("DEPRECATION")
+    fun getStorageRootDirectory(): File =
+        Environment.getExternalStorageDirectory()
+
     fun takePersistableReadPermissionIfPossible(uri: Uri) {
+        if (uri.scheme != "content") return
         runCatching {
             context.contentResolver.takePersistableUriPermission(
                 uri,
@@ -25,6 +48,25 @@ class FileResolver(private val context: Context) {
 
     fun resolveSingleUri(uri: Uri): SelectedTransferItem? {
         takePersistableReadPermissionIfPossible(uri)
+        if (uri.scheme == "file") {
+            val file = uri.path?.let { File(it) } ?: return null
+            if (!file.exists() || !file.isFile) return null
+            val safeName = NetworkUtils.sanitizeFileName(file.name)
+            val mime = guessMimeType(safeName)
+            val size = file.length().coerceAtLeast(0L)
+            val lastMod = file.lastModified()
+            val deterministicId = NetworkUtils.deterministicId(safeName, size.toString(), lastMod.toString(), file.absolutePath)
+            return SelectedTransferItem(
+                id = deterministicId,
+                fileName = safeName,
+                relativePath = null,
+                size = size,
+                mimeType = mime,
+                uriString = Uri.fromFile(file).toString(),
+                lastModified = lastMod
+            )
+        }
+
         val resolver = context.contentResolver
         var displayName = "file_${System.currentTimeMillis()}"
         var size = -1L
@@ -63,7 +105,7 @@ class FileResolver(private val context: Context) {
             }.getOrDefault(0L)
         }
 
-        val mimeType = resolver.getType(uri) ?: "application/octet-stream"
+        val mimeType = resolver.getType(uri) ?: guessMimeType(displayName)
         val safeName = NetworkUtils.sanitizeFileName(displayName)
         val deterministicId = NetworkUtils.deterministicId(
             safeName,
@@ -81,6 +123,71 @@ class FileResolver(private val context: Context) {
             uriString = uri.toString(),
             lastModified = lastModified
         )
+    }
+
+    /**
+     * Recursively resolves a local filesystem directory (such as the complete `Download` folder)
+     * preserving full nested relative paths (`Download/1DMP/...`, `Download/Blackbook/...`)
+     * with deterministic IDs for seamless Folder Resume.
+     */
+    fun resolveLocalDirectory(directory: File, maxFiles: Int = 5000): List<SelectedTransferItem> {
+        if (!directory.exists() || !directory.isDirectory) return emptyList()
+        val rootName = NetworkUtils.sanitizeFileName(directory.name.ifBlank { "Folder" })
+        val results = mutableListOf<SelectedTransferItem>()
+        traverseLocalDirectory(
+            dir = directory,
+            currentRelativeDir = rootName,
+            out = results,
+            maxFiles = maxFiles
+        )
+        return results
+    }
+
+    private fun traverseLocalDirectory(
+        dir: File,
+        currentRelativeDir: String,
+        out: MutableList<SelectedTransferItem>,
+        maxFiles: Int
+    ) {
+        if (out.size >= maxFiles) return
+        val children = runCatching { dir.listFiles() }.getOrNull() ?: return
+        // Deterministic ordering: folders first then files alphabetically
+        val sorted = children.sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase(Locale.US) })
+        for (child in sorted) {
+            if (out.size >= maxFiles) break
+            if (!child.canRead()) continue
+            val safeName = NetworkUtils.sanitizeFileName(child.name)
+            if (child.isDirectory) {
+                // Skip hidden Android system trash/cache folders
+                if (child.name == ".trashed" || child.name == ".thumbnails") continue
+                traverseLocalDirectory(
+                    dir = child,
+                    currentRelativeDir = "$currentRelativeDir/$safeName",
+                    out = out,
+                    maxFiles = maxFiles
+                )
+            } else if (child.isFile) {
+                val size = child.length().coerceAtLeast(0L)
+                val lastMod = child.lastModified()
+                val relPath = "$currentRelativeDir/$safeName"
+                val deterministicId = NetworkUtils.deterministicId(
+                    relPath,
+                    size.toString(),
+                    lastMod.toString()
+                )
+                out.add(
+                    SelectedTransferItem(
+                        id = deterministicId,
+                        fileName = safeName,
+                        relativePath = relPath,
+                        size = size,
+                        mimeType = guessMimeType(safeName),
+                        uriString = Uri.fromFile(child).toString(),
+                        lastModified = lastMod
+                    )
+                )
+            }
+        }
     }
 
     /**
@@ -102,7 +209,7 @@ class FileResolver(private val context: Context) {
             parentDocId = rootDocId,
             currentRelativeDir = rootName,
             out = results,
-            maxFiles = 2000
+            maxFiles = 5000
         )
         return results
     }
@@ -160,7 +267,7 @@ class FileResolver(private val context: Context) {
                     val mime = if (mimeIdx >= 0 && !cursor.isNull(mimeIdx)) {
                         cursor.getString(mimeIdx)
                     } else {
-                        "application/octet-stream"
+                        guessMimeType(safeName)
                     }
 
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
@@ -176,7 +283,6 @@ class FileResolver(private val context: Context) {
                         val lastMod = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else null
                         val relPath = "$currentRelativeDir/$safeName"
                         val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                        // Deterministic ID keyed by relativePath + size + lastModified so Folder Resume matches cleanly
                         val deterministicId = NetworkUtils.deterministicId(
                             relPath,
                             size.toString(),
@@ -213,5 +319,11 @@ class FileResolver(private val context: Context) {
             textContent = text,
             lastModified = System.currentTimeMillis()
         )
+    }
+
+    private fun guessMimeType(fileName: String): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        if (ext.isBlank()) return "application/octet-stream"
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
     }
 }

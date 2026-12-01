@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -63,6 +64,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.SessionStatus
 import com.example.ui.components.IncomingTransferDialog
+import com.example.ui.components.LocalFolderBrowserDialog
 import com.example.ui.components.ManualConnectDialog
 import com.example.ui.components.QrCodePairDialog
 import com.example.ui.components.TextNoteDialog
@@ -164,6 +166,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     var showManualConnectDialog by rememberSaveable { mutableStateOf(false) }
     var showTextNoteDialog by rememberSaveable { mutableStateOf(false) }
     var showQrPairDialog by rememberSaveable { mutableStateOf(false) }
+    var showFolderBrowserDialog by rememberSaveable { mutableStateOf(false) }
 
     // Keep the device screen on while any Send or Receive transfer is actively in progress
     val isTransferInProgress = remember(activeSendSession?.status, activeReceiveSession?.status) {
@@ -359,7 +362,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                                 )
                             },
                             onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
-                            onPickFolder = { sendFolderPickerLauncher.launch(downloadsInitialUri) },
+                            onPickFolder = { showFolderBrowserDialog = true },
                             onOpenTextNoteDialog = { showTextNoteDialog = true },
                             onRemoveSelectedItem = viewModel::removeSelectedItem,
                             onClearSelection = viewModel::clearSelection,
@@ -442,6 +445,44 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
             pin = settings.pin,
             onCopied = { msg -> viewModel.showMessage(msg) },
             onDismiss = { showQrPairDialog = false }
+        )
+    }
+
+    if (showFolderBrowserDialog) {
+        LocalFolderBrowserDialog(
+            downloadsDir = remember { viewModel.getDownloadsDirectory() },
+            storageRootDir = remember { viewModel.getStorageRootDirectory() },
+            initialHasAllFilesAccess = viewModel.hasAllFilesAccess(),
+            onRefreshAccessCheck = { viewModel.hasAllFilesAccess() },
+            onRequestAllFilesAccess = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val appSpecificIntent = Intent(
+                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:${context.packageName}")
+                    )
+                    val launched = runCatching {
+                        context.startActivity(appSpecificIntent)
+                    }.isSuccess
+                    if (!launched) {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                            )
+                        }.onFailure {
+                            viewModel.showMessage("Open Android Settings → Apps → LocalPulse to grant All Files Access")
+                        }
+                    }
+                }
+            },
+            onSelectLocalFolder = { dir ->
+                showFolderBrowserDialog = false
+                viewModel.addLocalFolder(dir)
+            },
+            onUseSystemSafPicker = {
+                showFolderBrowserDialog = false
+                sendFolderPickerLauncher.launch(downloadsInitialUri)
+            },
+            onDismiss = { showFolderBrowserDialog = false }
         )
     }
 }

@@ -331,6 +331,27 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun hasAllFilesAccess(): Boolean = fileResolver.hasAllFilesAccess()
+
+    fun getDownloadsDirectory(): File = fileResolver.getDownloadsDirectory()
+
+    fun getStorageRootDirectory(): File = fileResolver.getStorageRootDirectory()
+
+    fun addLocalFolder(directory: File) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isResolvingSelection.value = true
+            val items = fileResolver.resolveLocalDirectory(directory, maxFiles = 10_000)
+            val displayName = directory.name.ifBlank { "Folder" }
+            if (items.isEmpty()) {
+                emitMessage("Folder \"$displayName\" is empty or unreadable")
+            } else {
+                appendSelection(items)
+                emitMessage("Added ${items.size} file(s) from \"$displayName\"")
+            }
+            _isResolvingSelection.value = false
+        }
+    }
+
     fun addTextNote(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return

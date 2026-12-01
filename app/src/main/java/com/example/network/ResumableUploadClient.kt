@@ -795,11 +795,23 @@ class ResumableUploadClient(
         }
         val uriStr = item.uriString ?: throw IOException("Source URI missing for ${item.fileName}")
         val uri = Uri.parse(uriStr)
+        if (uri.scheme == "file") {
+            val path = uri.path ?: throw IOException("Invalid file path for ${item.fileName}")
+            return java.io.FileInputStream(java.io.File(path))
+        }
         return context.contentResolver.openInputStream(uri)
             ?: throw IOException("Cannot open file ${item.fileName} (permission may have expired)")
     }
 
     private fun skipFully(input: InputStream, bytesToSkip: Long) {
+        if (bytesToSkip <= 0L) return
+        if (input is java.io.FileInputStream) {
+            val sought = runCatching {
+                input.channel.position(bytesToSkip)
+                true
+            }.getOrDefault(false)
+            if (sought) return
+        }
         var remaining = bytesToSkip
         val discard = ByteArray(128 * 1024)
         while (remaining > 0L) {
@@ -819,8 +831,13 @@ class ResumableUploadClient(
             return NetworkUtils.computeQuickHash(item.textContent.toByteArray(Charsets.UTF_8))
         }
         val uriStr = item.uriString ?: return null
+        val uri = Uri.parse(uriStr)
+        if (uri.scheme == "file") {
+            val file = uri.path?.let { java.io.File(it) } ?: return null
+            return NetworkUtils.computeQuickHash(file)
+        }
         return runCatching {
-            NetworkUtils.computeQuickHash(context.contentResolver, Uri.parse(uriStr), item.size)
+            NetworkUtils.computeQuickHash(context.contentResolver, uri, item.size)
         }.getOrNull()
     }
 
@@ -829,8 +846,13 @@ class ResumableUploadClient(
             return NetworkUtils.computeSha256(item.textContent.toByteArray(Charsets.UTF_8))
         }
         val uriStr = item.uriString ?: return null
+        val uri = Uri.parse(uriStr)
+        if (uri.scheme == "file") {
+            val file = uri.path?.let { java.io.File(it) } ?: return null
+            return runCatching { NetworkUtils.computeSha256(file) }.getOrNull()
+        }
         return runCatching {
-            NetworkUtils.computeSha256(context.contentResolver, Uri.parse(uriStr))
+            NetworkUtils.computeSha256(context.contentResolver, uri)
         }.getOrNull()
     }
 
