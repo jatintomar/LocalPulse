@@ -1,6 +1,6 @@
 {
   "name": "LocalPulse",
-  "description": "LocalSend-compatible LAN file transfer app with byte-level resume, folder resume, SHA-256 verification, and screen-off foreground service reliability.",
+  "description": "Fast, offline Android LAN & mobile hotspot file transfer app built on the LocalSend v2 protocol with parallel streams, byte-level & folder resume, SHA-256 verification, and QR quick pairing.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -315,7 +315,7 @@ fun ReceiveScreen(
                 }
             }
 
-            // Staged Partials Checkpoint Banner (Feature 1 & 3 visibility)
+            // Staged partials checkpoint banner
             if (stagedPartialsCount > 0) {
                 item {
                     Card(

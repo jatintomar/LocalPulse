@@ -365,6 +365,23 @@ fun SettingsScreen(
                 }
             }
 
+            // About & Credits
+            item {
+                SettingsSectionCard(title = "About & Credits") {
+                    Text(
+                        text = "LocalPulse is an independent Android LAN file transfer app built on the open LocalSend v2 protocol with resumable streaming and parallel transfers.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Special thanks to Tien Do Nam (@Tienisto) and the LocalSend open-source contributors for creating the original LocalSend app and protocol.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
             // Fingerprint info footer
             item {
                 Text(

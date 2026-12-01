@@ -226,7 +226,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
         currentTab = PulseTab.RECEIVE
     }
 
-    // Zero-permission Android Photo Picker (Play-policy compliant)
+    // Android Photo Picker (zero storage permissions required)
     val mediaPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 50)
     ) { uris ->
