@@ -11,15 +11,20 @@ import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import com.example.model.SelectedTransferItem
 import com.example.network.NetworkUtils
+import com.example.root.RootTurboManager
 import java.io.File
 import java.util.Locale
 
 /**
  * Resolves URIs from Android Photo Picker, Share Sheet (`ACTION_SEND`/`ACTION_SEND_MULTIPLE`),
  * SAF OpenMultipleDocuments, SAF OpenDocumentTree, and direct local filesystem directories/files
- * (e.g., Download/ and Internal Storage when All Files Access is granted).
+ * (including `su -mm` root traversal for protected folders like `Android/data` and `/data/data`
+ * when Root Method is enabled in Normal Mode).
  */
-class FileResolver(private val context: Context) {
+class FileResolver(
+    private val context: Context,
+    private val rootManager: RootTurboManager? = null
+) {
 
     fun hasAllFilesAccess(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -258,8 +263,14 @@ class FileResolver(private val context: Context) {
 
     /**
      * Resolves a mixed batch of local folders and individual files selected in the multi-select browser.
+     * When [useRootFallback] is enabled, protected directories (`Android/data`, `Android/obb`, `/data/data`)
+     * and large files (>256 KB) can be resolved via `root://` URIs for zero-FUSE root streaming.
      */
-    fun resolveLocalEntries(entries: List<File>, maxFiles: Int = 10_000): List<SelectedTransferItem> {
+    suspend fun resolveLocalEntries(
+        entries: List<File>,
+        maxFiles: Int = 10_000,
+        useRootFallback: Boolean = false
+    ): List<SelectedTransferItem> {
         if (entries.isEmpty()) return emptyList()
         val results = mutableListOf<SelectedTransferItem>()
         val seenPaths = HashSet<String>()
@@ -267,6 +278,43 @@ class FileResolver(private val context: Context) {
             if (results.size >= maxFiles) break
             val canonical = runCatching { entry.canonicalPath }.getOrDefault(entry.absolutePath)
             if (!seenPaths.add(canonical)) continue
+
+            val absPath = entry.absolutePath
+            val isProtectedOrUnreadable = !entry.exists() ||
+                !entry.canRead() ||
+                absPath.contains("/Android/data") ||
+                absPath.contains("/Android/obb") ||
+                absPath.startsWith("/data/")
+
+            if (useRootFallback && rootManager != null && isProtectedOrUnreadable) {
+                val remaining = (maxFiles - results.size).coerceAtLeast(1)
+                val rootFiles = rootManager.listRootTreeFiles(absPath, maxFiles = remaining)
+                for (rf in rootFiles) {
+                    if (results.size >= maxFiles) break
+                    val safeName = NetworkUtils.sanitizeFileName(File(rf.path).name)
+                    val rel = if (rf.name.contains('/')) NetworkUtils.sanitizeRelativePath(rf.name) else null
+                    val rootUri = Uri.Builder().scheme("root").path(rf.path).build().toString()
+                    val deterministicId = NetworkUtils.deterministicId(
+                        rel ?: safeName,
+                        rf.size.toString(),
+                        rf.lastModifiedMs.toString(),
+                        rf.path
+                    )
+                    results.add(
+                        SelectedTransferItem(
+                            id = deterministicId,
+                            fileName = safeName,
+                            relativePath = rel,
+                            size = rf.size,
+                            mimeType = guessMimeType(safeName),
+                            uriString = rootUri,
+                            lastModified = rf.lastModifiedMs.takeIf { it > 0L }
+                        )
+                    )
+                }
+                continue
+            }
+
             if (!entry.exists() || !entry.canRead()) continue
             if (entry.isDirectory) {
                 val rootName = NetworkUtils.sanitizeFileName(entry.name.ifBlank { "Folder" })
@@ -274,10 +322,31 @@ class FileResolver(private val context: Context) {
                     dir = entry,
                     currentRelativeDir = rootName,
                     out = results,
-                    maxFiles = maxFiles
+                    maxFiles = maxFiles,
+                    useRootFallback = useRootFallback
                 )
             } else if (entry.isFile) {
-                resolveLocalFile(entry)?.let { results.add(it) }
+                val size = entry.length().coerceAtLeast(0L)
+                if (useRootFallback && rootManager != null && size > ROOT_ZERO_FUSE_MIN_BYTES) {
+                    val safeName = NetworkUtils.sanitizeFileName(entry.name)
+                    val rootPath = rootManager.toRootStoragePath(entry.absolutePath)
+                    val rootUri = Uri.Builder().scheme("root").path(rootPath).build().toString()
+                    val lastMod = entry.lastModified()
+                    val id = NetworkUtils.deterministicId(safeName, size.toString(), lastMod.toString(), rootPath)
+                    results.add(
+                        SelectedTransferItem(
+                            id = id,
+                            fileName = safeName,
+                            relativePath = null,
+                            size = size,
+                            mimeType = guessMimeType(safeName),
+                            uriString = rootUri,
+                            lastModified = lastMod
+                        )
+                    )
+                } else {
+                    resolveLocalFile(entry)?.let { results.add(it) }
+                }
             }
         }
         return results
@@ -292,7 +361,7 @@ class FileResolver(private val context: Context) {
         if (!directory.exists() || !directory.isDirectory) return emptyList()
         val rootName = NetworkUtils.sanitizeFileName(directory.name.ifBlank { "Folder" })
         val results = mutableListOf<SelectedTransferItem>()
-        traverseLocalDirectory(
+        traverseLocalDirectorySync(
             dir = directory,
             currentRelativeDir = rootName,
             out = results,
@@ -301,7 +370,114 @@ class FileResolver(private val context: Context) {
         return results
     }
 
-    private fun traverseLocalDirectory(
+    private suspend fun traverseLocalDirectory(
+        dir: File,
+        currentRelativeDir: String,
+        out: MutableList<SelectedTransferItem>,
+        maxFiles: Int,
+        useRootFallback: Boolean
+    ) {
+        if (out.size >= maxFiles) return
+        val children = runCatching { dir.listFiles() }.getOrNull()
+        if (children == null) {
+            if (useRootFallback && rootManager != null) {
+                val rootFiles = rootManager.listRootTreeFiles(dir.absolutePath, maxFiles = maxFiles - out.size)
+                val parentPrefix = dir.name.ifBlank { "Folder" }
+                for (rf in rootFiles) {
+                    if (out.size >= maxFiles) break
+                    val sub = rf.name.removePrefix("$parentPrefix/").trimStart('/')
+                    val safeName = NetworkUtils.sanitizeFileName(File(rf.path).name)
+                    val relPath = NetworkUtils.sanitizeRelativePath("$currentRelativeDir/$sub") ?: "$currentRelativeDir/$safeName"
+                    val rootUri = Uri.Builder().scheme("root").path(rf.path).build().toString()
+                    out.add(
+                        SelectedTransferItem(
+                            id = NetworkUtils.deterministicId(relPath, rf.size.toString(), rf.lastModifiedMs.toString()),
+                            fileName = safeName,
+                            relativePath = relPath,
+                            size = rf.size,
+                            mimeType = guessMimeType(safeName),
+                            uriString = rootUri,
+                            lastModified = rf.lastModifiedMs.takeIf { it > 0L }
+                        )
+                    )
+                }
+            }
+            return
+        }
+
+        val sorted = children.sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase(Locale.US) })
+        for (child in sorted) {
+            if (out.size >= maxFiles) break
+            val safeName = NetworkUtils.sanitizeFileName(child.name)
+            if (child.isDirectory) {
+                if (child.name == ".trashed" || child.name == ".thumbnails") continue
+                val isProtectedChild = !child.canRead() ||
+                    child.absolutePath.endsWith("/Android/data") ||
+                    child.absolutePath.endsWith("/Android/obb")
+                if (isProtectedChild && useRootFallback && rootManager != null) {
+                    val rootFiles = rootManager.listRootTreeFiles(child.absolutePath, maxFiles = maxFiles - out.size)
+                    val prefix = child.name
+                    for (rf in rootFiles) {
+                        if (out.size >= maxFiles) break
+                        val sub = rf.name.removePrefix("$prefix/").trimStart('/')
+                        val fName = NetworkUtils.sanitizeFileName(File(rf.path).name)
+                        val relPath = NetworkUtils.sanitizeRelativePath("$currentRelativeDir/$safeName/$sub")
+                            ?: "$currentRelativeDir/$safeName/$fName"
+                        val rootUri = Uri.Builder().scheme("root").path(rf.path).build().toString()
+                        out.add(
+                            SelectedTransferItem(
+                                id = NetworkUtils.deterministicId(relPath, rf.size.toString(), rf.lastModifiedMs.toString()),
+                                fileName = fName,
+                                relativePath = relPath,
+                                size = rf.size,
+                                mimeType = guessMimeType(fName),
+                                uriString = rootUri,
+                                lastModified = rf.lastModifiedMs.takeIf { it > 0L }
+                            )
+                        )
+                    }
+                } else if (child.canRead()) {
+                    traverseLocalDirectory(
+                        dir = child,
+                        currentRelativeDir = "$currentRelativeDir/$safeName",
+                        out = out,
+                        maxFiles = maxFiles,
+                        useRootFallback = useRootFallback
+                    )
+                }
+            } else if (child.isFile) {
+                if (!child.canRead() && (!useRootFallback || rootManager == null)) continue
+                val size = child.length().coerceAtLeast(0L)
+                val lastMod = child.lastModified()
+                val relPath = "$currentRelativeDir/$safeName"
+                val useRootUri = useRootFallback && rootManager != null && (!child.canRead() || size > ROOT_ZERO_FUSE_MIN_BYTES)
+                val uriStr = if (useRootUri) {
+                    val rootPath = rootManager!!.toRootStoragePath(child.absolutePath)
+                    Uri.Builder().scheme("root").path(rootPath).build().toString()
+                } else {
+                    Uri.fromFile(child).toString()
+                }
+                val deterministicId = NetworkUtils.deterministicId(
+                    relPath,
+                    size.toString(),
+                    lastMod.toString()
+                )
+                out.add(
+                    SelectedTransferItem(
+                        id = deterministicId,
+                        fileName = safeName,
+                        relativePath = relPath,
+                        size = size,
+                        mimeType = guessMimeType(safeName),
+                        uriString = uriStr,
+                        lastModified = lastMod
+                    )
+                )
+            }
+        }
+    }
+
+    private fun traverseLocalDirectorySync(
         dir: File,
         currentRelativeDir: String,
         out: MutableList<SelectedTransferItem>,
@@ -309,16 +485,14 @@ class FileResolver(private val context: Context) {
     ) {
         if (out.size >= maxFiles) return
         val children = runCatching { dir.listFiles() }.getOrNull() ?: return
-        // Deterministic ordering: folders first then files alphabetically
         val sorted = children.sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase(Locale.US) })
         for (child in sorted) {
             if (out.size >= maxFiles) break
             if (!child.canRead()) continue
             val safeName = NetworkUtils.sanitizeFileName(child.name)
             if (child.isDirectory) {
-                // Skip hidden Android system trash/cache folders
                 if (child.name == ".trashed" || child.name == ".thumbnails") continue
-                traverseLocalDirectory(
+                traverseLocalDirectorySync(
                     dir = child,
                     currentRelativeDir = "$currentRelativeDir/$safeName",
                     out = out,
@@ -346,6 +520,10 @@ class FileResolver(private val context: Context) {
                 )
             }
         }
+    }
+
+    companion object {
+        private const val ROOT_ZERO_FUSE_MIN_BYTES = 256L * 1024L
     }
 
     /**

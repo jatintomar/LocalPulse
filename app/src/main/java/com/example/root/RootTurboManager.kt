@@ -8,7 +8,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
+import java.io.File
+import java.io.FilterInputStream
+import java.io.IOException
+import java.io.InputStream
 import java.io.InputStreamReader
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -49,6 +54,15 @@ data class InstalledAppItem(
     val label: String,
     val isWhatsApp: Boolean = false,
     val estimatedApkCount: Int = 1
+)
+
+data class RootDirEntry(
+    val path: String,
+    val name: String,
+    val isDirectory: Boolean,
+    val size: Long,
+    val lastModifiedMs: Long,
+    val directChildCount: Int = 0
 )
 
 data class RootTransferBoostSession(
@@ -266,7 +280,7 @@ class RootTurboManager(private val context: Context) {
             wmemMaxBytes = wmem,
             tcpCongestionControl = cc,
             bbrSupported = availCc.contains("bbr", ignoreCase = true),
-            kernelTurboApplied = rmem >= 16_000_000L && wmem >= 16_000_000L,
+            kernelTurboApplied = rmem >= 12_000_000L && wmem >= 12_000_000L,
             usbTetherInterface = usbIface?.name,
             usbTetherIp = usbIface?.ipAddress,
             usbTetherEnabled = usbTetherEnabled,
@@ -329,19 +343,19 @@ class RootTurboManager(private val context: Context) {
     }
 
     /**
-     * Tunes Linux kernel TCP buffers up to 32 MB (with 16 MB fallback), enables BBR congestion control
-     * (if compiled in kernel), raises netdev backlog, and disables power-save on ALL active Wi-Fi/Hotspot interfaces.
-     * All sysctl changes are non-persistent and reset cleanly on device reboot.
+     * Tunes Linux kernel TCP buffers to a crash-safe 16 MB window, enables BBR congestion control
+     * (if compiled in kernel), raises netdev backlog safely, and disables power-save on ALL active
+     * Wi-Fi/Hotspot interfaces. All sysctl changes are non-persistent and reset cleanly on reboot.
      */
     suspend fun applyKernelTurbo(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val tuneScript = """
-            sysctl -w net.core.rmem_max=33554432 >/dev/null 2>&1 || sysctl -w net.core.rmem_max=16777216 >/dev/null 2>&1 || echo 16777216 > /proc/sys/net/core/rmem_max
-            sysctl -w net.core.wmem_max=33554432 >/dev/null 2>&1 || sysctl -w net.core.wmem_max=16777216 >/dev/null 2>&1 || echo 16777216 > /proc/sys/net/core/wmem_max
-            sysctl -w net.core.rmem_default=2097152 >/dev/null 2>&1 || true
-            sysctl -w net.core.wmem_default=2097152 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_rmem="4096 262144 33554432" >/dev/null 2>&1 || sysctl -w net.ipv4.tcp_rmem="4096 262144 16777216" >/dev/null 2>&1 || echo "4096 262144 16777216" > /proc/sys/net/ipv4/tcp_rmem
-            sysctl -w net.ipv4.tcp_wmem="4096 262144 33554432" >/dev/null 2>&1 || sysctl -w net.ipv4.tcp_wmem="4096 262144 16777216" >/dev/null 2>&1 || echo "4096 262144 16777216" > /proc/sys/net/ipv4/tcp_wmem
-            sysctl -w net.core.netdev_max_backlog=32768 >/dev/null 2>&1 || sysctl -w net.core.netdev_max_backlog=16384 >/dev/null 2>&1 || true
+            sysctl -w net.core.rmem_max=16777216 >/dev/null 2>&1 || echo 16777216 > /proc/sys/net/core/rmem_max
+            sysctl -w net.core.wmem_max=16777216 >/dev/null 2>&1 || echo 16777216 > /proc/sys/net/core/wmem_max
+            sysctl -w net.core.rmem_default=1048576 >/dev/null 2>&1 || true
+            sysctl -w net.core.wmem_default=1048576 >/dev/null 2>&1 || true
+            sysctl -w net.ipv4.tcp_rmem="4096 262144 16777216" >/dev/null 2>&1 || echo "4096 262144 16777216" > /proc/sys/net/ipv4/tcp_rmem
+            sysctl -w net.ipv4.tcp_wmem="4096 262144 16777216" >/dev/null 2>&1 || echo "4096 262144 16777216" > /proc/sys/net/ipv4/tcp_wmem
+            sysctl -w net.core.netdev_max_backlog=16384 >/dev/null 2>&1 || true
             sysctl -w net.ipv4.tcp_window_scaling=1 >/dev/null 2>&1 || true
             sysctl -w net.ipv4.tcp_sack=1 >/dev/null 2>&1 || true
             sysctl -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null 2>&1 || true
@@ -378,58 +392,290 @@ class RootTurboManager(private val context: Context) {
     }
 
     /**
-     * Temporarily boosts CPU scheduling priority (`renice`), I/O priority (`ionice`), and CPU governor
-     * (`performance` if available) during active multi-gigabyte Root Turbo transfers.
+     * Applies gentle CPU/I-O scheduling priority (`renice -4` + `ionice be 2`) WITHOUT forcing
+     * `scaling_governor=performance`, preventing SoC thermal shutdown / PMIC watchdog reboots
+     * during sustained multi-gigabyte transfers.
      */
     suspend fun boostTransferProcessPriority(): RootTransferBoostSession = withContext(Dispatchers.IO) {
         val pid = Process.myPid()
         val script = """
-            renice -n -10 -p $pid >/dev/null 2>&1 || true
-            ionice $pid be 0 >/dev/null 2>&1 || true
-            for gov in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do
-                if [ -r "${'$'}gov" ] && [ -w "${'$'}gov" ]; then
-                    PREV=$(cat "${'$'}gov" 2>/dev/null)
-                    echo "GOV:${'$'}gov=${'$'}PREV"
-                    echo performance > "${'$'}gov" 2>/dev/null || true
-                fi
-            done
+            renice -n -4 -p $pid >/dev/null 2>&1 || true
+            ionice $pid be 2 >/dev/null 2>&1 || true
         """.trimIndent()
-        val res = runRootCommand(script, timeoutSeconds = 8)
-        val prevGovs = mutableMapOf<String, String>()
-        res.stdout.lines().forEach { line ->
-            if (line.startsWith("GOV:")) {
-                val payload = line.removePrefix("GOV:")
-                val eq = payload.indexOf('=')
-                if (eq > 0) {
-                    val path = payload.substring(0, eq).trim()
-                    val value = payload.substring(eq + 1).trim()
-                    if (path.isNotEmpty() && value.isNotEmpty()) {
-                        prevGovs[path] = value
-                    }
-                }
-            }
-        }
+        val res = runRootCommand(script, timeoutSeconds = 6)
         RootTransferBoostSession(
             pid = pid,
-            previousGovernors = prevGovs,
+            previousGovernors = emptyMap(),
             applied = res.isSuccess
         )
     }
 
     /**
-     * Restores original CPU governors and process scheduling priorities cleanly after transfer completes/cancels.
+     * Restores default scheduling priorities cleanly after transfer completes/cancels.
      */
     suspend fun restoreTransferProcessPriority(session: RootTransferBoostSession?) = withContext(Dispatchers.IO) {
         if (session == null) return@withContext
         val sb = StringBuilder()
         sb.appendLine("renice -n 0 -p ${session.pid} >/dev/null 2>&1 || true")
         sb.appendLine("ionice ${session.pid} be 4 >/dev/null 2>&1 || true")
-        session.previousGovernors.forEach { (path, gov) ->
-            val qPath = shellQuote(path)
-            val qGov = shellQuote(gov)
-            sb.appendLine("echo $qGov > $qPath 2>/dev/null || true")
+        runRootCommand(sb.toString(), timeoutSeconds = 6)
+    }
+
+    fun toRootStoragePath(path: String): String = when {
+        path == "/storage/emulated/0" || path == "/sdcard" -> "/data/media/0"
+        path.startsWith("/storage/emulated/0/") -> "/data/media/0/" + path.removePrefix("/storage/emulated/0/")
+        path.startsWith("/sdcard/") -> "/data/media/0/" + path.removePrefix("/sdcard/")
+        else -> path
+    }
+
+    fun toEmulatedStoragePath(path: String): String = when {
+        path == "/data/media/0" -> "/storage/emulated/0"
+        path.startsWith("/data/media/0/") -> "/storage/emulated/0/" + path.removePrefix("/data/media/0/")
+        else -> path
+    }
+
+    suspend fun checkRootAccessFast(): Boolean = withContext(Dispatchers.IO) {
+        val res = runRootCommand("id", timeoutSeconds = 4)
+        res.isSuccess && res.stdout.contains("uid=0")
+    }
+
+    /**
+     * Lists direct children of [dirPath] via `su -mm`, revealing protected directories such as
+     * `Android/data`, `Android/obb`, `/data/data`, and `/data/media/0` without FUSE/SAF restrictions.
+     */
+    suspend fun listRootDirectory(dirPath: String): List<RootDirEntry> = withContext(Dispatchers.IO) {
+        val normalized = toRootStoragePath(dirPath).trimEnd('/').ifEmpty { "/" }
+        val qDir = shellQuote(normalized)
+        val cmd = """
+            cd $qDir 2>/dev/null || exit 0
+            find . -mindepth 1 -maxdepth 1 -exec stat -L -c '%F|%s|%Y|%n' {} + 2>/dev/null || true
+        """.trimIndent()
+        val res = runRootCommand(cmd, timeoutSeconds = 12)
+        if (!res.isSuccess && res.stdout.isBlank()) return@withContext emptyList()
+
+        val entries = mutableListOf<RootDirEntry>()
+        res.stdout.lineSequence().forEach { line ->
+            if (line.isBlank()) return@forEach
+            val s1 = line.indexOf('|')
+            if (s1 <= 0) return@forEach
+            val s2 = line.indexOf('|', s1 + 1)
+            if (s2 <= s1 + 1) return@forEach
+            val s3 = line.indexOf('|', s2 + 1)
+            if (s3 <= s2 + 1) return@forEach
+
+            val typeStr = line.substring(0, s1).trim().lowercase(Locale.US)
+            val size = line.substring(s1 + 1, s2).toLongOrNull() ?: 0L
+            val mtimeSec = line.substring(s2 + 1, s3).toLongOrNull() ?: 0L
+            val rawName = line.substring(s3 + 1).removePrefix("./").trim()
+            if (rawName.isBlank() || rawName == "." || rawName == ".." || rawName == ".trashed" || rawName == ".thumbnails") {
+                return@forEach
+            }
+
+            val isDir = typeStr.contains("directory")
+            val fullPath = if (normalized == "/") "/$rawName" else "$normalized/$rawName"
+            entries.add(
+                RootDirEntry(
+                    path = fullPath,
+                    name = rawName,
+                    isDirectory = isDir,
+                    size = if (isDir) 0L else size.coerceAtLeast(0L),
+                    lastModifiedMs = mtimeSec * 1000L
+                )
+            )
         }
-        runRootCommand(sb.toString(), timeoutSeconds = 8)
+        entries.sortedWith(compareBy<RootDirEntry> { !it.isDirectory }.thenBy { it.name.lowercase(Locale.US) })
+    }
+
+    /**
+     * Recursively enumerates all regular files under [entryPath] via `su -mm` (preserving paths relative
+     * to [entryPath]'s parent folder so folder structure mirrors cleanly on the receiver).
+     */
+    suspend fun listRootTreeFiles(entryPath: String, maxFiles: Int = 10_000): List<RootDirEntry> = withContext(Dispatchers.IO) {
+        val rootPath = toRootStoragePath(entryPath).trimEnd('/').ifEmpty { "/" }
+        val fileObj = File(rootPath)
+        val parentDir = fileObj.parentFile?.absolutePath ?: "/"
+        val targetName = fileObj.name.ifBlank { "." }
+        val qParent = shellQuote(parentDir)
+        val qName = shellQuote(targetName)
+        val cmd = """
+            cd $qParent 2>/dev/null || exit 0
+            if [ -d $qName ]; then
+                find $qName -type f ! -path '*/.trashed*' ! -path '*/.thumbnails*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null | head -n $maxFiles
+            elif [ -f $qName ]; then
+                stat -L -c '%s|%Y|%n' $qName 2>/dev/null || true
+            fi
+        """.trimIndent()
+        val res = runRootCommand(cmd, timeoutSeconds = 45)
+        if (!res.isSuccess && res.stdout.isBlank()) return@withContext emptyList()
+
+        val result = ArrayList<RootDirEntry>()
+        res.stdout.lineSequence().forEach { line ->
+            if (line.isBlank()) return@forEach
+            val s1 = line.indexOf('|')
+            if (s1 <= 0) return@forEach
+            val s2 = line.indexOf('|', s1 + 1)
+            if (s2 <= s1 + 1) return@forEach
+            val size = line.substring(0, s1).toLongOrNull() ?: return@forEach
+            val mtimeSec = line.substring(s1 + 1, s2).toLongOrNull() ?: 0L
+            val relName = line.substring(s2 + 1).removePrefix("./").trim()
+            if (relName.isBlank()) return@forEach
+            val fullPath = if (parentDir == "/") "/$relName" else "$parentDir/$relName"
+            result.add(
+                RootDirEntry(
+                    path = fullPath,
+                    name = relName,
+                    isDirectory = false,
+                    size = size.coerceAtLeast(0L),
+                    lastModifiedMs = mtimeSec * 1000L
+                )
+            )
+        }
+        result
+    }
+
+    /**
+     * Opens a streaming root read InputStream for [path] starting at [offset] bytes.
+     * Automatically destroys the underlying `su` child process when closed.
+     */
+    fun openRootReadStream(path: String, offset: Long = 0L): InputStream {
+        val rootPath = toRootStoragePath(path)
+        val qPath = shellQuote(rootPath)
+        val blockSize = 65536L
+        val skipBlocks = (offset.coerceAtLeast(0L)) / blockSize
+        val remainder = (offset.coerceAtLeast(0L)) % blockSize
+        val cmd = if (skipBlocks <= 0L) {
+            "cat $qPath"
+        } else {
+            "dd if=$qPath bs=$blockSize skip=$skipBlocks 2>/dev/null"
+        }
+        val proc = buildRootProcess(cmd).start()
+        val raw = proc.inputStream
+        if (remainder > 0L) {
+            var left = remainder
+            val discard = ByteArray(8192)
+            while (left > 0L) {
+                val n = raw.read(discard, 0, minOf(discard.size.toLong(), left).toInt())
+                if (n <= 0) break
+                left -= n
+            }
+        }
+        return object : FilterInputStream(raw) {
+            override fun close() {
+                try {
+                    super.close()
+                } finally {
+                    runCatching { proc.destroyForcibly() }
+                }
+            }
+        }
+    }
+
+    fun computeRootQuickHash(path: String, knownSize: Long): String? = runCatching {
+        val rootPath = toRootStoragePath(path)
+        val qPath = shellQuote(rootPath)
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(knownSize.toString().toByteArray(Charsets.UTF_8))
+
+        val headProc = buildRootProcess("dd if=$qPath bs=65536 count=1 2>/dev/null").start()
+        try {
+            val headBytes = headProc.inputStream.readBytes()
+            if (headBytes.isNotEmpty()) digest.update(headBytes)
+            headProc.waitFor(4, TimeUnit.SECONDS)
+        } finally {
+            runCatching { headProc.destroyForcibly() }
+        }
+
+        if (knownSize > 65536L) {
+            val tailProc = buildRootProcess("tail -c 65536 $qPath 2>/dev/null").start()
+            try {
+                val tailBytes = tailProc.inputStream.readBytes()
+                if (tailBytes.isNotEmpty()) digest.update(tailBytes)
+                tailProc.waitFor(4, TimeUnit.SECONDS)
+            } finally {
+                runCatching { tailProc.destroyForcibly() }
+            }
+        }
+        val sb = StringBuilder(64)
+        for (b in digest.digest()) sb.append(String.format(Locale.US, "%02x", b))
+        sb.toString().take(32)
+    }.getOrNull()
+
+    fun computeRootSha256(path: String): String? = runCatching {
+        val rootPath = toRootStoragePath(path)
+        val proc = buildRootProcess("sha256sum ${shellQuote(rootPath)} 2>/dev/null").start()
+        try {
+            val out = proc.inputStream.bufferedReader().use { it.readText() }.trim()
+            proc.waitFor(60, TimeUnit.SECONDS)
+            val hash = out.substringBefore(' ').trim()
+            if (hash.length == 64 && hash.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                hash.lowercase(Locale.US)
+            } else null
+        } finally {
+            runCatching { proc.destroyForcibly() }
+        }
+    }.getOrNull()
+
+    /**
+     * Copies a staged `.part` file directly to [targetDirPath]/[fileName] via `su -mm`
+     * bypassing Android FUSE & SAF overhead, preserving timestamps and setting `media_rw` ownership.
+     * Returns the saved path (mapped to `/storage/emulated/0/...` when applicable), or null if root write failed.
+     */
+    fun writeFileAsRoot(
+        srcFile: File,
+        targetDirPath: String,
+        fileName: String,
+        lastModifiedMs: Long?
+    ): String? {
+        val rootDir = toRootStoragePath(targetDirPath).trimEnd('/')
+        val qSrc = shellQuote(srcFile.absolutePath)
+        val qDir = shellQuote(rootDir)
+        val dot = fileName.lastIndexOf('.')
+        val stem = if (dot > 0) fileName.substring(0, dot) else fileName
+        val ext = if (dot > 0) fileName.substring(dot) else ""
+        val qName = shellQuote(fileName)
+        val qStem = shellQuote(stem)
+        val qExt = shellQuote(ext)
+        val tsSec = lastModifiedMs?.takeIf { it > 0L }?.div(1000L)
+
+        val script = buildString {
+            appendLine("mkdir -p $qDir || exit 1")
+            appendLine("STEM=$qStem; EXT=$qExt")
+            appendLine("TARGET=$qDir/$qName")
+            appendLine("if [ -e \"${'$'}TARGET\" ]; then")
+            appendLine("    IDX=1")
+            appendLine("    while [ -e \"$qDir/${'$'}{STEM} (${'$'}{IDX})${'$'}{EXT}\" ]; do IDX=${'$'}((IDX + 1)); done")
+            appendLine("    TARGET=\"$qDir/${'$'}{STEM} (${'$'}{IDX})${'$'}{EXT}\"")
+            appendLine("fi")
+            appendLine("cp -f $qSrc \"${'$'}TARGET\" || exit 2")
+            appendLine("chmod 0660 \"${'$'}TARGET\" >/dev/null 2>&1 || true")
+            appendLine("chown -R media_rw:media_rw $qDir >/dev/null 2>&1 || true")
+            appendLine("restorecon \"${'$'}TARGET\" >/dev/null 2>&1 || true")
+            if (tsSec != null) {
+                appendLine("touch -d \"@$tsSec\" \"${'$'}TARGET\" >/dev/null 2>&1 || true")
+            }
+            appendLine("echo \"DEST:${'$'}TARGET\"")
+        }
+
+        val proc = runCatching { buildRootProcess(script).start() }.getOrNull() ?: return null
+        return try {
+            val out = proc.inputStream.bufferedReader().use { it.readText() }
+            val ok = proc.waitFor(60, TimeUnit.SECONDS) && proc.exitValue() == 0
+            if (!ok) return null
+            val destLine = out.lines().lastOrNull { it.startsWith("DEST:") }?.removePrefix("DEST:")?.trim()
+                ?: return null
+            toEmulatedStoragePath(destLine)
+        } finally {
+            runCatching { proc.destroyForcibly() }
+        }
+    }
+
+    fun deleteRootFile(path: String) {
+        val rootPath = toRootStoragePath(path)
+        runCatching {
+            val proc = buildRootProcess("rm -f ${shellQuote(rootPath)} >/dev/null 2>&1 || true").start()
+            proc.waitFor(4, TimeUnit.SECONDS)
+            proc.destroyForcibly()
+        }
     }
 
     /**

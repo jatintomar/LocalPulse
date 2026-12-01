@@ -20,6 +20,7 @@ import com.example.model.SaveLocationMode
 import com.example.network.NetworkUtils
 import com.example.network.NetworkUtils.toHexString
 import com.example.network.TlsCertManager
+import com.example.root.RootTurboManager
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -45,10 +46,14 @@ data class ManifestKey(
  * 1) App-private `.part` staging files + `.meta.json` sidecars (Byte-level resume)
  * 2) Stale-partial validation (size + lastModified + quickHash/sha256) & scalable folder-level completed manifest lookup
  * 3) Single-pass verify-while-copy finalization (512 KB buffers) to Downloads, Downloads/LocalPulse, or SAF Tree
- *    while preserving original file & subfolder timestamps
+ *    (plus optional zero-FUSE `su -mm` direct write when Root Method is enabled in Normal Mode)
  * 4) Free storage (`StatFs`) pre-checks & persistent disk storage of resumable sessions and transfer history
  */
-class PartialStorageManager(private val context: Context) {
+class PartialStorageManager(
+    private val context: Context,
+    private val rootManager: RootTurboManager? = null,
+    private val useRootWriteProvider: () -> Boolean = { false }
+) {
 
     private val lock = ReentrantLock()
     private val partialsDir: File = File(context.filesDir, "partials").apply { mkdirs() }
@@ -371,6 +376,51 @@ class PartialStorageManager(private val context: Context) {
 
         val useLocalPulseSubfolder = saveLocationMode == SaveLocationMode.DOWNLOADS_LOCALPULSE
         var cleanupDestOnMismatch: (() -> Unit)? = null
+
+        // Optional zero-FUSE root write path in Normal Mode (bypassing SAF / MediaStore / FUSE)
+        if (saveLocationMode != SaveLocationMode.CUSTOM_SAF && useRootWriteProvider() && rootManager != null) {
+            if (needsDigest && expectedSha256 != null) {
+                val actualSha = NetworkUtils.computeSha256(partFile)
+                if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
+                    discardPartial(stagingKey)
+                    return FinalizationResult.ChecksumMismatch(expected = expectedSha256, actual = actualSha)
+                }
+            }
+            val rootDownloadBase = if (useLocalPulseSubfolder) {
+                "/data/media/0/Download/LocalPulse"
+            } else {
+                "/data/media/0/Download"
+            }
+            val targetDirPath = if (subDirs.isEmpty()) {
+                rootDownloadBase
+            } else {
+                "$rootDownloadBase/${subDirs.joinToString("/")}"
+            }
+            val savedViaRoot = rootManager.writeFileAsRoot(
+                srcFile = partFile,
+                targetDirPath = targetDirPath,
+                fileName = safeName,
+                lastModifiedMs = lastModified
+            )
+            if (savedViaRoot != null) {
+                runCatching {
+                    MediaScannerConnection.scanFile(
+                        context,
+                        arrayOf(savedViaRoot),
+                        arrayOf(mimeType.ifBlank { "application/octet-stream" }),
+                        null
+                    )
+                }
+                lock.withLock {
+                    partFile.delete()
+                    metaFileForKey(stagingKey).delete()
+                }
+                return FinalizationResult.Success(
+                    savedLocation = savedViaRoot,
+                    verifiedSha256 = needsDigest || alreadyVerified
+                )
+            }
+        }
 
         val savedLocation = if (saveLocationMode == SaveLocationMode.CUSTOM_SAF && !customSafTreeUri.isNullOrBlank()) {
             runCatching {

@@ -195,6 +195,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
     val isLoadingInstalledApps by viewModel.isLoadingInstalledApps.collectAsStateWithLifecycle()
     val rootTurboState by viewModel.rootTurboTransferState.collectAsStateWithLifecycle()
+    val pendingRootCheckpoint by viewModel.pendingRootCloneCheckpoint.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(PulseTab.RECEIVE) }
     var showManualConnectDialog by rememberSaveable { mutableStateOf(false) }
@@ -203,6 +204,31 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     var showFolderBrowserDialog by rememberSaveable { mutableStateOf(false) }
     var showRootTurboScreen by rememberSaveable { mutableStateOf(false) }
     var rootTurboInitialTab by rememberSaveable { mutableStateOf(0) }
+
+    val downloadsDir = remember { viewModel.getDownloadsDirectory() }
+    val storageRootDir = remember { viewModel.getStorageRootDirectory() }
+    val requestAllFilesAccess: () -> Unit = remember(context) {
+        {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val appSpecificIntent = Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:${context.packageName}")
+                )
+                val launched = runCatching {
+                    context.startActivity(appSpecificIntent)
+                }.isSuccess
+                if (!launched) {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                        )
+                    }.onFailure {
+                        viewModel.showMessage("Open Android Settings → Apps → LocalPulse to grant All Files Access")
+                    }
+                }
+            }
+        }
+    }
 
     // Keep the device screen on while any transfer (standard or Root Turbo) is actively in progress
     val isTransferInProgress = remember(
@@ -323,6 +349,15 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
             discoveredDevices = discoveredDevices,
             installedApps = installedApps,
             isLoadingApps = isLoadingInstalledApps,
+            pendingCheckpoint = pendingRootCheckpoint,
+            downloadsDir = downloadsDir,
+            storageRootDir = storageRootDir,
+            hasAllFilesAccess = viewModel.hasAllFilesAccess(),
+            onRefreshAccessCheck = { viewModel.hasAllFilesAccess() },
+            onRequestAllFilesAccess = requestAllFilesAccess,
+            onListRootDirectory = viewModel::listRootDirectory,
+            onResumeCheckpoint = viewModel::resumeRootCloneCheckpoint,
+            onDiscardCheckpoint = viewModel::discardRootCloneCheckpoint,
             onRefreshDiagnostics = viewModel::refreshRootDiagnostics,
             onApplyKernelTurbo = viewModel::applyKernelTurbo,
             onToggleUsbTethering = viewModel::toggleUsbTethering,
@@ -475,6 +510,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             onUpdateHttpsEnabled = viewModel::updateHttpsEnabled,
                             onUpdateMaxParallelStreams = viewModel::updateMaxParallelStreams,
                             onUpdateRootTurboEnabled = viewModel::updateRootTurboEnabled,
+                            onUpdateUseRootInNormalMode = viewModel::updateUseRootInNormalMode,
                             onOpenRootTurbo = { tab ->
                                 rootTurboInitialTab = tab
                                 showRootTurboScreen = true
@@ -527,30 +563,11 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
 
     if (showFolderBrowserDialog) {
         LocalFolderBrowserDialog(
-            downloadsDir = remember { viewModel.getDownloadsDirectory() },
-            storageRootDir = remember { viewModel.getStorageRootDirectory() },
+            downloadsDir = downloadsDir,
+            storageRootDir = storageRootDir,
             initialHasAllFilesAccess = viewModel.hasAllFilesAccess(),
             onRefreshAccessCheck = { viewModel.hasAllFilesAccess() },
-            onRequestAllFilesAccess = {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val appSpecificIntent = Intent(
-                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                        Uri.parse("package:${context.packageName}")
-                    )
-                    val launched = runCatching {
-                        context.startActivity(appSpecificIntent)
-                    }.isSuccess
-                    if (!launched) {
-                        runCatching {
-                            context.startActivity(
-                                Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-                            )
-                        }.onFailure {
-                            viewModel.showMessage("Open Android Settings → Apps → LocalPulse to grant All Files Access")
-                        }
-                    }
-                }
-            },
+            onRequestAllFilesAccess = requestAllFilesAccess,
             onSelectLocalEntries = { entries ->
                 showFolderBrowserDialog = false
                 viewModel.addLocalEntries(entries)
@@ -559,7 +576,10 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                 showFolderBrowserDialog = false
                 sendFolderPickerLauncher.launch(downloadsInitialUri)
             },
-            onDismiss = { showFolderBrowserDialog = false }
+            onDismiss = { showFolderBrowserDialog = false },
+            isRootAvailable = rootStatus.isRootGranted || settings.useRootInNormalMode,
+            initialRootMode = settings.useRootInNormalMode,
+            onListRootDirectory = viewModel::listRootDirectory
         )
     }
 }

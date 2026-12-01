@@ -3,6 +3,7 @@ package com.example.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,10 +18,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
@@ -30,6 +33,7 @@ import androidx.compose.material.icons.rounded.FolderSpecial
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -50,6 +54,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,6 +68,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.network.NetworkUtils
+import com.example.root.RootDirEntry
 import com.example.ui.theme.MonoMetricStyle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -87,9 +93,8 @@ private data class DirectoryListingState(
 
 /**
  * In-app multi-select folder & file browser + one-tap "Complete Download Folder" selector.
- * Solves Android 11+'s SAF OpenDocumentTree restriction ("Can't use this folder") on the root
- * Download directory by guiding the user to grant All Files Access and then letting them pick
- * multiple folders and files at once (even across different directories) with full subfolder paths.
+ * Supports standard All Files Access AND optional `su -mm` Root Mode to browse protected
+ * folders (`/data/media/0/Android/data`, `/data/data`, `/`) in both Normal Mode & Clone Phone.
  */
 @Composable
 fun LocalFolderBrowserDialog(
@@ -100,12 +105,29 @@ fun LocalFolderBrowserDialog(
     onRequestAllFilesAccess: () -> Unit,
     onSelectLocalEntries: (List<File>) -> Unit,
     onUseSystemSafPicker: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    isRootAvailable: Boolean = false,
+    initialRootMode: Boolean = false,
+    onListRootDirectory: (suspend (String) -> List<RootDirEntry>)? = null,
+    showDownloadShortcut: Boolean = true,
+    showSystemPicker: Boolean = true,
+    dialogTitle: String = "Select Folders & Files",
+    confirmActionPrefix: String = "Add"
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
+    val canUseRoot = isRootAvailable && onListRootDirectory != null
     var hasAccess by remember { mutableStateOf(initialHasAllFilesAccess) }
+    var rootModeActive by rememberSaveable(canUseRoot) {
+        mutableStateOf(initialRootMode && canUseRoot)
+    }
     var currentDir by remember {
-        mutableStateOf(if (downloadsDir.exists()) downloadsDir else storageRootDir)
+        mutableStateOf(
+            when {
+                rootModeActive && !showDownloadShortcut -> File("/data/media/0")
+                downloadsDir.exists() -> downloadsDir
+                else -> storageRootDir
+            }
+        )
     }
     var listing by remember { mutableStateOf(DirectoryListingState()) }
     var selectedEntries by remember { mutableStateOf<Map<String, File>>(emptyMap()) }
@@ -121,29 +143,58 @@ fun LocalFolderBrowserDialog(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(hasAccess, currentDir) {
-        if (!hasAccess) return@LaunchedEffect
+    LaunchedEffect(hasAccess, rootModeActive, currentDir) {
+        if (!hasAccess && !rootModeActive) return@LaunchedEffect
         listing = listing.copy(isLoading = true)
-        val result = withContext(Dispatchers.IO) {
-            val children = runCatching { currentDir.listFiles() }.getOrNull().orEmpty()
-            val folders = children
-                .filter { it.isDirectory && it.canRead() && it.name != ".trashed" && it.name != ".thumbnails" }
-                .sortedBy { it.name.lowercase(Locale.US) }
-                .map { dir ->
-                    val count = runCatching { dir.listFiles()?.size ?: 0 }.getOrDefault(0)
-                    FolderEntryInfo(file = dir, directChildCount = count)
-                }
-            val files = children
-                .filter { it.isFile && it.canRead() }
-                .sortedBy { it.name.lowercase(Locale.US) }
-                .map { file ->
-                    FileEntryInfo(file = file, size = file.length().coerceAtLeast(0L))
-                }
-            DirectoryListingState(
-                isLoading = false,
-                subfolders = folders,
-                files = files
-            )
+        val result = if (rootModeActive && onListRootDirectory != null) {
+            withContext(Dispatchers.IO) {
+                val entries = runCatching {
+                    onListRootDirectory(currentDir.absolutePath)
+                }.getOrDefault(emptyList())
+                val folders = entries
+                    .filter { it.isDirectory && it.name != ".trashed" && it.name != ".thumbnails" }
+                    .map { entry ->
+                        FolderEntryInfo(
+                            file = File(entry.path),
+                            directChildCount = entry.directChildCount
+                        )
+                    }
+                val files = entries
+                    .filter { !it.isDirectory }
+                    .map { entry ->
+                        FileEntryInfo(
+                            file = File(entry.path),
+                            size = entry.size.coerceAtLeast(0L)
+                        )
+                    }
+                DirectoryListingState(
+                    isLoading = false,
+                    subfolders = folders,
+                    files = files
+                )
+            }
+        } else {
+            withContext(Dispatchers.IO) {
+                val children = runCatching { currentDir.listFiles() }.getOrNull().orEmpty()
+                val folders = children
+                    .filter { it.isDirectory && it.canRead() && it.name != ".trashed" && it.name != ".thumbnails" }
+                    .sortedBy { it.name.lowercase(Locale.US) }
+                    .map { dir ->
+                        val count = runCatching { dir.listFiles()?.size ?: 0 }.getOrDefault(0)
+                        FolderEntryInfo(file = dir, directChildCount = count)
+                    }
+                val files = children
+                    .filter { it.isFile && it.canRead() }
+                    .sortedBy { it.name.lowercase(Locale.US) }
+                    .map { file ->
+                        FileEntryInfo(file = file, size = file.length().coerceAtLeast(0L))
+                    }
+                DirectoryListingState(
+                    isLoading = false,
+                    subfolders = folders,
+                    files = files
+                )
+            }
         }
         listing = result
     }
@@ -185,19 +236,19 @@ fun LocalFolderBrowserDialog(
                         )
                         Column {
                             Text(
-                                text = "Select Folders & Files",
+                                text = dialogTitle,
                                 style = MaterialTheme.typography.titleLarge,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = if (hasAccess) {
-                                    "Check multiple folders/files or tap a folder to open"
-                                } else {
-                                    "Send complete Download or any folders & files"
+                                text = when {
+                                    rootModeActive -> "Root Mode (su -mm): full access incl. Android/data & /data/data"
+                                    hasAccess -> "Check multiple folders/files or tap a folder to open"
+                                    else -> "Send complete Download or any folders & files"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (rootModeActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
@@ -212,10 +263,13 @@ fun LocalFolderBrowserDialog(
                     }
                 }
 
-                if (!hasAccess) {
+                if (!hasAccess && !rootModeActive) {
                     AllFilesAccessPromptContent(
+                        canUseRoot = canUseRoot,
+                        onEnableRootMode = { rootModeActive = true },
                         onRequestAllFilesAccess = onRequestAllFilesAccess,
                         onUseSystemSafPicker = onUseSystemSafPicker,
+                        showSystemPicker = showSystemPicker,
                         onDismiss = onDismiss
                     )
                 } else {
@@ -225,6 +279,19 @@ fun LocalFolderBrowserDialog(
                         currentDir = currentDir,
                         listing = listing,
                         selectedEntries = selectedEntries,
+                        canUseRoot = canUseRoot,
+                        rootModeActive = rootModeActive,
+                        showDownloadShortcut = showDownloadShortcut,
+                        showSystemPicker = showSystemPicker,
+                        confirmActionPrefix = confirmActionPrefix,
+                        onToggleRootMode = { next ->
+                            rootModeActive = next
+                            if (next && currentDir.absolutePath == storageRootDir.absolutePath) {
+                                currentDir = File("/data/media/0")
+                            } else if (!next && !currentDir.absolutePath.startsWith(storageRootDir.absolutePath)) {
+                                currentDir = if (downloadsDir.exists()) downloadsDir else storageRootDir
+                            }
+                        },
                         onToggleEntry = { file ->
                             val key = file.absolutePath
                             selectedEntries = if (selectedEntries.containsKey(key)) {
@@ -252,8 +319,11 @@ fun LocalFolderBrowserDialog(
 
 @Composable
 private fun AllFilesAccessPromptContent(
+    canUseRoot: Boolean,
+    onEnableRootMode: () -> Unit,
     onRequestAllFilesAccess: () -> Unit,
     onUseSystemSafPicker: () -> Unit,
+    showSystemPicker: Boolean,
     onDismiss: () -> Unit
 ) {
     Card(
@@ -298,6 +368,25 @@ private fun AllFilesAccessPromptContent(
         }
     }
 
+    if (canUseRoot) {
+        Button(
+            onClick = onEnableRootMode,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("use_root_mode_browser_button"),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Security,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text("Use Root Mode (su -mm)")
+        }
+    }
+
     Button(
         onClick = onRequestAllFilesAccess,
         modifier = Modifier
@@ -315,21 +404,23 @@ private fun AllFilesAccessPromptContent(
         Text("Grant All Files Access")
     }
 
-    OutlinedButton(
-        onClick = onUseSystemSafPicker,
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 48.dp)
-            .testTag("fallback_saf_folder_button"),
-        shape = RoundedCornerShape(14.dp)
-    ) {
-        Icon(
-            imageVector = Icons.Rounded.FolderOpen,
-            contentDescription = null,
-            modifier = Modifier.size(18.dp)
-        )
-        Spacer(Modifier.width(8.dp))
-        Text("Use System Picker (Subfolders Only)")
+    if (showSystemPicker) {
+        OutlinedButton(
+            onClick = onUseSystemSafPicker,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("fallback_saf_folder_button"),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.FolderOpen,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text("Use System Picker (Subfolders Only)")
+        }
     }
 
     Row(
@@ -349,6 +440,12 @@ private fun LocalDirectoryBrowserContent(
     currentDir: File,
     listing: DirectoryListingState,
     selectedEntries: Map<String, File>,
+    canUseRoot: Boolean,
+    rootModeActive: Boolean,
+    showDownloadShortcut: Boolean,
+    showSystemPicker: Boolean,
+    confirmActionPrefix: String,
+    onToggleRootMode: (Boolean) -> Unit,
     onToggleEntry: (File) -> Unit,
     onSelectAllInCurrentDir: () -> Unit,
     onClearSelected: () -> Unit,
@@ -357,68 +454,98 @@ private fun LocalDirectoryBrowserContent(
     onUseSystemSafPicker: () -> Unit
 ) {
     // One-tap shortcut card to send the entire Download folder immediately
-    Card(
-        onClick = { onSelectLocalEntries(listOf(downloadsDir)) },
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("send_complete_download_folder_button"),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer
-        )
-    ) {
-        Row(
+    if (showDownloadShortcut) {
+        Card(
+            onClick = { onSelectLocalEntries(listOf(downloadsDir)) },
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                .testTag("send_complete_download_folder_button"),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.primaryContainer
+            )
         ) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(38.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Rounded.Download,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(20.dp)
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Select Complete Download Folder",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    Text(
+                        text = "Adds all files & subfolders in /Download",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                     )
                 }
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Select Complete Download Folder",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-                Text(
-                    text = "Adds all files & subfolders in /Download",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer
                 )
             }
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onPrimaryContainer
-            )
         }
     }
 
-    // Quick root switch chips
+    // Quick root switch chips (horizontally scrollable for root shortcuts)
+    val curPath = currentDir.absolutePath
+    val isInDownloads = curPath == downloadsDir.absolutePath ||
+        curPath.startsWith(downloadsDir.absolutePath + File.separator) ||
+        curPath == "/data/media/0/Download" ||
+        curPath.startsWith("/data/media/0/Download/")
+    val isInAndroidData = curPath.startsWith("/data/media/0/Android/data") ||
+        curPath.startsWith("${storageRootDir.absolutePath}/Android/data")
+    val isInDataData = curPath == "/data/data" || curPath.startsWith("/data/data/")
+    val isInFsRoot = curPath == "/"
+
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        val isInDownloads = currentDir.absolutePath == downloadsDir.absolutePath ||
-            currentDir.absolutePath.startsWith(downloadsDir.absolutePath + File.separator)
+        if (canUseRoot) {
+            FilterChip(
+                selected = rootModeActive,
+                onClick = { onToggleRootMode(!rootModeActive) },
+                label = { Text("Root Mode") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Security,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                modifier = Modifier.testTag("chip_toggle_root_mode")
+            )
+        }
         FilterChip(
             selected = isInDownloads,
-            onClick = { if (downloadsDir.exists()) onNavigateTo(downloadsDir) },
+            onClick = {
+                val target = if (rootModeActive) File("/data/media/0/Download") else downloadsDir
+                onNavigateTo(target)
+            },
             label = { Text("Download") },
             leadingIcon = {
                 Icon(
@@ -430,8 +557,11 @@ private fun LocalDirectoryBrowserContent(
             modifier = Modifier.testTag("chip_root_download")
         )
         FilterChip(
-            selected = !isInDownloads,
-            onClick = { if (storageRootDir.exists()) onNavigateTo(storageRootDir) },
+            selected = !isInDownloads && !isInAndroidData && !isInDataData && !isInFsRoot,
+            onClick = {
+                val target = if (rootModeActive) File("/data/media/0") else storageRootDir
+                onNavigateTo(target)
+            },
             label = { Text("Internal Storage") },
             leadingIcon = {
                 Icon(
@@ -442,18 +572,66 @@ private fun LocalDirectoryBrowserContent(
             },
             modifier = Modifier.testTag("chip_root_storage")
         )
+        if (canUseRoot) {
+            FilterChip(
+                selected = isInAndroidData,
+                onClick = {
+                    if (!rootModeActive) onToggleRootMode(true)
+                    onNavigateTo(File("/data/media/0/Android/data"))
+                },
+                label = { Text("Android/data") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Android,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                modifier = Modifier.testTag("chip_root_android_data")
+            )
+            FilterChip(
+                selected = isInDataData,
+                onClick = {
+                    if (!rootModeActive) onToggleRootMode(true)
+                    onNavigateTo(File("/data/data"))
+                },
+                label = { Text("/data/data") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Storage,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                modifier = Modifier.testTag("chip_root_data_data")
+            )
+            FilterChip(
+                selected = isInFsRoot,
+                onClick = {
+                    if (!rootModeActive) onToggleRootMode(true)
+                    onNavigateTo(File("/"))
+                },
+                label = { Text("Root /") },
+                modifier = Modifier.testTag("chip_root_filesystem")
+            )
+        }
     }
 
     // Current path breadcrumb + Up button + Select All / Clear
-    val canGoUp = currentDir.absolutePath != storageRootDir.absolutePath &&
-        currentDir.parentFile != null &&
-        currentDir.absolutePath.startsWith(storageRootDir.absolutePath)
+    val canGoUp = if (rootModeActive) {
+        currentDir.parentFile != null && currentDir.absolutePath != "/"
+    } else {
+        currentDir.absolutePath != storageRootDir.absolutePath &&
+            currentDir.parentFile != null &&
+            currentDir.absolutePath.startsWith(storageRootDir.absolutePath)
+    }
 
-    val displayPath = remember(currentDir, storageRootDir) {
+    val displayPath = remember(currentDir, storageRootDir, rootModeActive) {
         val rootPath = storageRootDir.absolutePath
-        val curPath = currentDir.absolutePath
         when {
             curPath == rootPath -> "Internal Storage"
+            curPath == "/data/media/0" -> "Internal Storage (/data/media/0)"
+            curPath.startsWith("/data/media/0/") -> "Internal Storage / " + curPath.removePrefix("/data/media/0/").replace("/", " / ")
             curPath.startsWith("$rootPath/") -> "Internal Storage / " + curPath.removePrefix("$rootPath/").replace("/", " / ")
             else -> curPath
         }
@@ -595,14 +773,14 @@ private fun LocalDirectoryBrowserContent(
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = entry.file.name,
+                                    text = entry.file.name.ifBlank { entry.file.absolutePath },
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "${entry.directChildCount} item(s) • Tap to open",
+                                    text = if (entry.directChildCount >= 0) "${entry.directChildCount} item(s) • Tap to open" else "Tap to open",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -664,22 +842,24 @@ private fun LocalDirectoryBrowserContent(
     }
 
     // Bottom action buttons
-    val targetLabel = if (currentDir.absolutePath == storageRootDir.absolutePath) {
-        "Internal Storage"
-    } else {
-        currentDir.name.ifBlank { "This Folder" }
+    val targetLabel = when {
+        currentDir.absolutePath == storageRootDir.absolutePath ||
+            currentDir.absolutePath == "/data/media/0" -> "Internal Storage"
+        else -> currentDir.name.ifBlank { currentDir.absolutePath }
     }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = if (showSystemPicker) Arrangement.SpaceBetween else Arrangement.End
     ) {
-        TextButton(
-            onClick = onUseSystemSafPicker,
-            modifier = Modifier.testTag("browser_system_picker_button")
-        ) {
-            Text("System Picker")
+        if (showSystemPicker) {
+            TextButton(
+                onClick = onUseSystemSafPicker,
+                modifier = Modifier.testTag("browser_system_picker_button")
+            ) {
+                Text("System Picker")
+            }
         }
 
         if (selectedEntries.isNotEmpty()) {
@@ -696,7 +876,7 @@ private fun LocalDirectoryBrowserContent(
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(Modifier.width(6.dp))
-                Text("Add Selected (${selectedEntries.size})")
+                Text("$confirmActionPrefix Selected (${selectedEntries.size})")
             }
         } else {
             Button(

@@ -99,25 +99,25 @@ fun RootTurboGuideSections(modifier: Modifier = Modifier) {
             GuideStepRow(
                 step = 2,
                 title = "One-Tap USB Tethering (NCM / RNDIS)",
-                body = "Plug the USB-C cable directly between your phone and tablet, then tap \"Enable USB Tether\" right inside LocalPulse's Root Turbo card (or toggle USB Tethering in Android Settings). Check the live USB badge to confirm \"USB 3.2 Gen 1 (5 Gbps)\" — if it says USB 2.0 (480 Mbps), swap your cable."
+                body = "Plug the USB-C cable directly between your phone and tablet, then tap \"One-Tap Enable USB 3.2 Tethering\" right inside LocalPulse's Root Turbo card (or toggle USB Tethering in Android Settings). Check the live USB badge to confirm \"USB 3.2 Gen 1 (5 Gbps)\"."
             )
             GuideStepRow(
                 step = 3,
                 title = "Apply Kernel Turbo on Both Devices",
-                body = "Open LocalPulse → Root Turbo on both devices, grant Magisk / KernelSU / APatch root access, and tap \"Apply 32 MB Kernel Turbo\". This raises Linux TCP windows, enables BBR (if supported), and disables power-save across all active Wi-Fi interfaces."
+                body = "Open LocalPulse → Root Turbo on both devices, grant Magisk / KernelSU / APatch root access, and tap \"Apply Kernel Turbo\". This raises Linux TCP windows to 16 MB, enables BBR (if supported), and disables power-save across active Wi-Fi interfaces without forcing unsafe CPU thermal overrides."
             )
             GuideStepRow(
                 step = 4,
-                title = "Arm Receiver, Enable Incremental Sync & Start",
-                body = "On the Tablet, tap \"Arm Root Turbo Receiver (Port 53318)\". On the Phone, pick the Tablet's USB IP (optionally add its Wi-Fi 6 IP in Dual-Link for combined USB + Wi-Fi streams), keep \"Incremental Sync\" & \"Fast Compression\" checked, and tap \"Start Root Turbo Clone\"."
+                title = "Arm Receiver, Choose Folders or Full Clone & Start",
+                body = "On the Tablet, tap \"Arm Root Turbo Receiver\". All cloned files & folders are dumped cleanly into Internal Storage/LocalPulse on the receiver. On the Phone, pick Whole Storage, specific Files & Folders, or Apps, keep \"Incremental Sync\" ON, and start."
             )
         }
 
-        // Method 2: Wi-Fi 6 Wireless Turbo
+        // Method 2: Wi-Fi 6 Wireless Turbo & Normal Mode Root
         GuideSectionCard(
             icon = Icons.Rounded.Wifi,
-            title = "Method 2: Wi-Fi 6 Wireless & Dual-Link Turbo (1+ Gbps)",
-            subtitle = "Cable-free 802.11ax or combined USB 3.2 + Wi-Fi 6 parallel streams"
+            title = "Method 2: Wi-Fi 6 Wireless, Dual-Link & Normal Mode Root",
+            subtitle = "Use 802.11ax, Dual-Link, or enable Root inside Standard LAN Send/Receive"
         ) {
             GuideStepRow(
                 step = 1,
@@ -126,26 +126,26 @@ fun RootTurboGuideSections(modifier: Modifier = Modifier) {
             )
             GuideStepRow(
                 step = 2,
-                title = "Apply Kernel Turbo & Parallel Streams",
-                body = "Tap \"Apply 32 MB Kernel Turbo\" on both devices to disable Wi-Fi power-save across wlan0/swlan0/ap0. Use 2x–4x Parallel Streams to saturate multi-core compression and Dual-Link (USB + Wi-Fi 6) transfers."
+                title = "Apply Kernel Turbo & Thermal-Safe Parallel Streams",
+                body = "Tap \"Apply Kernel Turbo\" on both devices and use 1x–3x Parallel Streams for sustained multi-gigabit speed without overloading thermal/PMIC limits or starving memory."
             )
             GuideStepRow(
                 step = 3,
-                title = "Incremental Resume & Safety",
-                body = "If a 100+ GB clone is interrupted, just start again with \"Incremental Sync\" ON — LocalPulse compares file sizes and timestamps via root and skips everything already copied to the tablet."
+                title = "Use Root Method in Normal Mode (Optional Toggle in Settings)",
+                body = "Even when NOT cloning a phone, you can enable \"Use Root Method in Normal Mode\" in Settings to browse protected folders (Android/data, /data/data), read large files via su -mm, and save received files straight to Downloads bypassing FUSE/SAF."
             )
         }
 
-        // Method 3: Full Phone Clone + Android/data + Apps + WhatsApp
+        // Method 3: Full Phone Clone + Selected Paths + Apps + WhatsApp
         GuideSectionCard(
             icon = Icons.Rounded.PhoneAndroid,
-            title = "Method 3: Full Phone → Tablet Clone & WhatsApp",
-            subtitle = "Internal Storage, Android/data, User Apps & WhatsApp Backups"
+            title = "Method 3: Full Clone, Selected Folders & WhatsApp",
+            subtitle = "Everything dumped cleanly into Internal Storage/LocalPulse on receiver"
         ) {
             GuideStepRow(
                 step = 1,
-                title = "What Gets Cloned Automatically",
-                body = "• Internal Storage: /data/media/0 (DCIM, Download, Documents, Pictures, Movies)\n• Android/data & Android/obb: Full app external data & game OBBs (root bypasses Android 11+ restrictions)\n• Selected User Apps: Base + split APKs installed automatically via pm install-create, plus /data/data/<pkg> with automatic UID (chown) & SELinux (restorecon) repair."
+                title = "What Gets Cloned & Where It Lands",
+                body = "• Whole Internal Storage, Android/data, Android/obb, WhatsApp Media, and custom Selected Files & Folders all dump cleanly into Internal Storage/LocalPulse/ on the receiver device with original subfolder structure intact.\n• Selected User Apps install via serialized pm install-create (with APK backups saved under LocalPulse/Apps/) plus /data/data/<pkg> with automatic UID & SELinux repair."
             )
             GuideStepRow(
                 step = 2,
@@ -154,8 +154,8 @@ fun RootTurboGuideSections(modifier: Modifier = Modifier) {
             )
             GuideStepRow(
                 step = 3,
-                title = "WhatsApp on the Tablet (Important Security Note)",
-                body = "LocalPulse clones WhatsApp's APK, /data/data/com.whatsapp, and all local Databases + Media folders. Because Android hardware Keystore tokens are bound to your phone's security chip, WhatsApp may ask to verify your number on first launch — once verified, it will detect and restore your full local backup offline immediately. Tip: If you want WhatsApp active on BOTH your phone and tablet simultaneously without logging out your phone, use WhatsApp's built-in \"Link as companion device\" QR option."
+                title = "Reboot-Safe Checkpoint Resume",
+                body = "LocalPulse saves a persistent clone checkpoint automatically before streaming. If either device restarts mid-transfer, reopen Root Turbo & Device Clone and tap \"Resume (Skip Existing)\" — files already saved in LocalPulse/ are skipped."
             )
         }
 
@@ -175,7 +175,7 @@ fun RootTurboGuideSections(modifier: Modifier = Modifier) {
             )
             GuideBulletRow(
                 icon = Icons.Rounded.Chat,
-                text = "Apps crashing after restore? Reboot the tablet once after a large /data/data clone so PackageManager and MediaStore re-index all restored permissions and media."
+                text = "Apps crashing after restore? Reboot the receiver once after a large /data/data clone so PackageManager and MediaStore re-index all restored permissions and media."
             )
             GuideBulletRow(
                 icon = Icons.Rounded.PhoneAndroid,

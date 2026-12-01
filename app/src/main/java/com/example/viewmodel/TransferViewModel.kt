@@ -27,7 +27,9 @@ import com.example.network.NetworkUtils
 import com.example.network.ResumableUploadClient
 import com.example.network.TlsCertManager
 import com.example.root.InstalledAppItem
+import com.example.root.RootCloneCheckpoint
 import com.example.root.RootCloneOptions
+import com.example.root.RootDirEntry
 import com.example.root.RootEnvironmentStatus
 import com.example.root.RootTurboManager
 import com.example.root.RootTurboStreamEngine
@@ -50,17 +52,22 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     private val appContext = application.applicationContext
     private val settingsStore = SettingsStore(appContext)
-    private val storage = PartialStorageManager(appContext)
-    private val fileResolver = FileResolver(appContext)
-    private val reconnectMonitor = NetworkReconnectMonitor(appContext)
     private val rootTurboManager = RootTurboManager(appContext)
+    private val storage = PartialStorageManager(
+        context = appContext,
+        rootManager = rootTurboManager,
+        useRootWriteProvider = { _settings.value.useRootInNormalMode }
+    )
+    private val fileResolver = FileResolver(appContext, rootTurboManager)
+    private val reconnectMonitor = NetworkReconnectMonitor(appContext)
     private val rootTurboEngine = RootTurboStreamEngine(appContext, viewModelScope, rootTurboManager)
 
     private val uploadClient = ResumableUploadClient(
         context = appContext,
         storage = storage,
         settingsProvider = { _settings.value },
-        reconnectEvents = reconnectMonitor.reconnectEvents
+        reconnectEvents = reconnectMonitor.reconnectEvents,
+        rootManager = rootTurboManager
     )
 
     private val _settings = MutableStateFlow(AppSettings())
@@ -116,6 +123,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     val isLoadingInstalledApps: StateFlow<Boolean> = _isLoadingInstalledApps.asStateFlow()
 
     val rootTurboTransferState: StateFlow<RootTurboTransferState> = rootTurboEngine.state
+    val pendingRootCloneCheckpoint: StateFlow<RootCloneCheckpoint?> = rootTurboEngine.pendingCheckpoint
 
     private val discoveryManager = LanDiscoveryManager(
         context = appContext,
@@ -204,6 +212,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             lastHttpsMode = initial.httpsEnabled
             server.start(initial.port, initial.httpsEnabled)
             discoveryManager.start()
+            if (initial.useRootInNormalMode) {
+                refreshRootDiagnostics()
+            }
 
             settingsStore.settingsFlow.collectLatest { updated ->
                 val portChanged = lastBoundPort != -1 && updated.port != lastBoundPort
@@ -379,11 +390,26 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         addLocalEntries(listOf(directory))
     }
 
+    suspend fun listRootDirectory(path: String): List<RootDirEntry> =
+        rootTurboManager.listRootDirectory(path)
+
     fun addLocalEntries(entries: List<File>) {
         if (entries.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             _isResolvingSelection.value = true
-            val items = fileResolver.resolveLocalEntries(entries, maxFiles = 10_000)
+            val requiresRootRead = entries.any { entry ->
+                val abs = entry.absolutePath
+                !entry.exists() ||
+                    !entry.canRead() ||
+                    abs.startsWith("/data/") ||
+                    abs.contains("/Android/data") ||
+                    abs.contains("/Android/obb")
+            }
+            val items = fileResolver.resolveLocalEntries(
+                entries = entries,
+                maxFiles = 10_000,
+                useRootFallback = _settings.value.useRootInNormalMode || requiresRootRead
+            )
             if (items.isEmpty()) {
                 emitMessage("Selected folder(s)/file(s) are empty or unreadable")
             } else {
@@ -783,6 +809,25 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun updateUseRootInNormalMode(enabled: Boolean) = viewModelScope.launch {
+        if (enabled) {
+            _isCheckingRoot.value = true
+            val status = rootTurboManager.inspectEnvironment()
+            _rootStatus.value = status
+            _isCheckingRoot.value = false
+            if (!status.isRootGranted) {
+                settingsStore.updateUseRootInNormalMode(false)
+                emitMessage("Root access (su) was not granted — Normal Mode uses standard Android APIs")
+                return@launch
+            }
+            settingsStore.updateUseRootInNormalMode(true)
+            emitMessage("Root method active in Normal Mode (zero-FUSE read/write + protected folders)")
+        } else {
+            settingsStore.updateUseRootInNormalMode(false)
+            emitMessage("Normal Mode switched back to standard Android APIs")
+        }
+    }
+
     fun startRootCloneSend(targetIp: String, options: RootCloneOptions) {
         val cleanIp = targetIp.trim()
         if (cleanIp.isEmpty()) {
@@ -790,7 +835,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             return
         }
         if (!options.hasAnythingSelected) {
-            emitMessage("Select at least one data category or app to clone")
+            emitMessage("Select at least one data category, folder/file, or app to clone")
             return
         }
         rootTurboEngine.startCloneSend(
@@ -798,6 +843,30 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             senderAlias = _settings.value.alias,
             options = options
         )
+    }
+
+    fun resumeRootCloneCheckpoint(cp: RootCloneCheckpoint) {
+        rootTurboEngine.startCloneSend(
+            targetIp = cp.targetIp,
+            senderAlias = _settings.value.alias,
+            options = RootCloneOptions(
+                includeInternalStorage = cp.includeInternalStorage,
+                includeAndroidDataAndObb = cp.includeAndroidDataAndObb,
+                includeWhatsAppFull = cp.includeWhatsAppFull,
+                selectedAppPackages = cp.selectedAppPackages,
+                selectedPaths = cp.selectedPaths,
+                skipExistingFiles = true,
+                compressAppData = cp.compressAppData,
+                parallelStreams = cp.parallelStreams,
+                secondaryTargetIp = cp.secondaryTargetIp
+            )
+        )
+        emitMessage("Resuming interrupted clone (skipping existing files)...")
+    }
+
+    fun discardRootCloneCheckpoint() {
+        rootTurboEngine.clearCheckpoint()
+        emitMessage("Cleared interrupted clone checkpoint")
     }
 
     fun cancelRootTurboTransfer() {

@@ -328,5 +328,6 @@ data class AppSettings(
     val httpsEnabled: Boolean = false,
     val maxParallelStreams: Int = 3,
     val rootTurboEnabled: Boolean = false,
+    val useRootInNormalMode: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM
 )

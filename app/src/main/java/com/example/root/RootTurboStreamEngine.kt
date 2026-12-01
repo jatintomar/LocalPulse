@@ -1,6 +1,7 @@
 package com.example.root
 
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
@@ -19,6 +20,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
@@ -49,6 +52,7 @@ enum class RootClonePhase {
     INDEXING,
     STREAMING_STORAGE,
     STREAMING_ANDROID_DATA,
+    STREAMING_SELECTED,
     CLONING_WHATSAPP,
     CLONING_APPS,
     RESTORING_PERMISSIONS,
@@ -62,14 +66,33 @@ data class RootCloneOptions(
     val includeAndroidDataAndObb: Boolean = true,
     val includeWhatsAppFull: Boolean = true,
     val selectedAppPackages: List<String> = emptyList(),
+    val selectedPaths: List<String> = emptyList(),
     val skipExistingFiles: Boolean = true,
     val compressAppData: Boolean = true,
     val parallelStreams: Int = 2,
     val secondaryTargetIp: String = ""
 ) {
     val hasAnythingSelected: Boolean
-        get() = includeInternalStorage || includeAndroidDataAndObb || includeWhatsAppFull || selectedAppPackages.isNotEmpty()
+        get() = includeInternalStorage ||
+            includeAndroidDataAndObb ||
+            includeWhatsAppFull ||
+            selectedAppPackages.isNotEmpty() ||
+            selectedPaths.isNotEmpty()
 }
+
+@JsonClass(generateAdapter = true)
+data class RootCloneCheckpoint(
+    val targetIp: String,
+    val secondaryTargetIp: String = "",
+    val includeInternalStorage: Boolean = true,
+    val includeAndroidDataAndObb: Boolean = true,
+    val includeWhatsAppFull: Boolean = true,
+    val selectedAppPackages: List<String> = emptyList(),
+    val selectedPaths: List<String> = emptyList(),
+    val compressAppData: Boolean = true,
+    val parallelStreams: Int = 2,
+    val startedAtMs: Long = 0L
+)
 
 data class RootTurboTransferState(
     val isRunning: Boolean = false,
@@ -129,12 +152,10 @@ private sealed class CloneWorkTask {
 
 /**
  * Raw-TCP Zero-FUSE Root Turbo Stream Engine (Port 53318):
- * - Parallel TCP worker streams (`LPT2` control + `LPW2` workers) with optional Dual-Link
- *   (USB 3.2 Gen 1 + Wi-Fi 6 simultaneously)
- * - Incremental file-index handshake comparing size & mtime via root `stat` so unchanged files
- *   are skipped on `/data/media/0`, `Android/data`, `Android/obb`, and WhatsApp folders
- * - Adaptive native JNI Deflate (`BEST_SPEED`) chunk compression for `/data/data` & compressible data
- * - Temporary `renice` / `ionice` / CPU governor + WakeLock + High-Perf Wi-Fi Lock boost with full restore
+ * - Dumps all cloned files & folders cleanly into `/data/media/0/LocalPulse` on the receiver
+ * - Crash-safe 2 MB sockets / 1 MB chunk buffers / serialized `pm install` + dirty-page flush
+ * - Persistent reboot checkpoint so interrupted clones auto-offer Incremental Resume
+ * - Supports Whole Storage, Android/data & OBB, custom selected Files & Folders, Installed Apps & WhatsApp
  */
 class RootTurboStreamEngine(
     private val context: Context,
@@ -143,20 +164,25 @@ class RootTurboStreamEngine(
 ) {
     companion object {
         const val ROOT_TURBO_PORT = 53318
+        const val RECEIVER_CLONE_ROOT = "/data/media/0/LocalPulse"
+        private const val SENDER_STORAGE_ROOT = "/data/media/0"
+
         private const val PROTOCOL_MAGIC_V1 = 0x4C505431 // "LPT1"
         private const val PROTOCOL_MAGIC_V2 = 0x4C505432 // "LPT2" control
         private const val PROTOCOL_WORKER_V2 = 0x4C505732 // "LPW2" parallel worker
 
-        private const val SOCKET_BUF_BYTES = 4 * 1024 * 1024 // 4 MB
-        private const val CHUNK_BUF_BYTES = 2 * 1024 * 1024  // 2 MB
-        private const val BATCH_MAX_FILES = 250
-        private const val BATCH_MAX_BYTES = 96L * 1024L * 1024L
+        // Crash-safe buffer sizing prevents kernel skb/LMKD OOM and watchdog panics on sustained USB 3.2 runs
+        private const val SOCKET_BUF_BYTES = 2 * 1024 * 1024 // 2 MB
+        private const val CHUNK_BUF_BYTES = 1024 * 1024      // 1 MB
+        private const val BATCH_MAX_FILES = 200
+        private const val BATCH_MAX_BYTES = 64L * 1024L * 1024L
 
         private const val SECTION_INTERNAL_STORAGE: Byte = 1
         private const val SECTION_ANDROID_DATA: Byte = 2
         private const val SECTION_WHATSAPP_MEDIA: Byte = 3
         private const val SECTION_APP_APKS: Byte = 4
         private const val SECTION_APP_DATA: Byte = 5
+        private const val SECTION_SELECTED_ENTRIES: Byte = 6
         private const val CMD_QUERY_INDEX: Byte = 10
         private const val CMD_FINALIZE_MEDIA: Byte = 11
         private const val SECTION_END: Byte = 99
@@ -167,9 +193,12 @@ class RootTurboStreamEngine(
         private const val SCOPE_INTERNAL_STORAGE: Byte = 1
         private const val SCOPE_ANDROID_DATA: Byte = 2
         private const val SCOPE_WHATSAPP_MEDIA: Byte = 3
+        private const val SCOPE_SELECTED_ENTRIES: Byte = 4
     }
 
     private val handshakeAdapter = NetworkUtils.moshi.adapter(RootTurboHandshakeDto::class.java)
+    private val checkpointAdapter = NetworkUtils.moshi.adapter(RootCloneCheckpoint::class.java)
+    private val checkpointFile = File(context.filesDir, "root_clone_checkpoint.json")
 
     private val _state = MutableStateFlow(RootTurboTransferState())
     val state: StateFlow<RootTurboTransferState> = _state.asStateFlow()
@@ -183,6 +212,9 @@ class RootTurboStreamEngine(
 
     private val receiveSessions = ConcurrentHashMap<String, ReceiveCloneContext>()
 
+    private val _pendingCheckpoint = MutableStateFlow<RootCloneCheckpoint?>(loadCheckpointFromDisk())
+    val pendingCheckpoint: StateFlow<RootCloneCheckpoint?> = _pendingCheckpoint.asStateFlow()
+
     private class ReceiveCloneContext(
         val sessionId: String,
         val handshake: RootTurboHandshakeDto,
@@ -193,8 +225,32 @@ class RootTurboStreamEngine(
         val lastUiEmitMs: AtomicLong = AtomicLong(0L),
         val completedApps: AtomicInteger = AtomicInteger(0),
         val touchedMediaRoot: AtomicBoolean = AtomicBoolean(false),
-        val compressionSavedBytes: AtomicLong = AtomicLong(0L)
+        val compressionSavedBytes: AtomicLong = AtomicLong(0L),
+        val apkInstallMutex: Mutex = Mutex(),
+        val completedSectionCount: AtomicInteger = AtomicInteger(0)
     )
+
+    private fun loadCheckpointFromDisk(): RootCloneCheckpoint? {
+        if (!checkpointFile.exists()) return null
+        return runCatching { checkpointAdapter.fromJson(checkpointFile.readText()) }.getOrNull()
+    }
+
+    private fun saveCheckpointToDisk(cp: RootCloneCheckpoint) {
+        runCatching {
+            val tmp = File(checkpointFile.parentFile, "${checkpointFile.name}.tmp")
+            tmp.writeText(checkpointAdapter.toJson(cp))
+            if (!tmp.renameTo(checkpointFile)) {
+                checkpointFile.writeText(tmp.readText())
+                tmp.delete()
+            }
+            _pendingCheckpoint.value = cp
+        }
+    }
+
+    fun clearCheckpoint() {
+        runCatching { checkpointFile.delete() }
+        _pendingCheckpoint.value = null
+    }
 
     private fun appendLog(msg: String) = synchronized(this) {
         val current = _state.value
@@ -269,8 +325,8 @@ class RootTurboStreamEngine(
                     isReceiverArmed = true,
                     isSending = false,
                     phase = RootClonePhase.LISTENING,
-                    currentSectionLabel = "Waiting for Root Turbo sender on port $ROOT_TURBO_PORT...",
-                    recentLogs = listOf("Root Turbo V2 receiver armed on TCP port $ROOT_TURBO_PORT (4 MB buffers + multi-stream)")
+                    currentSectionLabel = "Waiting for sender on port $ROOT_TURBO_PORT (saves to Internal Storage/LocalPulse)...",
+                    recentLogs = listOf("Root Turbo V2 receiver armed on TCP port $ROOT_TURBO_PORT (2 MB crash-safe buffers, dumps to LocalPulse/)")
                 )
 
                 while (isActive && !server.isClosed) {
@@ -323,6 +379,7 @@ class RootTurboStreamEngine(
 
     fun cancelActiveTransfer() {
         cancelFlag.set(true)
+        clearCheckpoint()
         activeProcesses.forEach { runCatching { it.destroyForcibly() } }
         activeProcesses.clear()
         activeSockets.forEach { runCatching { it.close() } }
@@ -348,9 +405,24 @@ class RootTurboStreamEngine(
         if (!options.hasAnythingSelected) return
         cancelFlag.set(false)
 
-        val streamCount = options.parallelStreams.coerceIn(1, 4)
+        val streamCount = options.parallelStreams.coerceIn(1, 3)
         val primaryIp = targetIp.trim()
         val secondaryIp = options.secondaryTargetIp.trim().takeIf { it.isNotEmpty() && it != primaryIp }
+
+        saveCheckpointToDisk(
+            RootCloneCheckpoint(
+                targetIp = primaryIp,
+                secondaryTargetIp = secondaryIp.orEmpty(),
+                includeInternalStorage = options.includeInternalStorage,
+                includeAndroidDataAndObb = options.includeAndroidDataAndObb,
+                includeWhatsAppFull = options.includeWhatsAppFull,
+                selectedAppPackages = options.selectedAppPackages,
+                selectedPaths = options.selectedPaths,
+                compressAppData = options.compressAppData,
+                parallelStreams = streamCount,
+                startedAtMs = System.currentTimeMillis()
+            )
+        )
 
         senderJob = scope.launch(Dispatchers.IO) {
             val startedAt = System.currentTimeMillis()
@@ -388,7 +460,7 @@ class RootTurboStreamEngine(
             val boostSession = runCatching { rootManager.boostTransferProcessPriority() }.getOrNull()
             if (boostSession?.applied == true) {
                 _state.value = _state.value.copy(boostActive = true)
-                appendLog("CPU/I-O Priority Boost active (renice/ionice + performance governor)")
+                appendLog("Gentle I/O & scheduler priority active (thermal-safe)")
             }
 
             val totalSentBytes = AtomicLong(0L)
@@ -539,6 +611,20 @@ class RootTurboStreamEngine(
                     )
                 }
 
+                if (options.selectedPaths.isNotEmpty()) {
+                    enqueueSelectedPathsWork(
+                        selectedPaths = options.selectedPaths,
+                        skipExisting = options.skipExistingFiles,
+                        allowCompression = options.compressAppData,
+                        ctrlOut = ctrlOut,
+                        ctrlInp = ctrlInp,
+                        taskQueue = taskQueue,
+                        skippedFilesCount = skippedFilesCount,
+                        skippedBytesSaved = skippedBytesSaved,
+                        reportProgress = ::reportProgress
+                    )
+                }
+
                 for (pkg in allPackages) {
                     taskQueue.trySend(
                         CloneWorkTask.AppBundle(
@@ -604,6 +690,9 @@ class RootTurboStreamEngine(
                 )
 
                 val ackOk = runCatching { ctrlInp.readInt() == PROTOCOL_MAGIC_V2 }.getOrDefault(true)
+                if (ackOk) {
+                    clearCheckpoint()
+                }
                 _state.value = _state.value.copy(
                     isRunning = false,
                     isSending = false,
@@ -615,12 +704,12 @@ class RootTurboStreamEngine(
                     skippedBytesSaved = skippedBytesSaved.get(),
                     compressionSavedBytes = compressionSavedBytes.get(),
                     completedAppsCount = completedAppsCount.get(),
-                    currentSectionLabel = if (ackOk) "Root Turbo Clone completed successfully" else "Receiver reported finalize error",
+                    currentSectionLabel = if (ackOk) "Cloned to receiver LocalPulse folder!" else "Receiver reported finalize error",
                     errorMessage = if (ackOk) null else "Receiver failed during finalization"
                 )
                 appendLog(
                     buildString {
-                        append(if (ackOk) "Clone completed!" else "Finalization warning")
+                        append(if (ackOk) "Clone completed into /LocalPulse!" else "Finalization warning")
                         if (skippedFilesCount.get() > 0) {
                             append(" Skipped ${skippedFilesCount.get()} unchanged (${NetworkUtils.formatBytes(skippedBytesSaved.get())}).")
                         }
@@ -789,38 +878,174 @@ class RootTurboStreamEngine(
         }
     }
 
+    private suspend fun enqueueSelectedPathsWork(
+        selectedPaths: List<String>,
+        skipExisting: Boolean,
+        allowCompression: Boolean,
+        ctrlOut: DataOutputStream,
+        ctrlInp: DataInputStream,
+        taskQueue: Channel<CloneWorkTask>,
+        skippedFilesCount: AtomicInteger,
+        skippedBytesSaved: AtomicLong,
+        reportProgress: (Long, RootClonePhase, String, Boolean) -> Unit
+    ) {
+        ensureActiveTransfer()
+        val distinctPaths = selectedPaths.map { rootManager.toRootStoragePath(it).trimEnd('/') }
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (distinctPaths.isEmpty()) return
+
+        // Group entries by baseDir so paths under /data/media/0 keep their full relative subpath inside LocalPulse
+        val groupedByBase = LinkedHashMap<String, MutableList<String>>()
+        for (raw in distinctPaths) {
+            val (baseDir, relArg) = when {
+                raw == SENDER_STORAGE_ROOT -> SENDER_STORAGE_ROOT to "."
+                raw.startsWith("$SENDER_STORAGE_ROOT/") -> SENDER_STORAGE_ROOT to raw.removePrefix("$SENDER_STORAGE_ROOT/")
+                else -> {
+                    val f = File(raw)
+                    val parent = f.parentFile?.absolutePath ?: "/"
+                    parent to f.name.ifBlank { "." }
+                }
+            }
+            groupedByBase.getOrPut(baseDir) { mutableListOf() }.add(relArg)
+        }
+
+        if (!skipExisting) {
+            var batchIdx = 1
+            for ((baseDir, targets) in groupedByBase) {
+                taskQueue.trySend(
+                    CloneWorkTask.TarBatch(
+                        sectionType = SECTION_SELECTED_ENTRIES,
+                        baseDir = baseDir,
+                        phase = RootClonePhase.STREAMING_SELECTED,
+                        label = "Streaming selected files/folders (group #$batchIdx)...",
+                        relativePaths = targets,
+                        allowCompression = allowCompression
+                    )
+                )
+                batchIdx++
+            }
+            return
+        }
+
+        reportProgress(0L, RootClonePhase.INDEXING, "Indexing selected files/folders for incremental resume...", true)
+        appendLog("Comparing selected files/folders against receiver LocalPulse...")
+
+        ctrlOut.writeByte(CMD_QUERY_INDEX.toInt())
+        ctrlOut.writeByte(SCOPE_SELECTED_ENTRIES.toInt())
+        ctrlOut.flush()
+
+        val remoteLen = ctrlInp.readInt().coerceAtLeast(0)
+        val remoteCompressed = ByteArray(remoteLen)
+        if (remoteLen > 0) ctrlInp.readFully(remoteCompressed)
+        val remoteMap = parseCompressedIndex(remoteCompressed)
+
+        var totalSkipped = 0
+        var totalSaved = 0L
+        var batchIdx = 1
+
+        for ((baseDir, targets) in groupedByBase) {
+            val quotedTargets = targets.joinToString(" ") { rootManager.shellQuote(it) }
+            val scanCmd = """
+                cd ${rootManager.shellQuote(baseDir)} 2>/dev/null || exit 0
+                find $quotedTargets -type f ! -path '*/.trashed*' ! -path '*/.thumbnails*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
+            """.trimIndent()
+            val scanRes = rootManager.runRootCommand(scanCmd, timeoutSeconds = 60)
+            val entries = parseRawIndexLines(scanRes.stdout)
+            val toTransfer = mutableListOf<IndexedFileEntry>()
+            for (entry in entries) {
+                val remote = remoteMap[entry.relativePath]
+                if (remote != null && remote.first == entry.size && abs(remote.second - entry.mtimeSec) <= 2L) {
+                    totalSkipped++
+                    totalSaved += entry.size
+                } else {
+                    toTransfer.add(entry)
+                }
+            }
+            var currentBatch = mutableListOf<String>()
+            var currentBytes = 0L
+            for (entry in toTransfer) {
+                if (entry.relativePath.contains('\n') || entry.relativePath.contains('\r')) continue
+                currentBatch.add(entry.relativePath)
+                currentBytes += entry.size
+                if (currentBatch.size >= BATCH_MAX_FILES || currentBytes >= BATCH_MAX_BYTES) {
+                    taskQueue.trySend(
+                        CloneWorkTask.TarBatch(
+                            sectionType = SECTION_SELECTED_ENTRIES,
+                            baseDir = baseDir,
+                            phase = RootClonePhase.STREAMING_SELECTED,
+                            label = "Streaming selected files/folders (batch #$batchIdx)...",
+                            relativePaths = currentBatch,
+                            allowCompression = allowCompression
+                        )
+                    )
+                    batchIdx++
+                    currentBatch = mutableListOf()
+                    currentBytes = 0L
+                }
+            }
+            if (currentBatch.isNotEmpty()) {
+                taskQueue.trySend(
+                    CloneWorkTask.TarBatch(
+                        sectionType = SECTION_SELECTED_ENTRIES,
+                        baseDir = baseDir,
+                        phase = RootClonePhase.STREAMING_SELECTED,
+                        label = "Streaming selected files/folders (batch #$batchIdx)...",
+                        relativePaths = currentBatch,
+                        allowCompression = allowCompression
+                    )
+                )
+                batchIdx++
+            }
+        }
+
+        if (totalSkipped > 0) {
+            skippedFilesCount.addAndGet(totalSkipped)
+            skippedBytesSaved.addAndGet(totalSaved)
+            appendLog("Selected entries: skipped $totalSkipped unchanged (${NetworkUtils.formatBytes(totalSaved)})")
+        }
+    }
+
     private suspend fun scanLocalIndexForScope(scopeId: Byte): List<IndexedFileEntry> {
-        val cmd = buildIndexShellCommand(scopeId)
+        val cmd = buildIndexShellCommand(scopeId, rootBaseDir = SENDER_STORAGE_ROOT)
         val res = rootManager.runRootCommand(cmd, timeoutSeconds = 90)
         if (!res.isSuccess && res.stdout.isBlank()) return emptyList()
         return parseRawIndexLines(res.stdout)
     }
 
-    private fun buildIndexShellCommand(scopeId: Byte): String = when (scopeId) {
-        SCOPE_INTERNAL_STORAGE -> """
-            cd /data/media/0 2>/dev/null || exit 0
-            find . -type f ! -path './Android/data/*' ! -path './Android/obb/*' ! -path './Android/media/com.whatsapp/*' ! -path './.trashed*' ! -path './.thumbnails/*' -print0 2>/dev/null | xargs -0 stat -c '%s|%Y|%n' 2>/dev/null || true
-        """.trimIndent()
+    private fun buildIndexShellCommand(scopeId: Byte, rootBaseDir: String): String {
+        val qBase = rootManager.shellQuote(rootBaseDir)
+        return when (scopeId) {
+            SCOPE_INTERNAL_STORAGE -> """
+                cd $qBase 2>/dev/null || exit 0
+                find . -type f ! -path './Android/data/*' ! -path './Android/obb/*' ! -path './Android/media/com.whatsapp/*' ! -path './.trashed*' ! -path './.thumbnails/*' -print0 2>/dev/null | xargs -0 stat -c '%s|%Y|%n' 2>/dev/null || true
+            """.trimIndent()
 
-        SCOPE_ANDROID_DATA -> """
-            cd /data/media/0 2>/dev/null || exit 0
-            TARGETS=""
-            [ -d "Android/data" ] && TARGETS="${'$'}TARGETS Android/data"
-            [ -d "Android/obb" ] && TARGETS="${'$'}TARGETS Android/obb"
-            if [ -n "${'$'}TARGETS" ]; then
-                find ${'$'}TARGETS -type f -print0 2>/dev/null | xargs -0 stat -c '%s|%Y|%n' 2>/dev/null || true
-            fi
-        """.trimIndent()
+            SCOPE_ANDROID_DATA -> """
+                cd $qBase 2>/dev/null || exit 0
+                TARGETS=""
+                [ -d "Android/data" ] && TARGETS="${'$'}TARGETS Android/data"
+                [ -d "Android/obb" ] && TARGETS="${'$'}TARGETS Android/obb"
+                if [ -n "${'$'}TARGETS" ]; then
+                    find ${'$'}TARGETS -type f -print0 2>/dev/null | xargs -0 stat -c '%s|%Y|%n' 2>/dev/null || true
+                fi
+            """.trimIndent()
 
-        else -> """
-            cd /data/media/0 2>/dev/null || exit 0
-            TARGETS=""
-            [ -d "Android/media/com.whatsapp" ] && TARGETS="${'$'}TARGETS Android/media/com.whatsapp"
-            [ -d "WhatsApp" ] && TARGETS="${'$'}TARGETS WhatsApp"
-            if [ -n "${'$'}TARGETS" ]; then
-                find ${'$'}TARGETS -type f -print0 2>/dev/null | xargs -0 stat -c '%s|%Y|%n' 2>/dev/null || true
-            fi
-        """.trimIndent()
+            SCOPE_SELECTED_ENTRIES -> """
+                cd $qBase 2>/dev/null || exit 0
+                find . -type f ! -path './.trashed*' ! -path './.thumbnails*' -print0 2>/dev/null | xargs -0 stat -c '%s|%Y|%n' 2>/dev/null || true
+            """.trimIndent()
+
+            else -> """
+                cd $qBase 2>/dev/null || exit 0
+                TARGETS=""
+                [ -d "Android/media/com.whatsapp" ] && TARGETS="${'$'}TARGETS Android/media/com.whatsapp"
+                [ -d "WhatsApp" ] && TARGETS="${'$'}TARGETS WhatsApp"
+                if [ -n "${'$'}TARGETS" ]; then
+                    find ${'$'}TARGETS -type f -print0 2>/dev/null | xargs -0 stat -c '%s|%Y|%n' 2>/dev/null || true
+                fi
+            """.trimIndent()
+        }
     }
 
     private fun parseRawIndexLines(rawText: String): List<IndexedFileEntry> {
@@ -1082,8 +1307,11 @@ class RootTurboStreamEngine(
                 when (cmd) {
                     CMD_QUERY_INDEX -> {
                         val scopeId = inp.readByte()
-                        reportReceiveProgress(ctx, 0L, RootClonePhase.INDEXING, "Scanning local index for incremental resume...", true)
-                        val rawStdout = rootManager.runRootCommand(buildIndexShellCommand(scopeId), timeoutSeconds = 90).stdout
+                        reportReceiveProgress(ctx, 0L, RootClonePhase.INDEXING, "Scanning LocalPulse index for incremental resume...", true)
+                        val rawStdout = rootManager.runRootCommand(
+                            buildIndexShellCommand(scopeId, rootBaseDir = RECEIVER_CLONE_ROOT),
+                            timeoutSeconds = 90
+                        ).stdout
                         val compressed = compressIndexBytes(rawStdout)
                         out.writeInt(compressed.size)
                         if (compressed.isNotEmpty()) out.write(compressed)
@@ -1091,16 +1319,24 @@ class RootTurboStreamEngine(
                     }
                     CMD_FINALIZE_MEDIA -> {
                         if (ctx.touchedMediaRoot.get()) {
-                            reportReceiveProgress(ctx, 0L, RootClonePhase.RESTORING_PERMISSIONS, "Restoring media ownership & SELinux contexts...", true)
-                            appendLog("Restoring /data/media/0 permissions & SELinux labels...")
+                            reportReceiveProgress(ctx, 0L, RootClonePhase.RESTORING_PERMISSIONS, "Restoring LocalPulse ownership, SELinux & syncing...", true)
+                            appendLog("Finalizing $RECEIVER_CLONE_ROOT ownership & MediaStore...")
                             rootManager.runRootCommand(
-                                "chown -R media_rw:media_rw /data/media/0/Android/media/com.whatsapp /data/media/0/Download >/dev/null 2>&1 || true; restorecon -RF /data/media/0/Android/media/com.whatsapp >/dev/null 2>&1 || true",
-                                timeoutSeconds = 45
+                                "mkdir -p $RECEIVER_CLONE_ROOT && chown -R media_rw:media_rw $RECEIVER_CLONE_ROOT >/dev/null 2>&1 || true; restorecon -RF $RECEIVER_CLONE_ROOT >/dev/null 2>&1 || true; sync",
+                                timeoutSeconds = 60
                             )
+                            runCatching {
+                                MediaScannerConnection.scanFile(
+                                    context,
+                                    arrayOf(rootManager.toEmulatedStoragePath(RECEIVER_CLONE_ROOT)),
+                                    null,
+                                    null
+                                )
+                            }
                         }
                         out.writeInt(PROTOCOL_MAGIC_V2)
                         out.flush()
-                        appendLog("Root Turbo V2 restore finished!")
+                        appendLog("Root Turbo V2 clone dumped to Internal Storage/LocalPulse!")
                         _state.value = _state.value.copy(
                             isRunning = false,
                             boostActive = false,
@@ -1109,7 +1345,7 @@ class RootTurboStreamEngine(
                             bytesPerSecond = 0L,
                             compressionSavedBytes = ctx.compressionSavedBytes.get(),
                             completedAppsCount = ctx.completedApps.get(),
-                            currentSectionLabel = "Clone restored successfully! Ready for next session."
+                            currentSectionLabel = "Clone saved in Internal Storage/LocalPulse! Ready."
                         )
                         break
                     }
@@ -1216,11 +1452,19 @@ class RootTurboStreamEngine(
         }
 
         if (ctx.touchedMediaRoot.get()) {
-            reportReceiveProgress(ctx, 0L, RootClonePhase.RESTORING_PERMISSIONS, "Restoring media ownership & SELinux contexts...", true)
+            reportReceiveProgress(ctx, 0L, RootClonePhase.RESTORING_PERMISSIONS, "Restoring LocalPulse ownership & SELinux contexts...", true)
             rootManager.runRootCommand(
-                "chown -R media_rw:media_rw /data/media/0/Android/media/com.whatsapp /data/media/0/Download >/dev/null 2>&1 || true; restorecon -RF /data/media/0/Android/media/com.whatsapp >/dev/null 2>&1 || true",
-                timeoutSeconds = 45
+                "mkdir -p $RECEIVER_CLONE_ROOT && chown -R media_rw:media_rw $RECEIVER_CLONE_ROOT >/dev/null 2>&1 || true; restorecon -RF $RECEIVER_CLONE_ROOT >/dev/null 2>&1 || true; sync",
+                timeoutSeconds = 60
             )
+            runCatching {
+                MediaScannerConnection.scanFile(
+                    context,
+                    arrayOf(rootManager.toEmulatedStoragePath(RECEIVER_CLONE_ROOT)),
+                    null,
+                    null
+                )
+            }
         }
 
         out.writeInt(PROTOCOL_MAGIC_V1)
@@ -1230,7 +1474,7 @@ class RootTurboStreamEngine(
             phase = RootClonePhase.COMPLETED,
             bytesTransferred = ctx.totalReceivedBytes.get(),
             bytesPerSecond = 0L,
-            currentSectionLabel = "Clone restored successfully! Ready for next session."
+            currentSectionLabel = "Clone saved in Internal Storage/LocalPulse! Ready."
         )
     }
 
@@ -1245,40 +1489,62 @@ class RootTurboStreamEngine(
         when (sectionType) {
             SECTION_INTERNAL_STORAGE -> {
                 ctx.touchedMediaRoot.set(true)
-                reportReceiveProgress(ctx, 0L, RootClonePhase.STREAMING_STORAGE, "Extracting /data/media/0 (Internal Storage)...", true)
+                reportReceiveProgress(ctx, 0L, RootClonePhase.STREAMING_STORAGE, "Dumping Internal Storage → LocalPulse/...", true)
                 pipeChunkedSectionIntoRootCommand(
                     inp = inp,
-                    rootCommand = "mkdir -p /data/media/0 && tar -xpf - -C /data/media/0 2>/dev/null || true",
+                    rootCommand = "mkdir -p $RECEIVER_CLONE_ROOT && tar -xpf - -C $RECEIVER_CLONE_ROOT 2>/dev/null || true",
                     isV2Chunked = isV2Chunked,
                     inflater = inflater,
                     compressionSavedBytes = ctx.compressionSavedBytes,
-                    onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.STREAMING_STORAGE, "Extracting /data/media/0 (Internal Storage)...", false) }
+                    onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.STREAMING_STORAGE, "Dumping Internal Storage → LocalPulse/...", false) }
                 )
+                if (ctx.completedSectionCount.incrementAndGet() % 4 == 0) {
+                    rootManager.runRootCommand("sync", timeoutSeconds = 10)
+                }
             }
 
             SECTION_ANDROID_DATA -> {
                 ctx.touchedMediaRoot.set(true)
-                reportReceiveProgress(ctx, 0L, RootClonePhase.STREAMING_ANDROID_DATA, "Extracting Android/data & Android/obb...", true)
+                reportReceiveProgress(ctx, 0L, RootClonePhase.STREAMING_ANDROID_DATA, "Dumping Android/data & OBB → LocalPulse/...", true)
                 pipeChunkedSectionIntoRootCommand(
                     inp = inp,
-                    rootCommand = "mkdir -p /data/media/0/Android/data /data/media/0/Android/obb && tar -xpf - -C /data/media/0 2>/dev/null || true",
+                    rootCommand = "mkdir -p $RECEIVER_CLONE_ROOT/Android/data $RECEIVER_CLONE_ROOT/Android/obb && tar -xpf - -C $RECEIVER_CLONE_ROOT 2>/dev/null || true",
                     isV2Chunked = isV2Chunked,
                     inflater = inflater,
                     compressionSavedBytes = ctx.compressionSavedBytes,
-                    onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.STREAMING_ANDROID_DATA, "Extracting Android/data & Android/obb...", false) }
+                    onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.STREAMING_ANDROID_DATA, "Dumping Android/data & OBB → LocalPulse/...", false) }
                 )
+                if (ctx.completedSectionCount.incrementAndGet() % 4 == 0) {
+                    rootManager.runRootCommand("sync", timeoutSeconds = 10)
+                }
+            }
+
+            SECTION_SELECTED_ENTRIES -> {
+                ctx.touchedMediaRoot.set(true)
+                reportReceiveProgress(ctx, 0L, RootClonePhase.STREAMING_SELECTED, "Dumping selected files & folders → LocalPulse/...", true)
+                pipeChunkedSectionIntoRootCommand(
+                    inp = inp,
+                    rootCommand = "mkdir -p $RECEIVER_CLONE_ROOT && tar -xpf - -C $RECEIVER_CLONE_ROOT 2>/dev/null || true",
+                    isV2Chunked = isV2Chunked,
+                    inflater = inflater,
+                    compressionSavedBytes = ctx.compressionSavedBytes,
+                    onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.STREAMING_SELECTED, "Dumping selected files & folders → LocalPulse/...", false) }
+                )
+                if (ctx.completedSectionCount.incrementAndGet() % 4 == 0) {
+                    rootManager.runRootCommand("sync", timeoutSeconds = 10)
+                }
             }
 
             SECTION_WHATSAPP_MEDIA -> {
                 ctx.touchedMediaRoot.set(true)
-                reportReceiveProgress(ctx, 0L, RootClonePhase.CLONING_WHATSAPP, "Restoring WhatsApp Databases, Backups & Media...", true)
+                reportReceiveProgress(ctx, 0L, RootClonePhase.CLONING_WHATSAPP, "Dumping WhatsApp Media & Backups → LocalPulse/...", true)
                 pipeChunkedSectionIntoRootCommand(
                     inp = inp,
-                    rootCommand = "mkdir -p /data/media/0/Android/media/com.whatsapp && tar -xpf - -C /data/media/0 2>/dev/null || true",
+                    rootCommand = "mkdir -p $RECEIVER_CLONE_ROOT/Android/media/com.whatsapp && tar -xpf - -C $RECEIVER_CLONE_ROOT 2>/dev/null || true",
                     isV2Chunked = isV2Chunked,
                     inflater = inflater,
                     compressionSavedBytes = ctx.compressionSavedBytes,
-                    onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.CLONING_WHATSAPP, "Restoring WhatsApp Databases & Media...", false) }
+                    onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.CLONING_WHATSAPP, "Dumping WhatsApp Media & Backups → LocalPulse/...", false) }
                 )
             }
 
@@ -1286,7 +1552,7 @@ class RootTurboStreamEngine(
                 val safePkg = sanitizePackageName(sectionName)
                 val phase = if (safePkg == "com.whatsapp") RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
                 val tmpDir = "/data/local/tmp/lp_clone/$safePkg"
-                reportReceiveProgress(ctx, 0L, phase, "Receiving & installing APKs: $safePkg...", true)
+                reportReceiveProgress(ctx, 0L, phase, "Receiving APKs: $safePkg...", true)
                 appendLog("Receiving APKs for $safePkg...")
 
                 val receivedApkBytes = pipeChunkedSectionIntoRootCommand(
@@ -1299,32 +1565,37 @@ class RootTurboStreamEngine(
                 )
 
                 if (receivedApkBytes > 0L) {
-                    reportReceiveProgress(ctx, 0L, phase, "Installing $safePkg (base + split APKs)...", true)
-                    val installScript = """
-                        APKS=${'$'}(ls "$tmpDir"/*.apk 2>/dev/null)
-                        if [ -n "${'$'}APKS" ]; then
-                            TOTAL=0
-                            for f in ${'$'}APKS; do
-                                SZ=${'$'}(wc -c < "${'$'}f")
-                                TOTAL=${'$'}((TOTAL + SZ))
-                            done
-                            SID=${'$'}(pm install-create -r -g -S "${'$'}TOTAL" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)\].*/\1/p')
-                            if [ -n "${'$'}SID" ]; then
-                                IDX=0
+                    ctx.apkInstallMutex.withLock {
+                        reportReceiveProgress(ctx, 0L, phase, "Installing $safePkg (base + split APKs)...", true)
+                        val installScript = """
+                            APKS=${'$'}(ls "$tmpDir"/*.apk 2>/dev/null)
+                            if [ -n "${'$'}APKS" ]; then
+                                mkdir -p "$RECEIVER_CLONE_ROOT/Apps/$safePkg" >/dev/null 2>&1 || true
+                                cp -f "$tmpDir"/*.apk "$RECEIVER_CLONE_ROOT/Apps/$safePkg/" >/dev/null 2>&1 || true
+                                TOTAL=0
                                 for f in ${'$'}APKS; do
                                     SZ=${'$'}(wc -c < "${'$'}f")
-                                    pm install-write -S "${'$'}SZ" "${'$'}SID" "apk_${'$'}IDX.apk" "${'$'}f" >/dev/null 2>&1
-                                    IDX=${'$'}((IDX + 1))
+                                    TOTAL=${'$'}((TOTAL + SZ))
                                 done
-                                pm install-commit "${'$'}SID" >/dev/null 2>&1
-                            else
-                                for f in ${'$'}APKS; do pm install -r -g "${'$'}f" >/dev/null 2>&1; done
+                                SID=${'$'}(pm install-create -r -g -S "${'$'}TOTAL" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)\].*/\1/p')
+                                if [ -n "${'$'}SID" ]; then
+                                    IDX=0
+                                    for f in ${'$'}APKS; do
+                                        SZ=${'$'}(wc -c < "${'$'}f")
+                                        pm install-write -S "${'$'}SZ" "${'$'}SID" "apk_${'$'}IDX.apk" "${'$'}f" >/dev/null 2>&1
+                                        IDX=${'$'}((IDX + 1))
+                                    done
+                                    pm install-commit "${'$'}SID" >/dev/null 2>&1
+                                else
+                                    for f in ${'$'}APKS; do pm install -r -g "${'$'}f" >/dev/null 2>&1; done
+                                fi
                             fi
-                        fi
-                        rm -rf "$tmpDir"
-                    """.trimIndent()
-                    rootManager.runRootCommand(installScript, timeoutSeconds = 90)
-                    appendLog("Installed $safePkg")
+                            rm -rf "$tmpDir"
+                        """.trimIndent()
+                        rootManager.runRootCommand(installScript, timeoutSeconds = 90)
+                        appendLog("Installed $safePkg (APKs backed up in LocalPulse/Apps/$safePkg)")
+                    }
+                    ctx.touchedMediaRoot.set(true)
                 }
             }
 

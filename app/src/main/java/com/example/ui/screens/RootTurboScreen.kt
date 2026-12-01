@@ -32,7 +32,9 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.MenuBook
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.Security
@@ -84,12 +86,16 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.model.DiscoveredDevice
 import com.example.network.NetworkUtils
 import com.example.root.InstalledAppItem
+import com.example.root.RootCloneCheckpoint
 import com.example.root.RootCloneOptions
 import com.example.root.RootClonePhase
+import com.example.root.RootDirEntry
 import com.example.root.RootEnvironmentStatus
 import com.example.root.RootTurboStreamEngine
 import com.example.root.RootTurboTransferState
+import com.example.ui.components.LocalFolderBrowserDialog
 import com.example.ui.theme.MonoMetricStyle
+import java.io.File
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -102,6 +108,15 @@ fun RootTurboScreen(
     discoveredDevices: List<DiscoveredDevice>,
     installedApps: List<InstalledAppItem>,
     isLoadingApps: Boolean,
+    pendingCheckpoint: RootCloneCheckpoint? = null,
+    downloadsDir: File? = null,
+    storageRootDir: File? = null,
+    hasAllFilesAccess: Boolean = false,
+    onRefreshAccessCheck: () -> Boolean = { hasAllFilesAccess },
+    onRequestAllFilesAccess: () -> Unit = {},
+    onListRootDirectory: (suspend (String) -> List<RootDirEntry>)? = null,
+    onResumeCheckpoint: (RootCloneCheckpoint) -> Unit = {},
+    onDiscardCheckpoint: () -> Unit = {},
     onRefreshDiagnostics: () -> Unit,
     onApplyKernelTurbo: () -> Unit,
     onToggleUsbTethering: (Boolean) -> Unit = {},
@@ -124,7 +139,9 @@ fun RootTurboScreen(
     var compressAppData by rememberSaveable { mutableStateOf(true) }
     var parallelStreams by rememberSaveable { mutableIntStateOf(2) }
     var selectedPackages by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var selectedClonePaths by rememberSaveable { mutableStateOf(listOf<String>()) }
     var showAppPickerDialog by remember { mutableStateOf(false) }
+    var showClonePathBrowser by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         if (!rootStatus.checked) {
@@ -234,6 +251,18 @@ fun RootTurboScreen(
                         RootTurboGuideSections()
                     }
                 } else {
+                    // 0) Interrupted Clone Resume Card (if phone restarted mid-transfer)
+                    if (pendingCheckpoint != null && !transferState.isRunning) {
+                        item {
+                            ResumeCheckpointCard(
+                                checkpoint = pendingCheckpoint,
+                                rootGranted = rootStatus.isRootGranted,
+                                onResume = { onResumeCheckpoint(pendingCheckpoint) },
+                                onDiscard = onDiscardCheckpoint
+                            )
+                        }
+                    }
+
                     // 1) Diagnostics & Kernel Tuning Card
                     item {
                         RootDiagnosticsCard(
@@ -293,6 +322,9 @@ fun RootTurboScreen(
                                 onLoadInstalledApps()
                                 showAppPickerDialog = true
                             },
+                            selectedClonePaths = selectedClonePaths,
+                            onOpenPathPicker = { showClonePathBrowser = true },
+                            onClearSelectedPaths = { selectedClonePaths = emptyList() },
                             onStartClone = {
                                 onStartCloneSend(
                                     targetIp,
@@ -301,6 +333,7 @@ fun RootTurboScreen(
                                         includeAndroidDataAndObb = includeAndroidData,
                                         includeWhatsAppFull = includeWhatsApp,
                                         selectedAppPackages = selectedPackages.toList(),
+                                        selectedPaths = selectedClonePaths,
                                         skipExistingFiles = skipExistingFiles,
                                         compressAppData = compressAppData,
                                         parallelStreams = parallelStreams,
@@ -333,6 +366,104 @@ fun RootTurboScreen(
             onClearAll = { selectedPackages = emptySet() },
             onDismiss = { showAppPickerDialog = false }
         )
+    }
+
+    if (showClonePathBrowser && downloadsDir != null && storageRootDir != null) {
+        LocalFolderBrowserDialog(
+            downloadsDir = downloadsDir,
+            storageRootDir = storageRootDir,
+            initialHasAllFilesAccess = hasAllFilesAccess,
+            onRefreshAccessCheck = onRefreshAccessCheck,
+            onRequestAllFilesAccess = onRequestAllFilesAccess,
+            onSelectLocalEntries = { entries ->
+                val merged = (selectedClonePaths + entries.map { it.absolutePath }).distinct()
+                selectedClonePaths = merged
+                showClonePathBrowser = false
+            },
+            onUseSystemSafPicker = {},
+            onDismiss = { showClonePathBrowser = false },
+            isRootAvailable = rootStatus.isRootGranted,
+            initialRootMode = rootStatus.isRootGranted,
+            onListRootDirectory = onListRootDirectory,
+            showDownloadShortcut = false,
+            showSystemPicker = false,
+            dialogTitle = "Select Files & Folders to Clone",
+            confirmActionPrefix = "Queue"
+        )
+    }
+}
+
+@Composable
+private fun ResumeCheckpointCard(
+    checkpoint: RootCloneCheckpoint,
+    rootGranted: Boolean,
+    onResume: () -> Unit,
+    onDiscard: () -> Unit
+) {
+    val scopeSummary = buildList {
+        if (checkpoint.includeInternalStorage) add("Internal Storage")
+        if (checkpoint.includeAndroidDataAndObb) add("Android/data")
+        if (checkpoint.selectedPaths.isNotEmpty()) add("${checkpoint.selectedPaths.size} custom path(s)")
+        if (checkpoint.includeWhatsAppFull) add("WhatsApp")
+        if (checkpoint.selectedAppPackages.isNotEmpty()) add("${checkpoint.selectedAppPackages.size} app(s)")
+    }.joinToString(" • ").ifBlank { "Custom clone" }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+        ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f))
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Interrupted Clone Checkpoint Found",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "Target: ${checkpoint.targetIp} • $scopeSummary",
+                style = MonoMetricStyle,
+                color = MaterialTheme.colorScheme.onSecondaryContainer
+            )
+            Text(
+                text = "Tap Resume to skip files already dumped into LocalPulse on the receiver and finish safely.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = onResume,
+                    enabled = rootGranted,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("resume_clone_checkpoint_button"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Resume (Skip Existing)")
+                }
+                OutlinedButton(
+                    onClick = onDiscard,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("discard_clone_checkpoint_button"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Discard")
+                }
+            }
+        }
     }
 }
 
@@ -580,7 +711,7 @@ private fun RootReceiverCard(
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "Arm on the target tablet to receive zero-FUSE storage, Android/data, APKs & app data directly.",
+                        text = "Arm on the target device to dump all cloned files & folders into Internal Storage/LocalPulse (plus APK/app restore).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -593,7 +724,7 @@ private fun RootReceiverCard(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = "Target Address: $bestIp:${RootTurboStreamEngine.ROOT_TURBO_PORT}",
+                    text = "Target: $bestIp:${RootTurboStreamEngine.ROOT_TURBO_PORT} → /LocalPulse",
                     style = MonoMetricStyle,
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
@@ -654,10 +785,13 @@ private fun RootCloneSenderCard(
     onParallelStreamsChange: (Int) -> Unit,
     selectedAppCount: Int,
     onOpenAppPicker: () -> Unit,
+    selectedClonePaths: List<String>,
+    onOpenPathPicker: () -> Unit,
+    onClearSelectedPaths: () -> Unit,
     onStartClone: () -> Unit
 ) {
     val canStart = rootGranted && !isBusy && targetIp.isNotBlank() &&
-        (includeInternalStorage || includeAndroidData || includeWhatsApp || selectedAppCount > 0)
+        (includeInternalStorage || includeAndroidData || includeWhatsApp || selectedAppCount > 0 || selectedClonePaths.isNotEmpty())
 
     val usbPrefix = usbTetherIp?.substringBeforeLast('.')
     val orderedDevices = remember(discoveredDevices, usbPrefix) {
@@ -781,13 +915,71 @@ private fun RootCloneSenderCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    listOf(1, 2, 3, 4).forEach { count ->
+                    listOf(1, 2, 3).forEach { count ->
                         FilterChip(
                             selected = parallelStreams == count,
                             onClick = { onParallelStreamsChange(count) },
                             label = { Text("${count}x Stream${if (count > 1) "s" else ""}") },
                             modifier = Modifier.testTag("root_streams_${count}_chip")
                         )
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = onOpenPathPicker,
+                enabled = rootGranted && !isBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("pick_clone_files_folders_button"),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (selectedClonePaths.isNotEmpty()) "Selected Files & Folders (${selectedClonePaths.size} queued)"
+                    else "Select Specific Files & Folders to Clone"
+                )
+            }
+
+            if (selectedClonePaths.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            selectedClonePaths.take(3).forEach { p ->
+                                Text(
+                                    text = "• ${p.removePrefix("/data/media/0/")}",
+                                    style = MonoMetricStyle,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (selectedClonePaths.size > 3) {
+                                Text(
+                                    text = "+${selectedClonePaths.size - 3} more path(s) → LocalPulse/",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        TextButton(
+                            onClick = onClearSelectedPaths,
+                            modifier = Modifier.testTag("clear_clone_selected_paths_button")
+                        ) {
+                            Text("Clear")
+                        }
                     }
                 }
             }

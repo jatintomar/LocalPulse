@@ -19,6 +19,7 @@ import com.example.model.PrepareUploadResponseDto
 import com.example.model.SelectedTransferItem
 import com.example.model.SessionStatus
 import com.example.model.TransferDirection
+import com.example.root.RootTurboManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -66,7 +67,8 @@ class ResumableUploadClient(
     private val context: Context,
     private val storage: PartialStorageManager,
     private val settingsProvider: () -> AppSettings,
-    private val reconnectEvents: SharedFlow<Unit>? = null
+    private val reconnectEvents: SharedFlow<Unit>? = null,
+    private val rootManager: RootTurboManager? = null
 ) {
     private val client: OkHttpClient = TlsCertManager.configureLanClient(
         OkHttpClient.Builder()
@@ -780,8 +782,11 @@ class ResumableUploadClient(
             override fun contentLength(): Long = remainingBytes
 
             override fun writeTo(sink: BufferedSink) {
-                openItemStream(item).use { rawStream ->
-                    skipFully(rawStream, offset)
+                val isRootUri = item.uriString?.startsWith("root:") == true
+                openItemStream(item, if (isRootUri) offset else 0L).use { rawStream ->
+                    if (!isRootUri) {
+                        skipFully(rawStream, offset)
+                    }
                     val buffer = ByteArray(TlsCertManager.STREAM_BUFFER_BYTES)
                     var sentTotal = offset
                     var windowBytes = 0L
@@ -883,15 +888,24 @@ class ResumableUploadClient(
         }
     }
 
-    private fun openItemStream(item: SelectedTransferItem): InputStream {
+    private fun openItemStream(item: SelectedTransferItem, offset: Long = 0L): InputStream {
         if (item.textContent != null) {
             return ByteArrayInputStream(item.textContent.toByteArray(Charsets.UTF_8))
         }
         val uriStr = item.uriString ?: throw IOException("Source URI missing for ${item.fileName}")
         val uri = Uri.parse(uriStr)
+        if (uri.scheme == "root") {
+            val path = uri.path ?: throw IOException("Invalid root path for ${item.fileName}")
+            return rootManager?.openRootReadStream(path, offset)
+                ?: throw IOException("Root engine unavailable for ${item.fileName}")
+        }
         if (uri.scheme == "file") {
             val path = uri.path ?: throw IOException("Invalid file path for ${item.fileName}")
-            return java.io.FileInputStream(java.io.File(path))
+            val f = java.io.File(path)
+            if (!f.canRead() && rootManager != null) {
+                return rootManager.openRootReadStream(path, offset)
+            }
+            return java.io.FileInputStream(f)
         }
         return context.contentResolver.openInputStream(uri)
             ?: throw IOException("Cannot open file ${item.fileName} (permission may have expired)")
@@ -926,8 +940,15 @@ class ResumableUploadClient(
         }
         val uriStr = item.uriString ?: return null
         val uri = Uri.parse(uriStr)
+        if (uri.scheme == "root") {
+            val path = uri.path ?: return null
+            return rootManager?.computeRootQuickHash(path, item.size)
+        }
         if (uri.scheme == "file") {
             val file = uri.path?.let { java.io.File(it) } ?: return null
+            if (!file.canRead() && rootManager != null) {
+                return rootManager.computeRootQuickHash(file.absolutePath, item.size)
+            }
             return NetworkUtils.computeQuickHash(file)
         }
         return runCatching {
@@ -941,8 +962,15 @@ class ResumableUploadClient(
         }
         val uriStr = item.uriString ?: return null
         val uri = Uri.parse(uriStr)
+        if (uri.scheme == "root") {
+            val path = uri.path ?: return null
+            return rootManager?.computeRootSha256(path)
+        }
         if (uri.scheme == "file") {
             val file = uri.path?.let { java.io.File(it) } ?: return null
+            if (!file.canRead() && rootManager != null) {
+                return rootManager.computeRootSha256(file.absolutePath)
+            }
             return runCatching { NetworkUtils.computeSha256(file) }.getOrNull()
         }
         return runCatching {

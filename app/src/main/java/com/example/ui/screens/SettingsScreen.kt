@@ -67,6 +67,7 @@ fun SettingsScreen(
     onUpdateHttpsEnabled: (Boolean) -> Unit,
     onUpdateMaxParallelStreams: (Int) -> Unit,
     onUpdateRootTurboEnabled: (Boolean) -> Unit,
+    onUpdateUseRootInNormalMode: (Boolean) -> Unit,
     onOpenRootTurbo: (Int) -> Unit,
     onUpdateThemeMode: (ThemeMode) -> Unit,
     onClearAllPartials: () -> Unit,
@@ -258,6 +259,14 @@ fun SettingsScreen(
                         checked = settings.rootTurboEnabled,
                         onCheckedChange = onUpdateRootTurboEnabled,
                         testTag = "settings_root_turbo_switch"
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                    SettingsToggleRow(
+                        title = "Use Root Method in Normal Mode",
+                        subtitle = "Browse Android/data & /data/data, stream large files via su -mm, and write directly to Downloads bypassing FUSE/SAF",
+                        checked = settings.useRootInNormalMode,
+                        onCheckedChange = onUpdateUseRootInNormalMode,
+                        testTag = "settings_use_root_normal_mode_switch"
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(

@@ -35,6 +35,7 @@ class SettingsStore(private val context: Context) {
         val HTTPS_ENABLED = booleanPreferencesKey("https_enabled")
         val MAX_PARALLEL_STREAMS = intPreferencesKey("max_parallel_streams")
         val ROOT_TURBO_ENABLED = booleanPreferencesKey("root_turbo_enabled")
+        val USE_ROOT_IN_NORMAL_MODE = booleanPreferencesKey("use_root_in_normal_mode")
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
@@ -69,6 +70,7 @@ class SettingsStore(private val context: Context) {
             httpsEnabled = prefs[Keys.HTTPS_ENABLED] ?: false,
             maxParallelStreams = (prefs[Keys.MAX_PARALLEL_STREAMS] ?: 3).coerceIn(1, 3),
             rootTurboEnabled = prefs[Keys.ROOT_TURBO_ENABLED] ?: false,
+            useRootInNormalMode = prefs[Keys.USE_ROOT_IN_NORMAL_MODE] ?: false,
             themeMode = runCatching {
                 ThemeMode.valueOf(prefs[Keys.THEME_MODE] ?: ThemeMode.SYSTEM.name)
             }.getOrDefault(ThemeMode.SYSTEM)
@@ -164,6 +166,10 @@ class SettingsStore(private val context: Context) {
 
     suspend fun updateRootTurboEnabled(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.ROOT_TURBO_ENABLED] = enabled }
+    }
+
+    suspend fun updateUseRootInNormalMode(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.USE_ROOT_IN_NORMAL_MODE] = enabled }
     }
 
     suspend fun updateThemeMode(mode: ThemeMode) {
