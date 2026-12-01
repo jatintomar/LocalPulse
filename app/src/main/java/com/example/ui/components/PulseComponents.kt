@@ -12,12 +12,20 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.rounded.FormatListBulleted
+import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material3.FilterChip
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
@@ -30,21 +38,28 @@ import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.VideoFile
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Sensors
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -58,7 +73,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,6 +88,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.ActiveTransferSession
 import com.example.model.FileProgressItem
 import com.example.model.FileTransferStatus
@@ -119,7 +135,6 @@ fun RadarBeaconCanvas(
             val center = Offset(size.width / 2f, size.height / 2f)
             val maxRadius = (minOf(size.width, size.height) / 2f) * 0.94f
 
-            // Subtle static technical rings
             listOf(0.42f, 0.68f, 0.92f).forEach { factor ->
                 drawCircle(
                     color = pulseColors.radarStroke.copy(alpha = if (isActive) 0.16f else 0.08f),
@@ -141,7 +156,6 @@ fun RadarBeaconCanvas(
                     )
                 }
 
-                // Soft central radial glow
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(primary.copy(alpha = 0.24f), Color.Transparent),
@@ -154,7 +168,6 @@ fun RadarBeaconCanvas(
             }
         }
 
-        // Core beacon badge
         Surface(
             modifier = Modifier.size(64.dp),
             shape = CircleShape,
@@ -226,6 +239,20 @@ fun iconForMimeType(mimeType: String, fileName: String): ImageVector {
     }
 }
 
+private fun fileSortPriority(status: FileTransferStatus): Int = when (status) {
+    FileTransferStatus.TRANSFERRING -> 0
+    FileTransferStatus.FINALIZING -> 1
+    FileTransferStatus.RETRYING -> 2
+    FileTransferStatus.HASHING -> 3
+    FileTransferStatus.PAUSED -> 4
+    FileTransferStatus.FAILED -> 5
+    FileTransferStatus.QUEUED -> 6
+    FileTransferStatus.COMPLETED -> 7
+    FileTransferStatus.SKIPPED_COMPLETED -> 8
+    FileTransferStatus.CANCELLED -> 9
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ActiveTransferCard(
     session: ActiveTransferSession,
@@ -250,6 +277,31 @@ fun ActiveTransferCard(
         SessionStatus.PAUSED, SessionStatus.RETRYING -> pulseColors.checkpoint
         SessionStatus.FAILED, SessionStatus.CANCELLED -> pulseColors.danger
         else -> MaterialTheme.colorScheme.primary
+    }
+
+    var showAllFilesDialog by rememberSaveable(session.sessionId) { mutableStateOf(false) }
+
+    // While a transfer is active/in-progress, ONLY display files currently transferring, finalizing,
+    // hashing, retrying, paused, or failed — NEVER clutter the active card with skipped/completed files!
+    val inFlightFiles = remember(session.files) {
+        session.files
+            .filter {
+                it.status == FileTransferStatus.TRANSFERRING ||
+                    it.status == FileTransferStatus.FINALIZING ||
+                    it.status == FileTransferStatus.RETRYING ||
+                    it.status == FileTransferStatus.HASHING ||
+                    it.status == FileTransferStatus.PAUSED ||
+                    it.status == FileTransferStatus.FAILED
+            }
+            .sortedBy { fileSortPriority(it.status) }
+    }
+    val upNextQueuedFiles = remember(session.files) {
+        session.files.filter { it.status == FileTransferStatus.QUEUED }.take(2)
+    }
+    val visibleInlineFiles = when {
+        inFlightFiles.isNotEmpty() -> inFlightFiles
+        !isFinished && upNextQueuedFiles.isNotEmpty() -> upNextQueuedFiles
+        else -> emptyList()
     }
 
     Card(
@@ -281,7 +333,7 @@ fun ActiveTransferCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${session.peerIp}:${session.peerPort}",
+                        text = "${session.peerProtocol.uppercase()} • ${session.peerIp}:${session.peerPort}",
                         style = MonoMetricStyle,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -329,49 +381,121 @@ fun ActiveTransferCard(
                 }
             }
 
+            // Pinned Whole-Folder / Overall Session Progress Header
             Spacer(modifier = Modifier.height(12.dp))
-
-            // Overall byte progress + speed + ETA
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "${NetworkUtils.formatBytes(session.transferredBytes)} / ${NetworkUtils.formatBytes(session.totalBytes)}",
-                    style = MonoHeaderStyle,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                val remaining = (session.totalBytes - session.transferredBytes).coerceAtLeast(0L)
-                val speedText = if (session.bytesPerSecond > 0L) {
-                    "${NetworkUtils.formatSpeed(session.bytesPerSecond)} • ${NetworkUtils.formatEta(remaining, session.bytesPerSecond)}"
-                } else {
-                    "${(session.progressFraction * 100).toInt()}%"
-                }
-                Text(
-                    text = speedText,
-                    style = MonoMetricStyle,
-                    color = accentColor
-                )
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            LinearProgressIndicator(
-                progress = { session.progressFraction },
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(8.dp)
-                    .clip(RoundedCornerShape(999.dp)),
-                color = accentColor,
-                trackColor = MaterialTheme.colorScheme.surfaceVariant,
-                strokeCap = StrokeCap.Round
-            )
+                    .testTag("overall_folder_progress_box")
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val overallTitle = if (session.files.size > 1) {
+                            "Whole Folder (${session.completedCount}/${session.files.size} files)"
+                        } else {
+                            "Overall Progress"
+                        }
+                        Text(
+                            text = overallTitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "${(session.progressFraction * 100).toInt()}%",
+                            style = MonoHeaderStyle,
+                            color = accentColor,
+                            maxLines = 1
+                        )
+                    }
 
-            // Resume & Folder-Skip Summary Pills
-            if (session.resumedFilesCount > 0 || session.skippedCount > 0) {
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    LinearProgressIndicator(
+                        progress = { session.progressFraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(10.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .testTag("overall_progress_bar"),
+                        color = accentColor,
+                        trackColor = MaterialTheme.colorScheme.surface,
+                        strokeCap = StrokeCap.Round
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${NetworkUtils.formatBytes(session.transferredBytes)} / ${NetworkUtils.formatBytes(session.totalBytes)}",
+                            style = MonoMetricStyle,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        val remaining = (session.totalBytes - session.transferredBytes).coerceAtLeast(0L)
+                        val speedEta = if (session.bytesPerSecond > 0L) {
+                            "${NetworkUtils.formatSpeed(session.bytesPerSecond)} • ${NetworkUtils.formatEta(remaining, session.bytesPerSecond)}"
+                        } else if (isFinished) {
+                            "${session.completedCount}/${session.files.size} done"
+                        } else {
+                            "Starting..."
+                        }
+                        Text(
+                            text = speedEta,
+                            style = MonoMetricStyle,
+                            color = accentColor,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            // Summary pills (Screen On, Parallel streams, Resumed, Skipped, TLS)
+            if (isActive || isRetrying || session.activeStreamCount > 1 || session.resumedFilesCount > 0 || session.skippedCount > 0 || session.peerProtocol == "https") {
                 Spacer(modifier = Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (isActive || isRetrying) {
+                        StatusPill(
+                            text = "Screen On",
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            icon = Icons.Rounded.LightMode
+                        )
+                    }
+                    if (session.activeStreamCount > 1) {
+                        StatusPill(
+                            text = "${session.activeStreamCount} streams",
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            icon = Icons.Rounded.Bolt
+                        )
+                    }
+                    if (session.peerProtocol == "https") {
+                        StatusPill(
+                            text = "TLS",
+                            containerColor = pulseColors.verifiedContainer,
+                            contentColor = pulseColors.verified,
+                            icon = Icons.Rounded.Lock
+                        )
+                    }
                     if (session.resumedFilesCount > 0) {
                         StatusPill(
                             text = "${session.resumedFilesCount} resumed",
@@ -391,25 +515,63 @@ fun ActiveTransferCard(
                 }
             }
 
-            // Per-file list (up to 6 displayed cleanly, with overflow indicator)
+            // Currently transferring file(s) ONLY — completed/skipped files stay hidden here & accessible via View All Files
             Spacer(modifier = Modifier.height(12.dp))
-            val displayedFiles = session.files.take(6)
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                displayedFiles.forEach { file ->
-                    FileProgressRow(file = file)
+            if (visibleInlineFiles.isNotEmpty()) {
+                val sectionLabel = if (inFlightFiles.isNotEmpty()) {
+                    if (inFlightFiles.size == 1) "Currently Transferring" else "Currently Transferring (${inFlightFiles.size})"
+                } else {
+                    "Up Next"
                 }
-                if (session.files.size > displayedFiles.size) {
+                Text(
+                    text = sectionLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 6.dp)
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    visibleInlineFiles.forEach { file ->
+                        FileProgressRow(file = file)
+                    }
+                }
+            } else if (isFinished) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = accentColor.copy(alpha = 0.08f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     Text(
-                        text = "+${session.files.size - displayedFiles.size} more files (${session.completedCount}/${session.files.size} complete)",
+                        text = "${session.completedCount} of ${session.files.size} file(s) completed" +
+                            if (session.skippedCount > 0) " (${session.skippedCount} already on device)" else "",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                     )
+                }
+            }
+
+            // Dedicated "View All Files" button to inspect every file (Active, Queued, Completed, Skipped)
+            if (session.files.size > 1 || isFinished) {
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { showAllFilesDialog = true },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("view_all_files_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FormatListBulleted,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("View All Files (${session.completedCount}/${session.files.size} done)")
                 }
             }
 
             // Action Controls: Pause / Resume / Cancel
             if (!isFinished) {
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(12.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -456,6 +618,133 @@ fun ActiveTransferCard(
             }
         }
     }
+
+    if (showAllFilesDialog) {
+        AllTransferFilesDialog(
+            session = session,
+            onDismiss = { showAllFilesDialog = false }
+        )
+    }
+}
+
+private enum class AllFilesFilter(val label: String) {
+    ALL("All"),
+    ACTIVE("Active"),
+    QUEUED("Queued"),
+    DONE("Done")
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AllTransferFilesDialog(
+    session: ActiveTransferSession,
+    onDismiss: () -> Unit
+) {
+    var selectedFilter by remember { mutableStateOf(AllFilesFilter.ALL) }
+
+    val activeCount = session.files.count {
+        it.status == FileTransferStatus.TRANSFERRING ||
+            it.status == FileTransferStatus.FINALIZING ||
+            it.status == FileTransferStatus.RETRYING ||
+            it.status == FileTransferStatus.HASHING ||
+            it.status == FileTransferStatus.PAUSED ||
+            it.status == FileTransferStatus.FAILED
+    }
+    val queuedCount = session.files.count { it.status == FileTransferStatus.QUEUED }
+    val doneCount = session.files.count {
+        it.status == FileTransferStatus.COMPLETED || it.status == FileTransferStatus.SKIPPED_COMPLETED
+    }
+
+    val filteredFiles = remember(session.files, selectedFilter) {
+        val base = when (selectedFilter) {
+            AllFilesFilter.ALL -> session.files
+            AllFilesFilter.ACTIVE -> session.files.filter {
+                it.status == FileTransferStatus.TRANSFERRING ||
+                    it.status == FileTransferStatus.FINALIZING ||
+                    it.status == FileTransferStatus.RETRYING ||
+                    it.status == FileTransferStatus.HASHING ||
+                    it.status == FileTransferStatus.PAUSED ||
+                    it.status == FileTransferStatus.FAILED
+            }
+            AllFilesFilter.QUEUED -> session.files.filter { it.status == FileTransferStatus.QUEUED }
+            AllFilesFilter.DONE -> session.files.filter {
+                it.status == FileTransferStatus.COMPLETED || it.status == FileTransferStatus.SKIPPED_COMPLETED
+            }
+        }
+        base.sortedBy { fileSortPriority(it.status) }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text(
+                    text = "All Transfer Files (${session.files.size})",
+                    style = MaterialTheme.typography.titleLarge
+                )
+                Text(
+                    text = "${NetworkUtils.formatBytes(session.transferredBytes)} / ${NetworkUtils.formatBytes(session.totalBytes)} • ${(session.progressFraction * 100).toInt()}%",
+                    style = MonoMetricStyle,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    val chips = listOf(
+                        AllFilesFilter.ALL to "All (${session.files.size})",
+                        AllFilesFilter.ACTIVE to "Active ($activeCount)",
+                        AllFilesFilter.QUEUED to "Queued ($queuedCount)",
+                        AllFilesFilter.DONE to "Done ($doneCount)"
+                    )
+                    chips.forEach { (filter, label) ->
+                        FilterChip(
+                            selected = selectedFilter == filter,
+                            onClick = { selectedFilter = filter },
+                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                            modifier = Modifier.testTag("all_files_filter_${filter.name.lowercase()}")
+                        )
+                    }
+                }
+
+                if (filteredFiles.isEmpty()) {
+                    Text(
+                        text = "No files in this category.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 16.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 380.dp)
+                            .testTag("all_files_lazy_list"),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(filteredFiles, key = { it.fileId }) { file ->
+                            FileProgressRow(file = file)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("close_all_files_dialog_button")
+            ) {
+                Text("Close")
+            }
+        }
+    )
 }
 
 @Composable
@@ -469,12 +758,33 @@ private fun FileProgressRow(file: FileProgressItem) {
         0f
     }
 
+    val isInFlight = file.status == FileTransferStatus.TRANSFERRING ||
+        file.status == FileTransferStatus.FINALIZING ||
+        file.status == FileTransferStatus.HASHING ||
+        file.status == FileTransferStatus.RETRYING ||
+        file.status == FileTransferStatus.PAUSED
+
+    val barColor = when (file.status) {
+        FileTransferStatus.COMPLETED, FileTransferStatus.SKIPPED_COMPLETED -> pulseColors.verified
+        FileTransferStatus.FINALIZING -> pulseColors.verified
+        FileTransferStatus.PAUSED, FileTransferStatus.RETRYING -> pulseColors.checkpoint
+        FileTransferStatus.FAILED, FileTransferStatus.CANCELLED -> pulseColors.danger
+        else -> MaterialTheme.colorScheme.primary
+    }
+
+    val rowBackground = if (file.status == FileTransferStatus.TRANSFERRING || file.status == FileTransferStatus.FINALIZING) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
+            .background(rowBackground)
             .padding(horizontal = 10.dp, vertical = 8.dp)
+            .testTag("file_progress_row")
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -493,10 +803,13 @@ private fun FileProgressRow(file: FileProgressItem) {
                     append(NetworkUtils.formatBytes(file.bytesTransferred))
                     append(" / ")
                     append(NetworkUtils.formatBytes(file.size))
+                    if (file.bytesPerSecond > 0L && file.status == FileTransferStatus.TRANSFERRING) {
+                        append(" • ")
+                        append(NetworkUtils.formatSpeed(file.bytesPerSecond))
+                    }
                     if (file.resumedFromBytes > 0L && file.status != FileTransferStatus.SKIPPED_COMPLETED) {
-                        append(" (offset ")
+                        append(" • Resumed @ ")
                         append(NetworkUtils.formatBytes(file.resumedFromBytes))
-                        append(")")
                     }
                 }
                 Text(
@@ -512,12 +825,24 @@ private fun FileProgressRow(file: FileProgressItem) {
 
             when (file.status) {
                 FileTransferStatus.COMPLETED -> {
-                    Icon(
-                        imageVector = if (file.verifiedSha256) Icons.Rounded.VerifiedUser else Icons.Rounded.CheckCircle,
-                        contentDescription = if (file.verifiedSha256) "SHA-256 Verified" else "Completed",
-                        tint = pulseColors.verified,
-                        modifier = Modifier.size(18.dp)
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (file.verifiedSha256) {
+                            Text(
+                                text = "Verified",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = pulseColors.verified
+                            )
+                        }
+                        Icon(
+                            imageVector = if (file.verifiedSha256) Icons.Rounded.VerifiedUser else Icons.Rounded.CheckCircle,
+                            contentDescription = if (file.verifiedSha256) "SHA-256 Verified" else "Completed",
+                            tint = pulseColors.verified,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
                 FileTransferStatus.SKIPPED_COMPLETED -> {
                     StatusPill(
@@ -526,9 +851,16 @@ private fun FileProgressRow(file: FileProgressItem) {
                         contentColor = pulseColors.verified
                     )
                 }
+                FileTransferStatus.FINALIZING -> {
+                    StatusPill(
+                        text = file.stageLabel ?: "Saving",
+                        containerColor = pulseColors.verifiedContainer,
+                        contentColor = pulseColors.verified
+                    )
+                }
                 FileTransferStatus.PAUSED, FileTransferStatus.RETRYING -> {
                     StatusPill(
-                        text = if (file.status == FileTransferStatus.RETRYING) "Retry" else "Paused",
+                        text = file.stageLabel ?: if (file.status == FileTransferStatus.RETRYING) "Retry" else "Paused",
                         containerColor = pulseColors.checkpointContainer,
                         contentColor = pulseColors.checkpoint
                     )
@@ -540,13 +872,56 @@ private fun FileProgressRow(file: FileProgressItem) {
                         contentColor = pulseColors.danger
                     )
                 }
+                FileTransferStatus.TRANSFERRING -> {
+                    Text(
+                        text = "${(frac * 100).toInt()}%",
+                        style = MonoHeaderStyle,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                FileTransferStatus.HASHING -> {
+                    Text(
+                        text = "Hashing",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
                 else -> {
                     Text(
                         text = "${(frac * 100).toInt()}%",
                         style = MonoMetricStyle,
-                        color = MaterialTheme.colorScheme.primary
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+            }
+        }
+
+        // Individual visual per-file progress bar for every active / finalizing / paused / retrying file
+        if (isInFlight) {
+            Spacer(modifier = Modifier.height(6.dp))
+            if (file.status == FileTransferStatus.HASHING) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .testTag("per_file_progress_bar"),
+                    color = barColor,
+                    trackColor = MaterialTheme.colorScheme.surface,
+                    strokeCap = StrokeCap.Round
+                )
+            } else {
+                LinearProgressIndicator(
+                    progress = { if (file.status == FileTransferStatus.FINALIZING) 1f else frac },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .testTag("per_file_progress_bar"),
+                    color = barColor,
+                    trackColor = MaterialTheme.colorScheme.surface,
+                    strokeCap = StrokeCap.Round
+                )
             }
         }
     }
@@ -581,6 +956,48 @@ fun IncomingTransferDialog(
                     text = "${request.files.size} file(s) • ${NetworkUtils.formatBytes(totalSize)}",
                     style = MaterialTheme.typography.bodyMedium
                 )
+
+                // Free Storage Pre-Check Indicator (StatFs)
+                if (request.availableStorageBytes > 0L) {
+                    val storageContainer = if (request.lowStorageWarning) {
+                        pulseColors.checkpointContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                    }
+                    val storageTint = if (request.lowStorageWarning) {
+                        pulseColors.checkpoint
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = storageContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (request.lowStorageWarning) Icons.Rounded.Warning else Icons.Rounded.Storage,
+                                contentDescription = null,
+                                tint = storageTint,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (request.lowStorageWarning) {
+                                    "Low storage: ${NetworkUtils.formatBytes(request.availableStorageBytes)} free for ${NetworkUtils.formatBytes(request.requiredStorageBytes)} incoming + staging"
+                                } else {
+                                    "Free storage: ${NetworkUtils.formatBytes(request.availableStorageBytes)} available"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = storageTint
+                            )
+                        }
+                    }
+                }
+
                 if (request.resumableFileCount > 0 || request.alreadyCompletedCount > 0) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -603,8 +1020,11 @@ fun IncomingTransferDialog(
                         )
                     }
                 }
+
+                HorizontalDivider()
+
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    request.files.take(4).forEach { file ->
+                    request.files.take(5).forEach { file ->
                         Text(
                             text = "• ${file.relativePath ?: file.fileName} (${NetworkUtils.formatBytes(file.size)})",
                             style = MaterialTheme.typography.bodySmall,
@@ -613,9 +1033,9 @@ fun IncomingTransferDialog(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    if (request.files.size > 4) {
+                    if (request.files.size > 5) {
                         Text(
-                            text = "...and ${request.files.size - 4} more",
+                            text = "...and ${request.files.size - 5} more",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -655,19 +1075,19 @@ fun ManualConnectDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Connect by IP Address") },
+        title = { Text("Connect by IP or QR Link") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Connect directly to any LocalPulse or LocalSend v2 peer on your Wi-Fi network (or 127.0.0.1 for local loopback test).",
+                    text = "Enter an IPv4 address (e.g. 192.168.1.42) or paste a LocalPulse QR Pair link (localpulse://connect?...) to connect over HTTP or HTTPS.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 OutlinedTextField(
                     value = ipText,
                     onValueChange = { ipText = it; statusText = null },
-                    label = { Text("IPv4 Address") },
-                    placeholder = { Text("e.g. 192.168.1.42") },
+                    label = { Text("IP Address or Pair Link") },
+                    placeholder = { Text("192.168.43.1 or localpulse://...") },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -676,7 +1096,7 @@ fun ManualConnectDialog(
                 OutlinedTextField(
                     value = portText,
                     onValueChange = { portText = it.filter { ch -> ch.isDigit() } },
-                    label = { Text("Port") },
+                    label = { Text("Port (used if not in link)") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier

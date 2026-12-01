@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.AddLink
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Replay
@@ -483,11 +484,77 @@ private fun SelectionTrayCard(
                         }
                     }
                     if (items.size > 5) {
-                        Text(
-                            text = "+${items.size - 5} more item(s) queued",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        var showAllSelected by remember { mutableStateOf(false) }
+                        TextButton(
+                            onClick = { showAllSelected = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("view_all_selected_files_button")
+                        ) {
+                            Text("View all ${items.size} selected files (+${items.size - 5} more)")
+                        }
+                        if (showAllSelected) {
+                            AlertDialog(
+                                onDismissRequest = { showAllSelected = false },
+                                title = { Text("Selected Files (${items.size})") },
+                                text = {
+                                    LazyColumn(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(360.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        items(items, key = { it.id }) { item ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(
+                                                    imageVector = iconForMimeType(item.mimeType, item.fileName),
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = item.relativePath ?: item.fileName,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurface,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Text(
+                                                        text = NetworkUtils.formatBytes(item.size),
+                                                        style = MonoMetricStyle,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                IconButton(
+                                                    onClick = { onRemove(item.id) },
+                                                    modifier = Modifier.size(32.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Close,
+                                                        contentDescription = "Remove ${item.fileName}",
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                confirmButton = {
+                                    TextButton(onClick = { showAllSelected = false }) {
+                                        Text("Close")
+                                    }
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -551,6 +618,14 @@ private fun PeerDeviceCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (device.protocol.equals("https", ignoreCase = true)) {
+                        StatusPill(
+                            text = "TLS",
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            icon = Icons.Rounded.Lock
+                        )
+                    }
                     if (device.supportsResume) {
                         StatusPill(
                             text = "Resume",

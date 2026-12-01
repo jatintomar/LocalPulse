@@ -1,9 +1,14 @@
 package com.example
 
 import android.Manifest
+import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -11,6 +16,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -41,6 +47,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,9 +61,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.model.SessionStatus
 import com.example.ui.components.IncomingTransferDialog
 import com.example.ui.components.ManualConnectDialog
+import com.example.ui.components.QrCodePairDialog
 import com.example.ui.components.TextNoteDialog
 import com.example.ui.screens.ReceiveScreen
 import com.example.ui.screens.SendScreen
@@ -79,14 +87,54 @@ private enum class PulseTab(
 }
 
 class MainActivity : ComponentActivity() {
+
+    private val transferViewModel: TransferViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) {
+            dispatchIncomingShareIntent(intent)
+        }
         setContent {
-            val vm: TransferViewModel = viewModel()
-            val settings by vm.settings.collectAsStateWithLifecycle()
+            val settings by transferViewModel.settings.collectAsStateWithLifecycle()
             LocalPulseTheme(themeMode = settings.themeMode) {
-                LocalPulseApp(viewModel = vm)
+                LocalPulseApp(viewModel = transferViewModel)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        dispatchIncomingShareIntent(intent)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun dispatchIncomingShareIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                val text = intent.getStringExtra(Intent.EXTRA_TEXT)
+                val uris = listOfNotNull(streamUri)
+                if (uris.isNotEmpty() || !text.isNullOrBlank()) {
+                    transferViewModel.handleSharedContent(uris, text)
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val streamUris: List<Uri> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+                } else {
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+                }
+                if (streamUris.isNotEmpty()) {
+                    transferViewModel.handleSharedContent(streamUris, null)
+                }
             }
         }
     }
@@ -99,6 +147,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     val localIps by viewModel.localIps.collectAsStateWithLifecycle()
     val isServerRunning by viewModel.isServerRunning.collectAsStateWithLifecycle()
     val boundPort by viewModel.serverBoundPort.collectAsStateWithLifecycle()
+    val isHttpsActive by viewModel.isHttpsActive.collectAsStateWithLifecycle()
     val serverError by viewModel.serverError.collectAsStateWithLifecycle()
     val pendingRequest by viewModel.pendingIncomingRequest.collectAsStateWithLifecycle()
     val selectedItems by viewModel.selectedItems.collectAsStateWithLifecycle()
@@ -114,10 +163,33 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     var currentTab by rememberSaveable { mutableStateOf(PulseTab.RECEIVE) }
     var showManualConnectDialog by rememberSaveable { mutableStateOf(false) }
     var showTextNoteDialog by rememberSaveable { mutableStateOf(false) }
+    var showQrPairDialog by rememberSaveable { mutableStateOf(false) }
+
+    // Keep the device screen on while any Send or Receive transfer is actively in progress
+    val isTransferInProgress = remember(activeSendSession?.status, activeReceiveSession?.status) {
+        val inProgressStates = setOf(
+            SessionStatus.ACTIVE,
+            SessionStatus.PREPARING,
+            SessionStatus.WAITING_APPROVAL,
+            SessionStatus.RETRYING
+        )
+        (activeSendSession?.status in inProgressStates) || (activeReceiveSession?.status in inProgressStates)
+    }
+
+    DisposableEffect(context, isTransferInProgress) {
+        val activity = context as? Activity
+        if (isTransferInProgress) {
+            activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
 
-    // Request POST_NOTIFICATIONS on Android 13+ for foreground transfer progress notification
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { /* Transfer continues even if notification permission is declined */ }
@@ -140,7 +212,13 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
         }
     }
 
-    // Back button returns to Receive tab from secondary tabs
+    // Automatically jump to Send tab when files/text arrive from Android Share Sheet
+    LaunchedEffect(Unit) {
+        viewModel.navigateToSendTab.collectLatest {
+            currentTab = PulseTab.SEND
+        }
+    }
+
     BackHandler(enabled = currentTab != PulseTab.RECEIVE) {
         currentTab = PulseTab.RECEIVE
     }
@@ -159,19 +237,30 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
         viewModel.addPickedUris(uris)
     }
 
-    // SAF Folder Tree Picker (Feature 2: Folder Resume with relative paths)
+    // SAF Folder Tree Picker (Folder Resume with relative paths)
     val sendFolderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         viewModel.addPickedFolderTree(uri)
     }
 
-    // SAF Save Destination Tree Picker
+    // SAF Save Destination Tree Picker pre-seeded to Downloads so users can easily pick/create a subfolder
     val saveFolderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri != null) {
             viewModel.updateSaveTreeUri(uri)
+        }
+    }
+
+    val downloadsInitialUri = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents",
+                "primary:Download"
+            )
+        } else {
+            null
         }
     }
 
@@ -244,6 +333,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             localIps = localIps,
                             isServerRunning = isServerRunning,
                             boundPort = boundPort,
+                            isHttpsActive = isHttpsActive,
                             serverError = serverError,
                             activeReceiveSession = activeReceiveSession,
                             stagedPartialsCount = stagedPartials.size,
@@ -252,6 +342,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             onToggleQuickSave = viewModel::updateQuickSave,
                             onRandomizeAlias = viewModel::randomizeAlias,
                             onRefreshNetwork = viewModel::refreshNetworkInterfaces,
+                            onShowQrPair = { showQrPairDialog = true },
                             onCancelReceive = viewModel::cancelActiveReceive,
                             onDismissReceive = viewModel::dismissReceiveSessionCard,
                             onOpenTransfersTab = { currentTab = PulseTab.TRANSFERS }
@@ -268,7 +359,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                                 )
                             },
                             onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
-                            onPickFolder = { sendFolderPickerLauncher.launch(null) },
+                            onPickFolder = { sendFolderPickerLauncher.launch(downloadsInitialUri) },
                             onOpenTextNoteDialog = { showTextNoteDialog = true },
                             onRemoveSelectedItem = viewModel::removeSelectedItem,
                             onClearSelection = viewModel::clearSelection,
@@ -303,10 +394,12 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             onUpdatePort = viewModel::updatePort,
                             onUpdatePin = viewModel::updatePin,
                             onUpdateQuickSave = viewModel::updateQuickSave,
-                            onPickSaveFolder = { saveFolderPickerLauncher.launch(null) },
-                            onResetSaveFolder = { viewModel.updateSaveTreeUri(null) },
+                            onSelectSaveLocationMode = viewModel::updateSaveLocationMode,
+                            onPickSaveFolder = { saveFolderPickerLauncher.launch(downloadsInitialUri) },
                             onUpdateVerifySha256 = viewModel::updateVerifySha256,
                             onUpdateAutoRetry = viewModel::updateAutoRetry,
+                            onUpdateHttpsEnabled = viewModel::updateHttpsEnabled,
+                            onUpdateMaxParallelStreams = viewModel::updateMaxParallelStreams,
                             onUpdateThemeMode = viewModel::updateThemeMode,
                             onClearAllPartials = viewModel::clearAllStagedPartials
                         )
@@ -316,7 +409,6 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
         }
     }
 
-    // Incoming transfer prompt (LocalSend v2 accept/decline with smart resume preview)
     val pending = pendingRequest
     if (pending != null) {
         IncomingTransferDialog(
@@ -330,7 +422,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
         ManualConnectDialog(
             defaultPort = settings.port,
             onDismiss = { showManualConnectDialog = false },
-            onConnect = { ip, port, cb -> viewModel.connectManualPeer(ip, port, cb) }
+            onConnect = { ipOrUri, port, cb -> viewModel.connectManualPeer(ipOrUri, port, cb) }
         )
     }
 
@@ -338,6 +430,18 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
         TextNoteDialog(
             onDismiss = { showTextNoteDialog = false },
             onAdd = { text -> viewModel.addTextNote(text) }
+        )
+    }
+
+    if (showQrPairDialog) {
+        QrCodePairDialog(
+            alias = settings.alias,
+            ip = localIps.firstOrNull() ?: "127.0.0.1",
+            port = boundPort,
+            httpsEnabled = isHttpsActive,
+            pin = settings.pin,
+            onCopied = { msg -> viewModel.showMessage(msg) },
+            onDismiss = { showQrPairDialog = false }
         )
     }
 }

@@ -20,7 +20,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -45,6 +44,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.model.AppSettings
+import com.example.model.SaveLocationMode
 import com.example.model.ThemeMode
 import com.example.network.NetworkUtils
 import com.example.ui.theme.MonoMetricStyle
@@ -58,10 +58,12 @@ fun SettingsScreen(
     onUpdatePort: (Int) -> Unit,
     onUpdatePin: (String) -> Unit,
     onUpdateQuickSave: (Boolean) -> Unit,
+    onSelectSaveLocationMode: (SaveLocationMode) -> Unit,
     onPickSaveFolder: () -> Unit,
-    onResetSaveFolder: () -> Unit,
     onUpdateVerifySha256: (Boolean) -> Unit,
     onUpdateAutoRetry: (Boolean) -> Unit,
+    onUpdateHttpsEnabled: (Boolean) -> Unit,
+    onUpdateMaxParallelStreams: (Int) -> Unit,
     onUpdateThemeMode: (ThemeMode) -> Unit,
     onClearAllPartials: () -> Unit,
     modifier: Modifier = Modifier
@@ -89,7 +91,7 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = "Identity, LocalSend v2 network port, SAF folder, and resume policies",
+                        text = "Speed engine, TLS encryption, save destination, and resume policies",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -132,7 +134,7 @@ fun SettingsScreen(
                         OutlinedTextField(
                             value = portInput,
                             onValueChange = { portInput = it.filter { c -> c.isDigit() }.take(5) },
-                            label = { Text("HTTP Port (default 53317)") },
+                            label = { Text("Server Port (default 53317)") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier
@@ -179,9 +181,44 @@ fun SettingsScreen(
                 }
             }
 
-            // Resumable Engine & Security
+            // Speed Engine, Encryption & Resume
             item {
-                SettingsSectionCard(title = "Transfer & Resumable Engine") {
+                SettingsSectionCard(title = "Speed Engine & Security") {
+                    Text(
+                        text = "Parallel File Streams (Folder Speed Boost)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Send up to 3 files simultaneously over Keep-Alive connections with 1 MB TCP buffers",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    val streamOptions = listOf(1 to "1× Safe", 2 to "2× Fast", 3 to "3× Turbo")
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        streamOptions.forEachIndexed { idx, (count, label) ->
+                            SegmentedButton(
+                                selected = settings.maxParallelStreams == count,
+                                onClick = { onUpdateMaxParallelStreams(count) },
+                                shape = SegmentedButtonDefaults.itemShape(index = idx, count = streamOptions.size),
+                                modifier = Modifier.testTag("parallel_streams_$count")
+                            ) {
+                                Text(label)
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+                    SettingsToggleRow(
+                        title = "HTTPS / TLS Encryption",
+                        subtitle = "Encrypt LAN transfers with self-signed TLS (compatible with LocalSend v2 HTTPS; keep OFF for maximum hotspot throughput)",
+                        checked = settings.httpsEnabled,
+                        onCheckedChange = onUpdateHttpsEnabled,
+                        testTag = "settings_https_switch"
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                     SettingsToggleRow(
                         title = "Quick Save",
                         subtitle = "Auto-accept incoming LAN transfers without confirmation prompt",
@@ -191,16 +228,16 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                     SettingsToggleRow(
-                        title = "SHA-256 Integrity Check",
-                        subtitle = "Hash files before send, detect stale partials, and verify completed .part files",
+                        title = "Fast-Start SHA-256 Integrity",
+                        subtitle = "Instant 0s start on large files with single-pass verify-while-copy & quickHash stale-partial check",
                         checked = settings.verifySha256,
                         onCheckedChange = onUpdateVerifySha256,
                         testTag = "settings_sha256_switch"
                     )
                     HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                     SettingsToggleRow(
-                        title = "Auto-Retry Exponential Backoff",
-                        subtitle = "Automatically recover from Wi-Fi blips (1s → 2s → 4s → 8s → 15s) from exact byte offset",
+                        title = "Instant Reconnect Auto-Resume",
+                        subtitle = "Automatically resume on Wi-Fi/Hotspot reconnect plus exponential backoff from exact byte offset",
                         checked = settings.autoRetryBackoff,
                         onCheckedChange = onUpdateAutoRetry,
                         testTag = "settings_autoretry_switch"
@@ -208,11 +245,11 @@ fun SettingsScreen(
                 }
             }
 
-            // Storage & SAF Destination
+            // Storage & Download Destination (Fixes Android 11+ Downloads folder selection!)
             item {
                 SettingsSectionCard(title = "Save Destination & Staging") {
                     Text(
-                        text = "Completed files destination",
+                        text = "Completed files save directly to:",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -222,31 +259,56 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.primary
                     )
                     Spacer(modifier = Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Button(
-                            onClick = onPickSaveFolder,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("settings_pick_folder_button")
-                        ) {
-                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Choose SAF Folder")
-                        }
-                        if (settings.saveTreeUri != null) {
-                            OutlinedButton(
-                                onClick = onResetSaveFolder,
-                                modifier = Modifier.testTag("settings_reset_folder_button")
+
+                    val locationModes = listOf(
+                        SaveLocationMode.DOWNLOADS_ROOT to "Downloads",
+                        SaveLocationMode.DOWNLOADS_LOCALPULSE to "LocalPulse",
+                        SaveLocationMode.CUSTOM_SAF to "Custom"
+                    )
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        locationModes.forEachIndexed { idx, (mode, label) ->
+                            SegmentedButton(
+                                selected = settings.saveLocationMode == mode,
+                                onClick = {
+                                    if (mode == SaveLocationMode.CUSTOM_SAF && settings.saveTreeUri == null) {
+                                        onPickSaveFolder()
+                                    } else {
+                                        onSelectSaveLocationMode(mode)
+                                    }
+                                },
+                                shape = SegmentedButtonDefaults.itemShape(index = idx, count = locationModes.size),
+                                modifier = Modifier.testTag("save_mode_${mode.name.lowercase()}")
                             ) {
-                                Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Default")
+                                Text(label, maxLines = 1)
                             }
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedButton(
+                        onClick = onPickSaveFolder,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_pick_folder_button")
+                    ) {
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (settings.saveLocationMode == SaveLocationMode.CUSTOM_SAF) {
+                                "Change Custom Folder (${settings.saveFolderDisplayName})"
+                            } else {
+                                "Pick Custom Subfolder (SAF)"
+                            }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Tip: Select \"Downloads\" above to save directly into your Downloads folder with zero permissions. Android 11+ blocks picking the root Downloads folder in the system picker, so use \"Custom\" to pick or create a subfolder (e.g., Downloads/MyFiles).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
 
                     HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
@@ -306,7 +368,7 @@ fun SettingsScreen(
             // Fingerprint info footer
             item {
                 Text(
-                    text = "Device Fingerprint: ${settings.fingerprint.take(16)}… • Protocol: LocalSend v2 + Resumable v1",
+                    text = "Device Fingerprint: ${settings.fingerprint.take(16)}… • Protocol: LocalSend v2 (${if (settings.httpsEnabled) "HTTPS" else "HTTP"}) + Resumable v1",
                     style = MonoMetricStyle,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)

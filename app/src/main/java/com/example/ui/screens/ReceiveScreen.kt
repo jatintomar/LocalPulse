@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.Casino
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Wifi
@@ -33,6 +34,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -59,6 +61,7 @@ fun ReceiveScreen(
     localIps: List<String>,
     isServerRunning: Boolean,
     boundPort: Int,
+    isHttpsActive: Boolean,
     serverError: String?,
     activeReceiveSession: ActiveTransferSession?,
     stagedPartialsCount: Int,
@@ -67,6 +70,7 @@ fun ReceiveScreen(
     onToggleQuickSave: (Boolean) -> Unit,
     onRandomizeAlias: () -> Unit,
     onRefreshNetwork: () -> Unit,
+    onShowQrPair: () -> Unit,
     onCancelReceive: (String) -> Unit,
     onDismissReceive: () -> Unit,
     onOpenTransfersTab: () -> Unit,
@@ -74,6 +78,7 @@ fun ReceiveScreen(
 ) {
     val pulseColors = LocalPulseColors.current
     val primaryIp = localIps.firstOrNull() ?: "127.0.0.1"
+    val protoLabel = if (isHttpsActive) "HTTPS TLS" else "HTTP LAN"
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -106,15 +111,27 @@ fun ReceiveScreen(
                         )
                     }
 
-                    IconButton(
-                        onClick = onRefreshNetwork,
-                        modifier = Modifier.testTag("refresh_network_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Refresh local network address",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        IconButton(
+                            onClick = onShowQrPair,
+                            modifier = Modifier.testTag("qr_pair_icon_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.QrCode2,
+                                contentDescription = "Show QR Quick Pair code",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        IconButton(
+                            onClick = onRefreshNetwork,
+                            modifier = Modifier.testTag("refresh_network_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Refresh local network address",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                 }
             }
@@ -155,10 +172,10 @@ fun ReceiveScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 StatusPill(
-                                    text = if (isServerRunning) "LIVE ON PORT $boundPort" else "RECEIVER PAUSED",
+                                    text = if (isServerRunning) "$protoLabel • $boundPort" else "RECEIVER PAUSED",
                                     containerColor = if (isServerRunning) pulseColors.verifiedContainer else MaterialTheme.colorScheme.surfaceVariant,
                                     contentColor = if (isServerRunning) pulseColors.verified else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    icon = Icons.Rounded.Wifi
+                                    icon = if (isHttpsActive) Icons.Rounded.Lock else Icons.Rounded.Wifi
                                 )
                                 if (settings.pin.isNotBlank()) {
                                     StatusPill(
@@ -209,7 +226,7 @@ fun ReceiveScreen(
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
                             ) {
                                 Text(
-                                    text = "$primaryIp:$boundPort",
+                                    text = "${if (isHttpsActive) "https" else "http"}://$primaryIp:$boundPort",
                                     style = MonoHeaderStyle,
                                     color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
@@ -228,7 +245,7 @@ fun ReceiveScreen(
 
                             Spacer(modifier = Modifier.height(16.dp))
 
-                            // Quick Save & Receiver Power Controls
+                            // Quick Save, QR Pair & Receiver Power Controls
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -237,7 +254,7 @@ fun ReceiveScreen(
                                 FilterChip(
                                     selected = settings.quickSave,
                                     onClick = { onToggleQuickSave(!settings.quickSave) },
-                                    label = { Text(if (settings.quickSave) "Quick Save ON" else "Quick Save OFF") },
+                                    label = { Text(if (settings.quickSave) "Quick Save ON" else "Quick Save") },
                                     leadingIcon = {
                                         Icon(
                                             imageVector = Icons.Rounded.Bolt,
@@ -264,6 +281,23 @@ fun ReceiveScreen(
                                     Spacer(Modifier.width(6.dp))
                                     Text(if (isServerRunning) "Stop" else "Start")
                                 }
+                            }
+
+                            Spacer(modifier = Modifier.height(8.dp))
+
+                            OutlinedButton(
+                                onClick = onShowQrPair,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("show_qr_pair_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.QrCode2,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("QR Code Quick Pair")
                             }
                         }
                     }

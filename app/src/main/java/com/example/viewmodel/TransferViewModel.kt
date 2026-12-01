@@ -16,16 +16,19 @@ import com.example.model.DiscoveredDevice
 import com.example.model.PartialStagingMeta
 import com.example.model.PendingIncomingRequest
 import com.example.model.PersistedSessionRecord
+import com.example.model.SaveLocationMode
 import com.example.model.SelectedTransferItem
 import com.example.model.SessionStatus
 import com.example.model.ThemeMode
 import com.example.network.LanDiscoveryManager
 import com.example.network.LocalSendServer
+import com.example.network.NetworkReconnectMonitor
 import com.example.network.NetworkUtils
 import com.example.network.ResumableUploadClient
 import com.example.service.TransferForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -34,7 +37,6 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
 
 class TransferViewModel(application: Application) : AndroidViewModel(application) {
@@ -43,7 +45,14 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private val settingsStore = SettingsStore(appContext)
     private val storage = PartialStorageManager(appContext)
     private val fileResolver = FileResolver(appContext)
-    private val uploadClient = ResumableUploadClient(appContext, storage) { _settings.value }
+    private val reconnectMonitor = NetworkReconnectMonitor(appContext)
+
+    private val uploadClient = ResumableUploadClient(
+        context = appContext,
+        storage = storage,
+        settingsProvider = { _settings.value },
+        reconnectEvents = reconnectMonitor.reconnectEvents
+    )
 
     private val _settings = MutableStateFlow(AppSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
@@ -74,6 +83,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     private val _snackbarMessage = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val snackbarMessage: SharedFlow<String> = _snackbarMessage.asSharedFlow()
+
+    private val _navigateToSendTab = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val navigateToSendTab: SharedFlow<Unit> = _navigateToSendTab.asSharedFlow()
 
     private val _isResolvingSelection = MutableStateFlow(false)
     val isResolvingSelection: StateFlow<Boolean> = _isResolvingSelection.asStateFlow()
@@ -109,13 +121,16 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     val isServerRunning: StateFlow<Boolean> = server.isRunning
     val serverBoundPort: StateFlow<Int> = server.boundPort
+    val isHttpsActive: StateFlow<Boolean> = server.isHttpsActive
     val serverError: StateFlow<String?> = server.serverError
     val pendingIncomingRequest: StateFlow<PendingIncomingRequest?> = server.pendingRequest
     val foregroundServiceState = TransferForegroundService.serviceState
 
     private var activeSendJob: Job? = null
     private var lastBoundPort: Int = -1
+    private var lastHttpsMode: Boolean? = null
     private var lastForegroundStatus: SessionStatus? = null
+    private var userManuallyPausedSend: Boolean = false
 
     init {
         TransferForegroundService.onPauseRequested = {
@@ -131,25 +146,53 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             emitMessage("System background sync limit reached — transfer checkpoint saved")
         }
 
+        // Start instant Wi-Fi/Hotspot reconnect monitor
+        reconnectMonitor.start()
+        viewModelScope.launch {
+            reconnectMonitor.reconnectEvents.collect {
+                delay(450) // allow IP/routing table to settle
+                refreshNetworkInterfaces()
+                discoveryManager.triggerImmediateScan()
+
+                // Auto-resume network-dropped paused send session (only if NOT manually paused by user)
+                val send = _activeSendSession.value
+                if (!userManuallyPausedSend &&
+                    send != null &&
+                    send.status == SessionStatus.PAUSED &&
+                    _settings.value.autoRetryBackoff
+                ) {
+                    emitMessage("Wi-Fi reconnected — auto-resuming transfer...")
+                    resumeActiveSend()
+                }
+            }
+        }
+
         viewModelScope.launch {
             val initial = settingsStore.ensureInitialized()
             _settings.value = initial
             refreshNetworkInterfaces()
             refreshPersistedState()
             lastBoundPort = initial.port
-            server.start(initial.port)
+            lastHttpsMode = initial.httpsEnabled
+            server.start(initial.port, initial.httpsEnabled)
             discoveryManager.start()
 
             settingsStore.settingsFlow.collectLatest { updated ->
                 val portChanged = lastBoundPort != -1 && updated.port != lastBoundPort
+                val tlsChanged = lastHttpsMode != null && updated.httpsEnabled != lastHttpsMode
                 _settings.value = updated
-                if (portChanged && server.isRunning.value) {
+                if ((portChanged || tlsChanged) && server.isRunning.value) {
                     lastBoundPort = updated.port
-                    server.start(updated.port)
+                    lastHttpsMode = updated.httpsEnabled
+                    server.start(updated.port, updated.httpsEnabled)
                     discoveryManager.triggerImmediateScan()
                 }
             }
         }
+    }
+
+    fun showMessage(message: String) {
+        emitMessage(message)
     }
 
     fun refreshNetworkInterfaces() {
@@ -173,32 +216,91 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             server.stop()
             emitMessage("LocalPulse receiver paused")
         } else {
-            val port = _settings.value.port
-            lastBoundPort = port
-            server.start(port)
+            val s = _settings.value
+            lastBoundPort = s.port
+            lastHttpsMode = s.httpsEnabled
+            server.start(s.port, s.httpsEnabled)
             discoveryManager.triggerImmediateScan()
-            emitMessage("Receiver listening on port $port")
+            val proto = if (s.httpsEnabled) "HTTPS" else "HTTP"
+            emitMessage("Receiver listening on $proto port ${s.port}")
         }
     }
 
     fun scanForDevices() {
         refreshNetworkInterfaces()
         discoveryManager.triggerImmediateScan()
-        emitMessage("Scanning local network...")
+        emitMessage("Scanning local network & hotspot...")
     }
 
-    fun connectManualPeer(ip: String, port: Int, onResult: (Boolean, String) -> Unit) {
+    /**
+     * Supports plain IPv4 (`192.168.1.42`), `http://192.168.1.42:53317`, `https://...`,
+     * or a QR Quick Pair URI (`localpulse://connect?ip=...&port=...&proto=...&pin=...`).
+     */
+    fun connectManualPeer(rawInput: String, fallbackPort: Int, onResult: (Boolean, String) -> Unit) {
+        val trimmed = rawInput.trim()
+        var targetIp = trimmed
+        var targetPort = fallbackPort
+        var preferredProtocol: String? = null
+
+        if (trimmed.startsWith("localpulse://", ignoreCase = true) ||
+            trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            runCatching {
+                val uri = Uri.parse(trimmed)
+                if (uri.scheme.equals("localpulse", ignoreCase = true)) {
+                    uri.getQueryParameter("ip")?.takeIf { it.isNotBlank() }?.let { targetIp = it }
+                    uri.getQueryParameter("port")?.toIntOrNull()?.let { targetPort = it }
+                    preferredProtocol = uri.getQueryParameter("proto")
+                } else {
+                    uri.host?.takeIf { it.isNotBlank() }?.let { targetIp = it }
+                    if (uri.port in 1024..65535) targetPort = uri.port
+                    preferredProtocol = uri.scheme
+                }
+            }
+        } else if (trimmed.contains(':')) {
+            val hostPart = trimmed.substringBefore(':')
+            val portPart = trimmed.substringAfter(':').toIntOrNull()
+            if (hostPart.isNotBlank()) targetIp = hostPart
+            if (portPart != null && portPart in 1024..65535) targetPort = portPart
+        }
+
         viewModelScope.launch {
-            val res = discoveryManager.probeManualPeer(ip, port)
+            val res = discoveryManager.probeManualPeer(targetIp, targetPort, preferredProtocol)
             res.fold(
                 onSuccess = { peer ->
                     onResult(true, "Connected to ${peer.alias} (${peer.ip}:${peer.port})")
-                    emitMessage("Found ${peer.alias}")
+                    emitMessage("Found ${peer.alias} (${peer.protocol.uppercase()})")
                 },
                 onFailure = { err ->
-                    onResult(false, err.message ?: "Could not reach $ip:$port")
+                    onResult(false, err.message ?: "Could not reach $targetIp:$targetPort")
                 }
             )
+        }
+    }
+
+    // --- Android Share Sheet Integration (ACTION_SEND / ACTION_SEND_MULTIPLE) ---
+
+    fun handleSharedContent(uris: List<Uri>, sharedText: String?) {
+        val hasUris = uris.isNotEmpty()
+        val cleanText = sharedText?.trim().takeIf { !it.isNullOrBlank() }
+        if (!hasUris && cleanText == null) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            _isResolvingSelection.value = true
+            val items = mutableListOf<SelectedTransferItem>()
+            if (hasUris) {
+                items.addAll(uris.mapNotNull { fileResolver.resolveSingleUri(it) })
+            }
+            if (!hasUris && cleanText != null) {
+                items.add(fileResolver.createTextItem(cleanText))
+            }
+            if (items.isNotEmpty()) {
+                appendSelection(items)
+                _navigateToSendTab.tryEmit(Unit)
+                emitMessage("Added ${items.size} shared item(s) — pick a nearby device to send")
+            }
+            _isResolvingSelection.value = false
         }
     }
 
@@ -258,6 +360,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             emitMessage("Select at least one file, folder, or note first")
             return
         }
+        userManuallyPausedSend = false
         startUploadJob(device = device, items = items, pin = pin, existingSessionId = null)
     }
 
@@ -276,7 +379,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         }
         if (items.isEmpty()) return
 
-        // Prefer freshest IP for this peer fingerprint if discovered on LAN (handles DHCP IP change!)
+        userManuallyPausedSend = false
         val livePeer = discoveredDevices.value.firstOrNull { it.fingerprint == record.peerFingerprint }
         val target = livePeer ?: DiscoveredDevice(
             alias = record.peerAlias,
@@ -285,6 +388,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             fingerprint = record.peerFingerprint,
             deviceModel = null,
             deviceType = "mobile",
+            protocol = record.peerProtocol,
             supportsResume = true,
             isManual = true
         )
@@ -330,16 +434,17 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun pauseActiveSend() {
+        userManuallyPausedSend = true
         uploadClient.requestPause()
     }
 
     fun resumeActiveSend() {
         val current = _activeSendSession.value ?: return
+        userManuallyPausedSend = false
         val persisted = _resumableSessions.value.firstOrNull { it.sessionId == current.sessionId }
         if (persisted != null) {
             resumePersistedSession(persisted)
         } else {
-            // Fallback to current selected items if still present
             val target = discoveredDevices.value.firstOrNull { it.fingerprint == current.peerFingerprint }
                 ?: DiscoveredDevice(
                     alias = current.peerAlias,
@@ -347,7 +452,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     port = current.peerPort,
                     fingerprint = current.peerFingerprint,
                     deviceModel = null,
-                    deviceType = "mobile"
+                    deviceType = "mobile",
+                    protocol = current.peerProtocol
                 )
             if (_selectedItems.value.isNotEmpty()) {
                 startUploadJob(target, _selectedItems.value, pin = null, existingSessionId = current.sessionId)
@@ -356,6 +462,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun cancelActiveSend() {
+        userManuallyPausedSend = false
         uploadClient.requestCancel()
         activeSendJob?.cancel()
         activeSendJob = null
@@ -486,9 +593,19 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         settingsStore.updatePin(pin)
     }
 
+    fun updateSaveLocationMode(mode: SaveLocationMode) = viewModelScope.launch(Dispatchers.IO) {
+        settingsStore.updateSaveLocationMode(mode)
+        val label = when (mode) {
+            SaveLocationMode.DOWNLOADS_ROOT -> "Downloads"
+            SaveLocationMode.DOWNLOADS_LOCALPULSE -> "Downloads/LocalPulse"
+            SaveLocationMode.CUSTOM_SAF -> _settings.value.saveFolderDisplayName
+        }
+        emitMessage("Save destination set to $label")
+    }
+
     fun updateSaveTreeUri(treeUri: Uri?) = viewModelScope.launch(Dispatchers.IO) {
         if (treeUri == null) {
-            settingsStore.updateSaveFolder(null, "Downloads/LocalPulse")
+            settingsStore.updateSaveLocationMode(SaveLocationMode.DOWNLOADS_LOCALPULSE)
             emitMessage("Reset save folder to Downloads/LocalPulse")
         } else {
             runCatching {
@@ -498,7 +615,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 )
             }
             val name = fileResolver.resolveTreeDisplayName(treeUri)
-            settingsStore.updateSaveFolder(treeUri.toString(), name)
+            settingsStore.updateSaveLocationMode(SaveLocationMode.CUSTOM_SAF, treeUri.toString(), name)
             emitMessage("Save folder set to $name")
         }
     }
@@ -509,6 +626,17 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     fun updateAutoRetry(enabled: Boolean) = viewModelScope.launch {
         settingsStore.updateAutoRetry(enabled)
+    }
+
+    fun updateHttpsEnabled(enabled: Boolean) = viewModelScope.launch {
+        settingsStore.updateHttpsEnabled(enabled)
+        emitMessage(if (enabled) "HTTPS / TLS mode enabled" else "HTTP fast LAN mode enabled")
+    }
+
+    fun updateMaxParallelStreams(streams: Int) = viewModelScope.launch {
+        val clamped = streams.coerceIn(1, 3)
+        settingsStore.updateMaxParallelStreams(clamped)
+        emitMessage("Parallel streams set to $clamped")
     }
 
     fun updateThemeMode(mode: ThemeMode) = viewModelScope.launch {
@@ -527,19 +655,40 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         }
 
         if (running != null) {
-            val pct = (running.progressFraction * 100f).toInt().coerceIn(0, 100)
             val isSend = running.direction == com.example.model.TransferDirection.SEND
             val dirLabel = if (isSend) "Sending to" else "Receiving from"
             val title = "$dirLabel ${running.peerAlias}"
-            val subtitle = running.statusBanner ?: "${running.completedCount}/${running.files.size} files • ${NetworkUtils.formatSpeed(running.bytesPerSecond)}"
+            val activeFiles = running.files.filter {
+                it.status == com.example.model.FileTransferStatus.TRANSFERRING ||
+                    it.status == com.example.model.FileTransferStatus.FINALIZING ||
+                    it.status == com.example.model.FileTransferStatus.HASHING ||
+                    it.status == com.example.model.FileTransferStatus.RETRYING
+            }
+            val activeLabel = when {
+                activeFiles.size > 1 -> "${activeFiles.size} files in parallel (${activeFiles.first().fileName}…)"
+                activeFiles.size == 1 -> activeFiles.first().relativePath ?: activeFiles.first().fileName
+                else -> null
+            }
+            val isIndeterminate = running.status == SessionStatus.PREPARING ||
+                running.status == SessionStatus.WAITING_APPROVAL
             val statusChanged = running.status != lastForegroundStatus
             lastForegroundStatus = running.status
+
             TransferForegroundService.startOrUpdate(
                 context = appContext,
-                title = title,
-                subtitle = subtitle,
-                progressPercent = pct,
-                canPause = isSend,
+                progress = com.example.service.TransferNotificationProgress(
+                    title = title,
+                    currentFileName = activeLabel,
+                    statusDetail = running.statusBanner,
+                    transferredBytes = running.transferredBytes,
+                    totalBytes = running.totalBytes,
+                    bytesPerSecond = running.bytesPerSecond,
+                    completedFiles = running.completedCount,
+                    totalFiles = running.files.size,
+                    isSending = isSend,
+                    canPause = isSend,
+                    indeterminate = isIndeterminate
+                ),
                 forceUpdate = statusChanged
             )
         } else {
@@ -553,6 +702,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
+        reconnectMonitor.stop()
         TransferForegroundService.onPauseRequested = null
         TransferForegroundService.onCancelRequested = null
         TransferForegroundService.onServiceTimeout = null

@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import com.example.model.CompletedTransferRecord
@@ -12,19 +13,29 @@ import com.example.model.FileMetaDto
 import com.example.model.PartialStagingMeta
 import com.example.model.PersistedSessionRecord
 import com.example.model.PersistedStoreEnvelope
+import com.example.model.SaveLocationMode
 import com.example.network.NetworkUtils
+import com.example.network.NetworkUtils.toHexString
+import com.example.network.TlsCertManager
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.OutputStream
+import java.security.MessageDigest
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
+sealed class FinalizationResult {
+    data class Success(val savedLocation: String, val verifiedSha256: Boolean) : FinalizationResult()
+    data class ChecksumMismatch(val expected: String, val actual: String) : FinalizationResult()
+}
+
 /**
  * Manages:
- * 1) App-private `.part` staging files + `.meta.json` sidecars (Feature 1: Byte-level resume)
- * 2) Stale-partial validation & folder-level completed manifest lookup (Feature 2: Folder resume)
- * 3) Atomic copy-on-completion to SAF DocumentTree or MediaStore Downloads/LocalPulse
- * 4) Persistent disk storage of resumable sessions and transfer history (Feature 3)
+ * 1) App-private `.part` staging files + `.meta.json` sidecars (Byte-level resume)
+ * 2) Stale-partial validation (size + lastModified + quickHash/sha256) & folder-level completed manifest lookup
+ * 3) Single-pass verify-while-copy finalization (512 KB buffers) to Downloads, Downloads/LocalPulse, or SAF Tree
+ * 4) Free storage (`StatFs`) pre-checks & persistent disk storage of resumable sessions and transfer history
  */
 class PartialStorageManager(private val context: Context) {
 
@@ -34,6 +45,13 @@ class PartialStorageManager(private val context: Context) {
 
     private val metaAdapter = NetworkUtils.moshi.adapter(PartialStagingMeta::class.java)
     private val envelopeAdapter = NetworkUtils.moshi.adapter(PersistedStoreEnvelope::class.java)
+
+    fun getAvailableStorageBytes(): Long {
+        return runCatching {
+            val stat = StatFs(context.filesDir.absolutePath)
+            stat.availableBytes
+        }.getOrDefault(Long.MAX_VALUE)
+    }
 
     fun stagingKeyFor(senderFingerprint: String, fileMeta: FileMetaDto): String {
         val logicalName = NetworkUtils.sanitizeRelativePath(fileMeta.relativePath)
@@ -46,7 +64,7 @@ class PartialStorageManager(private val context: Context) {
 
     /**
      * Inspects existing `.part` file for an incoming file.
-     * - If `.part` exists AND matches expected size, fileName, relativePath, and sha256 (when present),
+     * - If `.part` exists AND matches expected size, fileName, relativePath, quickHash/sha256, and lastModified,
      *   returns the exact received byte count so the sender can resume at that offset.
      * - If the file changed (stale partial), deletes the stale `.part` + `.meta.json` and returns 0L.
      */
@@ -68,6 +86,7 @@ class PartialStorageManager(private val context: Context) {
                 existingMeta.fileName == fileMeta.fileName &&
                 existingMeta.relativePath == fileMeta.relativePath &&
                 (fileMeta.sha256 == null || existingMeta.sha256 == null || existingMeta.sha256 == fileMeta.sha256) &&
+                (fileMeta.quickHash == null || existingMeta.quickHash == null || existingMeta.quickHash == fileMeta.quickHash) &&
                 (fileMeta.lastModified == null || existingMeta.lastModified == null || existingMeta.lastModified == fileMeta.lastModified) &&
                 actualLen in 0..fileMeta.size
 
@@ -77,12 +96,12 @@ class PartialStorageManager(private val context: Context) {
                     senderAlias = senderAlias,
                     receivedBytes = actualLen,
                     sha256 = fileMeta.sha256 ?: existingMeta.sha256,
+                    quickHash = fileMeta.quickHash ?: existingMeta.quickHash,
                     updatedAtEpochMs = System.currentTimeMillis()
                 )
                 writeMetaAtomically(metaFile, updated)
                 return key to actualLen
             } else {
-                // Source file modified or corrupt sidecar -> discard stale partial cleanly
                 partFile.delete()
                 metaFile.delete()
             }
@@ -102,6 +121,7 @@ class PartialStorageManager(private val context: Context) {
             totalSize = fileMeta.size,
             receivedBytes = 0L,
             sha256 = fileMeta.sha256,
+            quickHash = fileMeta.quickHash,
             lastModified = fileMeta.lastModified,
             updatedAtEpochMs = System.currentTimeMillis()
         )
@@ -111,7 +131,7 @@ class PartialStorageManager(private val context: Context) {
 
     /**
      * Checks if a file from a folder/multi-file session was already completed recently
-     * with identical (relativePath or fileName, size, sha256) so Feature 2 can skip re-sending it.
+     * with identical (relativePath or fileName, size) so Folder Resume can skip re-sending it.
      */
     fun isAlreadyCompletedForSender(senderAlias: String, fileMeta: FileMetaDto): Boolean = lock.withLock {
         val envelope = loadEnvelopeLocked()
@@ -174,19 +194,23 @@ class PartialStorageManager(private val context: Context) {
     }
 
     /**
-     * Atomically copies verified `.part` file into the final destination:
-     * - Custom SAF DocumentTree (if configured), preserving nested relativePath directories
-     * - Otherwise MediaStore.Downloads (`Downloads/LocalPulse/<subfolders>`) on Android 10+ (zero permissions)
-     * - Or app-external Downloads on API 24-28
-     * Deletes `.part` and `.meta.json` only after copy succeeds and flushes.
+     * Single-Pass Verify-While-Copy Finalization:
+     * Streams `.part` ONCE in 512 KB chunks into the target destination (`Downloads`,
+     * `Downloads/LocalPulse`, or custom SAF DocumentTree) while simultaneously updating SHA-256
+     * (if `expectedSha256 != null && !alreadyVerified`).
+     * - On checksum mismatch: deletes the written destination file and `.part` cleanly!
+     * - On success: removes `.part` and `.meta.json` only after destination flush completes.
      */
-    fun finalizePartFile(
+    fun finalizePartFileWithVerify(
         stagingKey: String,
         fileName: String,
         relativePath: String?,
         mimeType: String,
-        customSafTreeUri: String?
-    ): String {
+        saveLocationMode: SaveLocationMode,
+        customSafTreeUri: String?,
+        expectedSha256: String?,
+        alreadyVerified: Boolean
+    ): FinalizationResult {
         val partFile = partFileForKey(stagingKey)
         require(partFile.exists()) { "Staging part file missing for $stagingKey" }
 
@@ -197,22 +221,84 @@ class PartialStorageManager(private val context: Context) {
             ?.filter { it.isNotBlank() }
             ?: emptyList()
 
-        val savedLocation = if (!customSafTreeUri.isNullOrBlank()) {
+        val needsDigest = !alreadyVerified && !expectedSha256.isNullOrBlank()
+        val digest = if (needsDigest) MessageDigest.getInstance("SHA-256") else null
+
+        val useLocalPulseSubfolder = saveLocationMode == SaveLocationMode.DOWNLOADS_LOCALPULSE
+        var cleanupDestOnMismatch: (() -> Unit)? = null
+
+        val savedLocation = if (saveLocationMode == SaveLocationMode.CUSTOM_SAF && !customSafTreeUri.isNullOrBlank()) {
             runCatching {
-                copyPartToSafTree(partFile, Uri.parse(customSafTreeUri), subDirs, safeName, mimeType)
+                val (loc, cleaner) = copyPartToSafTree(
+                    partFile = partFile,
+                    treeUri = Uri.parse(customSafTreeUri),
+                    subDirs = subDirs,
+                    fileName = safeName,
+                    mimeType = mimeType,
+                    digest = digest
+                )
+                cleanupDestOnMismatch = cleaner
+                loc
             }.getOrElse {
-                copyPartToDownloads(partFile, subDirs, safeName, mimeType)
+                digest?.reset()
+                val (loc, cleaner) = copyPartToDownloads(
+                    partFile = partFile,
+                    subDirs = subDirs,
+                    fileName = safeName,
+                    mimeType = mimeType,
+                    includeLocalPulseFolder = false,
+                    digest = digest
+                )
+                cleanupDestOnMismatch = cleaner
+                loc
             }
         } else {
-            copyPartToDownloads(partFile, subDirs, safeName, mimeType)
+            val (loc, cleaner) = copyPartToDownloads(
+                partFile = partFile,
+                subDirs = subDirs,
+                fileName = safeName,
+                mimeType = mimeType,
+                includeLocalPulseFolder = useLocalPulseSubfolder,
+                digest = digest
+            )
+            cleanupDestOnMismatch = cleaner
+            loc
         }
 
-        // Only remove staging artifacts after destination copy succeeded
+        val finalVerified = if (needsDigest && digest != null) {
+            val actualSha = digest.digest().toHexString()
+            if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
+                runCatching { cleanupDestOnMismatch?.invoke() }
+                discardPartial(stagingKey)
+                return FinalizationResult.ChecksumMismatch(expected = expectedSha256!!, actual = actualSha)
+            }
+            true
+        } else {
+            alreadyVerified
+        }
+
         lock.withLock {
             partFile.delete()
             metaFileForKey(stagingKey).delete()
         }
-        return savedLocation
+        return FinalizationResult.Success(savedLocation = savedLocation, verifiedSha256 = finalVerified)
+    }
+
+    private fun copyStreamWithOptionalDigest(
+        partFile: File,
+        output: OutputStream,
+        digest: MessageDigest?
+    ) {
+        FileInputStream(partFile).use { input ->
+            val buffer = ByteArray(TlsCertManager.STREAM_BUFFER_BYTES)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                output.write(buffer, 0, read)
+                digest?.update(buffer, 0, read)
+            }
+            output.flush()
+        }
     }
 
     private fun copyPartToSafTree(
@@ -220,12 +306,12 @@ class PartialStorageManager(private val context: Context) {
         treeUri: Uri,
         subDirs: List<String>,
         fileName: String,
-        mimeType: String
-    ): String {
+        mimeType: String,
+        digest: MessageDigest?
+    ): Pair<String, () -> Unit> {
         val resolver = context.contentResolver
         var currentParentDocId = DocumentsContract.getTreeDocumentId(treeUri)
 
-        // Ensure nested folder hierarchy exists inside SAF tree (Feature 2)
         for (dirName in subDirs) {
             val existingChild = findChildDocumentId(treeUri, currentParentDocId, dirName)
             currentParentDocId = existingChild ?: run {
@@ -248,19 +334,20 @@ class PartialStorageManager(private val context: Context) {
             fileName
         ) ?: throw IllegalStateException("Failed to create SAF file $fileName")
 
-        resolver.openOutputStream(createdUri, "w")?.use { output ->
-            FileInputStream(partFile).use { input ->
-                val buffer = ByteArray(256 * 1024)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-                    output.write(buffer, 0, read)
-                }
-                output.flush()
-            }
-        } ?: throw IllegalStateException("Unable to open SAF output stream for $createdUri")
+        try {
+            resolver.openOutputStream(createdUri, "w")?.use { output ->
+                copyStreamWithOptionalDigest(partFile, output, digest)
+            } ?: throw IllegalStateException("Unable to open SAF output stream for $createdUri")
+        } catch (e: Exception) {
+            runCatching { DocumentsContract.deleteDocument(resolver, createdUri) }
+            throw e
+        }
 
-        return createdUri.toString()
+        val cleaner = {
+            runCatching { DocumentsContract.deleteDocument(resolver, createdUri) }
+            Unit
+        }
+        return createdUri.toString() to cleaner
     }
 
     private fun findChildDocumentId(treeUri: Uri, parentDocId: String, targetName: String): String? {
@@ -294,12 +381,16 @@ class PartialStorageManager(private val context: Context) {
         partFile: File,
         subDirs: List<String>,
         fileName: String,
-        mimeType: String
-    ): String {
+        mimeType: String,
+        includeLocalPulseFolder: Boolean,
+        digest: MessageDigest?
+    ): Pair<String, () -> Unit> {
         val safeMime = mimeType.ifBlank { "application/octet-stream" }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val relPathBuilder = StringBuilder(Environment.DIRECTORY_DOWNLOADS)
-                .append("/LocalPulse")
+            if (includeLocalPulseFolder) {
+                relPathBuilder.append("/LocalPulse")
+            }
             if (subDirs.isNotEmpty()) {
                 relPathBuilder.append("/").append(subDirs.joinToString("/"))
             }
@@ -315,46 +406,43 @@ class PartialStorageManager(private val context: Context) {
 
             try {
                 resolver.openOutputStream(itemUri)?.use { output ->
-                    FileInputStream(partFile).use { input ->
-                        val buffer = ByteArray(256 * 1024)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            output.write(buffer, 0, read)
-                        }
-                        output.flush()
-                    }
+                    copyStreamWithOptionalDigest(partFile, output, digest)
                 } ?: throw IllegalStateException("MediaStore openOutputStream failed")
 
                 val doneValues = ContentValues().apply {
                     put(MediaStore.Downloads.IS_PENDING, 0)
                 }
                 resolver.update(itemUri, doneValues, null, null)
-                itemUri.toString()
+                val cleaner = {
+                    runCatching { resolver.delete(itemUri, null, null) }
+                    Unit
+                }
+                itemUri.toString() to cleaner
             } catch (e: Exception) {
                 resolver.delete(itemUri, null, null)
                 throw e
             }
         } else {
             val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
-            var targetDir = File(baseDir, "LocalPulse")
+            var targetDir = if (includeLocalPulseFolder) File(baseDir, "LocalPulse") else baseDir
             for (sub in subDirs) {
                 targetDir = File(targetDir, sub)
             }
             targetDir.mkdirs()
             val destFile = resolveUniqueFile(targetDir, fileName)
-            FileInputStream(partFile).use { input ->
+            try {
                 FileOutputStream(destFile).use { output ->
-                    val buffer = ByteArray(256 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        output.write(buffer, 0, read)
-                    }
-                    output.flush()
+                    copyStreamWithOptionalDigest(partFile, output, digest)
                 }
+            } catch (e: Exception) {
+                destFile.delete()
+                throw e
             }
-            destFile.absolutePath
+            val cleaner = {
+                runCatching { destFile.delete() }
+                Unit
+            }
+            destFile.absolutePath to cleaner
         }
     }
 
@@ -372,7 +460,7 @@ class PartialStorageManager(private val context: Context) {
         return candidate
     }
 
-    // --- Feature 3: Disk-Persisted Resumable Sessions & Transfer History ---
+    // --- Disk-Persisted Resumable Sessions & Transfer History ---
 
     fun loadStore(): PersistedStoreEnvelope = lock.withLock {
         loadEnvelopeLocked()

@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AppSettings
+import com.example.model.SaveLocationMode
 import com.example.model.ThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -26,24 +27,46 @@ class SettingsStore(private val context: Context) {
         val PORT = intPreferencesKey("port")
         val QUICK_SAVE = booleanPreferencesKey("quick_save")
         val PIN = stringPreferencesKey("pin")
+        val SAVE_LOCATION_MODE = stringPreferencesKey("save_location_mode")
         val SAVE_TREE_URI = stringPreferencesKey("save_tree_uri")
         val SAVE_FOLDER_DISPLAY = stringPreferencesKey("save_folder_display")
         val VERIFY_SHA256 = booleanPreferencesKey("verify_sha256")
         val AUTO_RETRY = booleanPreferencesKey("auto_retry")
+        val HTTPS_ENABLED = booleanPreferencesKey("https_enabled")
+        val MAX_PARALLEL_STREAMS = intPreferencesKey("max_parallel_streams")
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
+        val treeUri = prefs[Keys.SAVE_TREE_URI]
+        val defaultMode = if (!treeUri.isNullOrBlank()) {
+            SaveLocationMode.CUSTOM_SAF
+        } else {
+            SaveLocationMode.DOWNLOADS_LOCALPULSE
+        }
+        val mode = runCatching {
+            SaveLocationMode.valueOf(prefs[Keys.SAVE_LOCATION_MODE] ?: defaultMode.name)
+        }.getOrDefault(defaultMode)
+
+        val defaultDisplay = when (mode) {
+            SaveLocationMode.DOWNLOADS_ROOT -> "Downloads"
+            SaveLocationMode.DOWNLOADS_LOCALPULSE -> "Downloads/LocalPulse"
+            SaveLocationMode.CUSTOM_SAF -> prefs[Keys.SAVE_FOLDER_DISPLAY] ?: "Custom Folder"
+        }
+
         AppSettings(
             alias = prefs[Keys.ALIAS] ?: DEFAULT_ALIAS,
             fingerprint = prefs[Keys.FINGERPRINT] ?: "",
             port = prefs[Keys.PORT] ?: 53317,
             quickSave = prefs[Keys.QUICK_SAVE] ?: false,
             pin = prefs[Keys.PIN] ?: "",
-            saveTreeUri = prefs[Keys.SAVE_TREE_URI],
-            saveFolderDisplayName = prefs[Keys.SAVE_FOLDER_DISPLAY] ?: "Downloads/LocalPulse",
+            saveLocationMode = mode,
+            saveTreeUri = treeUri,
+            saveFolderDisplayName = prefs[Keys.SAVE_FOLDER_DISPLAY] ?: defaultDisplay,
             verifySha256 = prefs[Keys.VERIFY_SHA256] ?: true,
             autoRetryBackoff = prefs[Keys.AUTO_RETRY] ?: true,
+            httpsEnabled = prefs[Keys.HTTPS_ENABLED] ?: false,
+            maxParallelStreams = (prefs[Keys.MAX_PARALLEL_STREAMS] ?: 3).coerceIn(1, 3),
             themeMode = runCatching {
                 ThemeMode.valueOf(prefs[Keys.THEME_MODE] ?: ThemeMode.SYSTEM.name)
             }.getOrDefault(ThemeMode.SYSTEM)
@@ -91,14 +114,33 @@ class SettingsStore(private val context: Context) {
         context.settingsDataStore.edit { it[Keys.PIN] = clean }
     }
 
-    suspend fun updateSaveFolder(treeUri: String?, displayName: String) {
+    suspend fun updateSaveLocationMode(mode: SaveLocationMode, treeUri: String? = null, displayName: String? = null) {
         context.settingsDataStore.edit { prefs ->
-            if (treeUri == null) {
-                prefs.remove(Keys.SAVE_TREE_URI)
-            } else {
-                prefs[Keys.SAVE_TREE_URI] = treeUri
+            prefs[Keys.SAVE_LOCATION_MODE] = mode.name
+            when (mode) {
+                SaveLocationMode.DOWNLOADS_ROOT -> {
+                    prefs.remove(Keys.SAVE_TREE_URI)
+                    prefs[Keys.SAVE_FOLDER_DISPLAY] = "Downloads"
+                }
+                SaveLocationMode.DOWNLOADS_LOCALPULSE -> {
+                    prefs.remove(Keys.SAVE_TREE_URI)
+                    prefs[Keys.SAVE_FOLDER_DISPLAY] = "Downloads/LocalPulse"
+                }
+                SaveLocationMode.CUSTOM_SAF -> {
+                    if (treeUri != null) {
+                        prefs[Keys.SAVE_TREE_URI] = treeUri
+                    }
+                    prefs[Keys.SAVE_FOLDER_DISPLAY] = displayName ?: prefs[Keys.SAVE_FOLDER_DISPLAY] ?: "Custom Folder"
+                }
             }
-            prefs[Keys.SAVE_FOLDER_DISPLAY] = displayName
+        }
+    }
+
+    suspend fun updateSaveFolder(treeUri: String?, displayName: String) {
+        if (treeUri == null) {
+            updateSaveLocationMode(SaveLocationMode.DOWNLOADS_LOCALPULSE)
+        } else {
+            updateSaveLocationMode(SaveLocationMode.CUSTOM_SAF, treeUri, displayName)
         }
     }
 
@@ -108,6 +150,14 @@ class SettingsStore(private val context: Context) {
 
     suspend fun updateAutoRetry(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.AUTO_RETRY] = enabled }
+    }
+
+    suspend fun updateHttpsEnabled(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.HTTPS_ENABLED] = enabled }
+    }
+
+    suspend fun updateMaxParallelStreams(streams: Int) {
+        context.settingsDataStore.edit { it[Keys.MAX_PARALLEL_STREAMS] = streams.coerceIn(1, 3) }
     }
 
     suspend fun updateThemeMode(mode: ThemeMode) {

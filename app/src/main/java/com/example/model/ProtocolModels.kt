@@ -6,6 +6,12 @@ enum class ThemeMode {
     SYSTEM, LIGHT, DARK
 }
 
+enum class SaveLocationMode {
+    DOWNLOADS_ROOT,
+    DOWNLOADS_LOCALPULSE,
+    CUSTOM_SAF
+}
+
 enum class TransferDirection {
     SEND, RECEIVE
 }
@@ -52,7 +58,7 @@ data class DeviceInfoDto(
 )
 
 /**
- * LocalSend v2 compatible file descriptor with folder relativePath & resume support.
+ * LocalSend v2 compatible file descriptor with folder relativePath, quickHash fast-start & resume support.
  */
 @JsonClass(generateAdapter = true)
 data class FileMetaDto(
@@ -61,6 +67,7 @@ data class FileMetaDto(
     val size: Long,
     val fileType: String = "application/octet-stream",
     val sha256: String? = null,
+    val quickHash: String? = null,
     val preview: String? = null,
     val relativePath: String? = null,
     val lastModified: Long? = null
@@ -120,6 +127,7 @@ data class PartialStagingMeta(
     val totalSize: Long,
     val receivedBytes: Long,
     val sha256: String?,
+    val quickHash: String? = null,
     val lastModified: Long?,
     val updatedAtEpochMs: Long
 )
@@ -139,6 +147,7 @@ data class PersistedFileEntry(
     val uriString: String? = null,
     val textContent: String? = null,
     val sha256: String? = null,
+    val quickHash: String? = null,
     val lastModified: Long? = null,
     val savedDestination: String? = null,
     val verifiedSha256: Boolean = false
@@ -152,6 +161,7 @@ data class PersistedSessionRecord(
     val peerIp: String,
     val peerPort: Int,
     val peerFingerprint: String,
+    val peerProtocol: String = "http",
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long,
     val status: String,
@@ -212,6 +222,8 @@ data class FileProgressItem(
     val size: Long,
     val bytesTransferred: Long = 0L,
     val resumedFromBytes: Long = 0L,
+    val bytesPerSecond: Long = 0L,
+    val stageLabel: String? = null,
     val status: FileTransferStatus = FileTransferStatus.QUEUED,
     val verifiedSha256: Boolean = false,
     val errorMessage: String? = null,
@@ -225,6 +237,7 @@ data class ActiveTransferSession(
     val peerIp: String,
     val peerPort: Int,
     val peerFingerprint: String,
+    val peerProtocol: String = "http",
     val status: SessionStatus,
     val files: List<FileProgressItem>,
     val bytesPerSecond: Long = 0L,
@@ -251,8 +264,13 @@ data class ActiveTransferSession(
     val completedCount: Int get() = files.count {
         it.status == FileTransferStatus.COMPLETED || it.status == FileTransferStatus.SKIPPED_COMPLETED
     }
+    val activeStreamCount: Int get() = files.count {
+        it.status == FileTransferStatus.TRANSFERRING
+    }
     val skippedCount: Int get() = files.count { it.status == FileTransferStatus.SKIPPED_COMPLETED }
-    val resumedFilesCount: Int get() = files.count { it.resumedFromBytes > 0L }
+    val resumedFilesCount: Int get() = files.count {
+        it.resumedFromBytes > 0L && it.status != FileTransferStatus.SKIPPED_COMPLETED
+    }
 }
 
 data class PendingIncomingRequest(
@@ -265,7 +283,10 @@ data class PendingIncomingRequest(
     val resumableFileCount: Int,
     val resumableBytes: Long,
     val alreadyCompletedCount: Int,
-    val requiresPin: Boolean
+    val requiresPin: Boolean,
+    val availableStorageBytes: Long = 0L,
+    val requiredStorageBytes: Long = 0L,
+    val lowStorageWarning: Boolean = false
 )
 
 data class AppSettings(
@@ -274,9 +295,12 @@ data class AppSettings(
     val port: Int = 53317,
     val quickSave: Boolean = false,
     val pin: String = "",
+    val saveLocationMode: SaveLocationMode = SaveLocationMode.DOWNLOADS_LOCALPULSE,
     val saveTreeUri: String? = null,
     val saveFolderDisplayName: String = "Downloads/LocalPulse",
     val verifySha256: Boolean = true,
     val autoRetryBackoff: Boolean = true,
+    val httpsEnabled: Boolean = false,
+    val maxParallelStreams: Int = 3,
     val themeMode: ThemeMode = ThemeMode.SYSTEM
 )

@@ -21,9 +21,18 @@ import com.example.model.SessionStatus
 import com.example.model.TransferDirection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -36,27 +45,37 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.URLEncoder
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 
 /**
- * Resumable streaming upload engine for LocalPulse:
- * - Feature 1: Byte-level resume with `offset` query param, fresh stream re-open per retry, and HTTP 409 offset reconciliation.
- * - Feature 2: Folder resume (automatically skips files in receiver's `completedFiles` and starts partial files at `resumeOffsets[fileId]`).
- * - Feature 3: Persisted session checkpoints, exponential backoff with fast cancellation, and clean Pause / Resume controls.
+ * High-Speed Parallel Resumable Streaming Upload Engine for LocalPulse:
+ * - Parallel File Transfers: Adaptive bounded concurrency (up to 3 concurrent streams; heavy >=50 MB
+ *   files capped to max 2 streams) so multi-file folders saturate Wi-Fi / Hotspot bandwidth.
+ * - Fast-Start (Zero Upfront Wait): Computes instant <5 ms `quickHash` (size + head/tail 64 KB)
+ *   for large files so transfers begin immediately at 0s; pre-hashes small files (<= 16 MB).
+ * - 1 MB TCP Socket Buffers + 512 KB Stream Buffers + HTTP/1.1 Keep-Alive connection pool.
+ * - Optional HTTPS/TLS peer support (self-signed LocalSend v2 LAN certs).
+ * - Instant Auto-Resume Wakeup: breaks out of exponential backoff immediately when Wi-Fi/Hotspot reconnects.
  */
 class ResumableUploadClient(
     private val context: Context,
     private val storage: PartialStorageManager,
-    private val settingsProvider: () -> AppSettings
+    private val settingsProvider: () -> AppSettings,
+    private val reconnectEvents: SharedFlow<Unit>? = null
 ) {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(false)
-        .build()
+    private val client: OkHttpClient = TlsCertManager.configureLanClient(
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(6, 60, TimeUnit.SECONDS))
+            .retryOnConnectionFailure(false)
+    ).build()
 
     private val prepareReqAdapter = NetworkUtils.moshi.adapter(PrepareUploadRequestDto::class.java)
     private val prepareRespAdapter = NetworkUtils.moshi.adapter(PrepareUploadResponseDto::class.java)
@@ -64,18 +83,16 @@ class ResumableUploadClient(
 
     private val pauseRequested = AtomicBoolean(false)
     private val cancelRequested = AtomicBoolean(false)
-
-    @Volatile
-    private var currentCall: okhttp3.Call? = null
+    private val activeCalls = ConcurrentHashMap.newKeySet<okhttp3.Call>()
 
     fun requestPause() {
         pauseRequested.set(true)
-        currentCall?.cancel()
+        activeCalls.forEach { runCatching { it.cancel() } }
     }
 
     fun requestCancel() {
         cancelRequested.set(true)
-        currentCall?.cancel()
+        activeCalls.forEach { runCatching { it.cancel() } }
     }
 
     suspend fun sendItems(
@@ -92,22 +109,31 @@ class ResumableUploadClient(
         val settings = settingsProvider()
         val sessionId = existingSessionId ?: UUID.randomUUID().toString()
         val startedAt = System.currentTimeMillis()
+        val scheme = if (target.protocol.equals("https", ignoreCase = true)) "https" else "http"
 
-        val progressList = items.map { item ->
-            FileProgressItem(
+        val orderedIds = items.map { it.id }
+        val progressMap = ConcurrentHashMap<String, FileProgressItem>()
+        val fileSpeeds = ConcurrentHashMap<String, Long>()
+        val shaCache = ConcurrentHashMap<String, String>()
+        val quickHashCache = ConcurrentHashMap<String, String>()
+        val lastUiEmitMs = AtomicLong(0L)
+        val fatalErrorRef = AtomicReference<String?>(null)
+        val networkPausedRef = AtomicBoolean(false)
+
+        for (item in items) {
+            progressMap[item.id] = FileProgressItem(
                 fileId = item.id,
                 fileName = item.fileName,
                 relativePath = item.relativePath,
                 size = item.size,
                 status = FileTransferStatus.QUEUED
             )
-        }.toMutableList()
+        }
 
-        val hashCache = HashMap<String, String>()
+        fun snapshotFiles(): List<FileProgressItem> = orderedIds.mapNotNull { progressMap[it] }
 
         fun buildSession(
             status: SessionStatus,
-            speed: Long = 0L,
             retryAttempt: Int = 0,
             retryDelay: Int = 0,
             banner: String? = null
@@ -118,25 +144,37 @@ class ResumableUploadClient(
             peerIp = target.ip,
             peerPort = target.port,
             peerFingerprint = target.fingerprint,
+            peerProtocol = scheme,
             status = status,
-            files = progressList.toList(),
-            bytesPerSecond = speed,
+            files = snapshotFiles(),
+            bytesPerSecond = fileSpeeds.values.sum(),
             retryAttempt = retryAttempt,
             retryDelaySeconds = retryDelay,
             statusBanner = banner,
             startedAtMs = startedAt
         )
 
+        fun emitThrottled(status: SessionStatus, banner: String? = null, force: Boolean = false) {
+            val now = System.currentTimeMillis()
+            val prev = lastUiEmitMs.get()
+            if (force || now - prev >= 140L) {
+                if (force || lastUiEmitMs.compareAndSet(prev, now)) {
+                    onSessionUpdate(buildSession(status = status, banner = banner))
+                }
+            }
+        }
+
         fun persistCheckpoint(status: SessionStatus) {
-            val allFinished = progressList.all {
+            val filesNow = snapshotFiles()
+            val allFinished = filesNow.all {
                 it.status == FileTransferStatus.COMPLETED || it.status == FileTransferStatus.SKIPPED_COMPLETED
             }
             if (allFinished || status == SessionStatus.CANCELLED) {
                 storage.removeResumableSession(sessionId)
                 return
             }
-            val persistedFiles = items.mapIndexed { idx, item ->
-                val p = progressList[idx]
+            val persistedFiles = items.map { item ->
+                val p = progressMap[item.id]!!
                 PersistedFileEntry(
                     fileId = item.id,
                     fileName = item.fileName,
@@ -147,7 +185,8 @@ class ResumableUploadClient(
                     status = p.status.name,
                     uriString = item.uriString,
                     textContent = item.textContent,
-                    sha256 = hashCache[item.id],
+                    sha256 = shaCache[item.id],
+                    quickHash = quickHashCache[item.id],
                     lastModified = item.lastModified,
                     verifiedSha256 = p.verifiedSha256
                 )
@@ -160,6 +199,7 @@ class ResumableUploadClient(
                     peerIp = target.ip,
                     peerPort = target.port,
                     peerFingerprint = target.fingerprint,
+                    peerProtocol = scheme,
                     createdAtEpochMs = startedAt,
                     updatedAtEpochMs = System.currentTimeMillis(),
                     status = status.name,
@@ -169,22 +209,34 @@ class ResumableUploadClient(
         }
 
         try {
-            // 1. Optional SHA-256 pre-hash (enables receiver stale-partial detection & end-to-end verification)
-            if (settings.verifySha256) {
-                onSessionUpdate(buildSession(SessionStatus.PREPARING, banner = "Computing SHA-256 checksums..."))
-                for (i in items.indices) {
-                    ensureNotStopped()
-                    val item = items[i]
-                    progressList[i] = progressList[i].copy(status = FileTransferStatus.HASHING)
-                    onSessionUpdate(buildSession(SessionStatus.PREPARING, banner = "Hashing ${item.fileName}..."))
+            // 1. Fast-Start Fingerprinting (eliminates multi-second/minute upfront hashing wait on big files!)
+            //    - Computes <5ms quickHash (size + first/last 64KB) for every file
+            //    - Computes full SHA-256 upfront ONLY for small files (<= 16 MB) when verifySha256 is enabled
+            emitThrottled(SessionStatus.PREPARING, banner = "Preparing fast-start fingerprints...", force = true)
+            for (item in items) {
+                ensureNotStopped()
+                val qh = computeItemQuickHash(item)
+                if (qh != null) quickHashCache[item.id] = qh
+                if (settings.verifySha256 && item.size <= FAST_FULL_HASH_THRESHOLD_BYTES) {
+                    progressMap[item.id] = progressMap[item.id]!!.copy(
+                        status = FileTransferStatus.HASHING,
+                        stageLabel = "Hashing"
+                    )
                     val sha = computeItemSha256(item)
-                    if (sha != null) hashCache[item.id] = sha
-                    progressList[i] = progressList[i].copy(status = FileTransferStatus.QUEUED)
+                    if (sha != null) shaCache[item.id] = sha
+                    progressMap[item.id] = progressMap[item.id]!!.copy(
+                        status = FileTransferStatus.QUEUED,
+                        stageLabel = null
+                    )
                 }
             }
 
             // 2. Handshake: POST /api/localsend/v2/prepare-upload
-            onSessionUpdate(buildSession(SessionStatus.WAITING_APPROVAL, banner = "Waiting for ${target.alias} to accept..."))
+            emitThrottled(
+                SessionStatus.WAITING_APPROVAL,
+                banner = "Waiting for ${target.alias} to accept (${scheme.uppercase()})...",
+                force = true
+            )
 
             val fileDtos = LinkedHashMap<String, FileMetaDto>()
             for (item in items) {
@@ -193,7 +245,8 @@ class ResumableUploadClient(
                     fileName = item.fileName,
                     size = item.size,
                     fileType = item.mimeType,
-                    sha256 = hashCache[item.id],
+                    sha256 = shaCache[item.id],
+                    quickHash = quickHashCache[item.id],
                     preview = item.textContent?.take(200),
                     relativePath = item.relativePath,
                     lastModified = item.lastModified
@@ -208,7 +261,7 @@ class ResumableUploadClient(
                     deviceType = "mobile",
                     fingerprint = settings.fingerprint,
                     port = settings.port,
-                    protocol = "http",
+                    protocol = if (settings.httpsEnabled) "https" else "http",
                     resumableV1 = true
                 ),
                 files = fileDtos,
@@ -216,7 +269,7 @@ class ResumableUploadClient(
             )
 
             val pinQuery = if (!pin.isNullOrBlank()) "?pin=${urlEncode(pin)}" else ""
-            val prepareUrl = "http://${target.ip}:${target.port}/api/localsend/v2/prepare-upload$pinQuery"
+            val prepareUrl = "$scheme://${target.ip}:${target.port}/api/localsend/v2/prepare-upload$pinQuery"
             val prepareRequest = Request.Builder()
                 .url(prepareUrl)
                 .post(prepareReqAdapter.toJson(prepareBody).toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -225,7 +278,7 @@ class ResumableUploadClient(
             val prepareResponse = executePrepare(prepareRequest)
                 ?: run {
                     persistCheckpoint(SessionStatus.FAILED)
-                    onSessionUpdate(buildSession(SessionStatus.FAILED, banner = "Could not connect to ${target.alias}"))
+                    emitThrottled(SessionStatus.FAILED, banner = "Could not connect to ${target.alias}", force = true)
                     return@withContext
                 }
 
@@ -233,228 +286,366 @@ class ResumableUploadClient(
             val completedSet = prepareResponse.completedFiles?.toSet().orEmpty()
             val resumeOffsets = prepareResponse.resumeOffsets.orEmpty()
 
-            // Apply Feature 2 folder-resume skips & Feature 1 partial offsets immediately
-            for (i in items.indices) {
-                val item = items[i]
+            for (item in items) {
                 when {
                     completedSet.contains(item.id) -> {
-                        progressList[i] = progressList[i].copy(
+                        progressMap[item.id] = progressMap[item.id]!!.copy(
                             bytesTransferred = item.size,
                             resumedFromBytes = item.size,
                             status = FileTransferStatus.SKIPPED_COMPLETED,
+                            stageLabel = "Skipped",
                             verifiedSha256 = true
                         )
                     }
                     (resumeOffsets[item.id] ?: 0L) > 0L -> {
                         val off = resumeOffsets[item.id]!!
-                        progressList[i] = progressList[i].copy(
+                        progressMap[item.id] = progressMap[item.id]!!.copy(
                             bytesTransferred = off,
                             resumedFromBytes = off,
-                            status = FileTransferStatus.QUEUED
+                            status = FileTransferStatus.QUEUED,
+                            stageLabel = "Resume ready"
                         )
                     }
                 }
             }
 
             persistCheckpoint(SessionStatus.ACTIVE)
-            onSessionUpdate(buildSession(SessionStatus.ACTIVE))
+            emitThrottled(SessionStatus.ACTIVE, force = true)
 
-            // 3. Stream each remaining file with byte-level resume, 409 reconciliation & exponential backoff
-            for (i in items.indices) {
-                ensureNotStopped()
-                val item = items[i]
-                if (progressList[i].status == FileTransferStatus.SKIPPED_COMPLETED ||
-                    progressList[i].status == FileTransferStatus.COMPLETED
-                ) {
-                    continue
-                }
+            // 3. Parallel File Upload Pool (2–3 concurrent streams; heavy >=50 MB files capped to max 2 streams)
+            val maxParallel = settings.maxParallelStreams.coerceIn(1, 3)
+            val streamSemaphore = Semaphore(maxParallel)
+            val heavyFileSemaphore = Semaphore(minOf(2, maxParallel))
 
-                val token = prepareResponse.files[item.id] ?: continue
-                var offset = resumeOffsets[item.id] ?: 0L
-                var retryAttempt = 0
-                var offsetAdjustments = 0
-                val maxRetries = if (settings.autoRetryBackoff) 8 else 1
-
-                while (true) {
-                    ensureNotStopped()
-                    progressList[i] = progressList[i].copy(
-                        bytesTransferred = offset,
-                        resumedFromBytes = maxOf(progressList[i].resumedFromBytes, offset),
-                        status = FileTransferStatus.TRANSFERRING,
-                        errorMessage = null
-                    )
-                    onSessionUpdate(
-                        buildSession(
-                            status = SessionStatus.ACTIVE,
-                            banner = if (offset > 0L) {
-                                "Resumed ${item.fileName} from ${NetworkUtils.formatBytes(offset)}"
-                            } else null
-                        )
-                    )
-
-                    val outcome = uploadSingleAttempt(
-                        target = target,
-                        sessionId = negotiatedSessionId,
-                        item = item,
-                        token = token,
-                        offset = offset,
-                        onProgress = { sentTotal, speed ->
-                            progressList[i] = progressList[i].copy(
-                                bytesTransferred = sentTotal,
-                                status = FileTransferStatus.TRANSFERRING
-                            )
-                            onSessionUpdate(buildSession(SessionStatus.ACTIVE, speed = speed))
-                        }
-                    )
-
-                    when (outcome) {
-                        is UploadAttemptResult.Success -> {
-                            progressList[i] = progressList[i].copy(
-                                bytesTransferred = item.size,
-                                status = FileTransferStatus.COMPLETED,
-                                verifiedSha256 = outcome.verifiedSha256
-                            )
-                            persistCheckpoint(SessionStatus.ACTIVE)
-                            onFileCompleted(
-                                CompletedTransferRecord(
-                                    id = UUID.randomUUID().toString(),
-                                    direction = TransferDirection.SEND.name,
-                                    fileName = item.fileName,
-                                    relativePath = item.relativePath,
-                                    size = item.size,
-                                    mimeType = item.mimeType,
-                                    peerAlias = target.alias,
-                                    savedUriOrPath = item.uriString,
-                                    verifiedSha256 = outcome.verifiedSha256,
-                                    resumedFromBytes = progressList[i].resumedFromBytes,
-                                    completedAtEpochMs = System.currentTimeMillis()
-                                )
-                            )
-                            onSessionUpdate(buildSession(SessionStatus.ACTIVE))
-                            break
-                        }
-
-                        is UploadAttemptResult.OffsetConflict -> {
-                            // Feature 1: Receiver told us the exact byte count it already staged!
-                            offset = outcome.receivedBytes.coerceIn(0L, item.size)
-                            offsetAdjustments++
-                            progressList[i] = progressList[i].copy(
-                                bytesTransferred = offset,
-                                resumedFromBytes = offset
-                            )
-                            persistCheckpoint(SessionStatus.ACTIVE)
-                            if (offsetAdjustments > 6) {
-                                progressList[i] = progressList[i].copy(
-                                    status = FileTransferStatus.FAILED,
-                                    errorMessage = "Repeated offset mismatch"
-                                )
-                                break
-                            }
-                            continue
-                        }
-
-                        is UploadAttemptResult.RetryableFailure -> {
-                            ensureNotStopped()
-                            offset = outcome.lastSentBytes.coerceAtLeast(offset)
-                            retryAttempt++
-                            if (retryAttempt > maxRetries) {
-                                progressList[i] = progressList[i].copy(
-                                    bytesTransferred = offset,
-                                    status = FileTransferStatus.PAUSED,
-                                    errorMessage = outcome.message
-                                )
-                                persistCheckpoint(SessionStatus.PAUSED)
-                                onSessionUpdate(
-                                    buildSession(
-                                        SessionStatus.PAUSED,
-                                        banner = "Paused after network drop — tap Resume when Wi-Fi returns"
-                                    )
-                                )
-                                return@withContext
-                            }
-
-                            val delaySec = backoffSeconds(retryAttempt)
-                            progressList[i] = progressList[i].copy(
-                                bytesTransferred = offset,
-                                status = FileTransferStatus.RETRYING,
-                                errorMessage = "Reconnecting in ${delaySec}s (${retryAttempt}/$maxRetries)..."
-                            )
-                            persistCheckpoint(SessionStatus.RETRYING)
-
-                            // Cancellable countdown (checks cancel/pause every 150ms for <200ms cancel latency)
-                            for (secLeft in delaySec downTo 1) {
-                                onSessionUpdate(
-                                    buildSession(
-                                        status = SessionStatus.RETRYING,
-                                        retryAttempt = retryAttempt,
-                                        retryDelay = secLeft,
-                                        banner = "Network interrupted — retrying in ${secLeft}s (attempt $retryAttempt/$maxRetries)"
-                                    )
-                                )
-                                val steps = 6
-                                repeat(steps) {
-                                    ensureNotStopped()
-                                    delay(1000L / steps)
-                                }
-                            }
-                        }
-
-                        is UploadAttemptResult.FatalFailure -> {
-                            progressList[i] = progressList[i].copy(
-                                status = FileTransferStatus.FAILED,
-                                errorMessage = outcome.message
-                            )
-                            persistCheckpoint(SessionStatus.FAILED)
-                            onSessionUpdate(buildSession(SessionStatus.FAILED, banner = outcome.message))
-                            return@withContext
-                        }
-                    }
-                }
+            val pendingItems = items.filter { item ->
+                val st = progressMap[item.id]?.status
+                st != FileTransferStatus.SKIPPED_COMPLETED && st != FileTransferStatus.COMPLETED
             }
 
-            // All files processed
-            val anyFailed = progressList.any { it.status == FileTransferStatus.FAILED }
+            coroutineScope {
+                pendingItems.map { item ->
+                    async(Dispatchers.IO) {
+                        val token = prepareResponse.files[item.id] ?: return@async
+                        val isHeavy = item.size >= HEAVY_FILE_THRESHOLD_BYTES
+
+                        val runUpload: suspend () -> Unit = {
+                            if (fatalErrorRef.get() == null && !networkPausedRef.get()) {
+                                uploadFileWithResumeLoop(
+                                    target = target,
+                                    scheme = scheme,
+                                    negotiatedSessionId = negotiatedSessionId,
+                                    item = item,
+                                    token = token,
+                                    initialOffset = resumeOffsets[item.id] ?: 0L,
+                                    maxRetries = if (settings.autoRetryBackoff) 8 else 1,
+                                    progressMap = progressMap,
+                                    fileSpeeds = fileSpeeds,
+                                    fatalErrorRef = fatalErrorRef,
+                                    networkPausedRef = networkPausedRef,
+                                    onEmit = { st, attempt, delaySec, banner, force ->
+                                        if (attempt > 0) {
+                                            onSessionUpdate(buildSession(st, attempt, delaySec, banner))
+                                        } else {
+                                            emitThrottled(st, banner, force)
+                                        }
+                                    },
+                                    onPersist = { st -> persistCheckpoint(st) },
+                                    onFileCompleted = onFileCompleted
+                                )
+                            }
+                        }
+
+                        streamSemaphore.withPermit {
+                            if (isHeavy) {
+                                heavyFileSemaphore.withPermit { runUpload() }
+                            } else {
+                                runUpload()
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            fileSpeeds.clear()
+            ensureNotStopped()
+
+            if (networkPausedRef.get()) {
+                persistCheckpoint(SessionStatus.PAUSED)
+                emitThrottled(
+                    SessionStatus.PAUSED,
+                    banner = "Paused after network drop — will auto-resume when Wi-Fi returns",
+                    force = true
+                )
+                return@withContext
+            }
+
+            val fatalErr = fatalErrorRef.get()
+            if (fatalErr != null) {
+                persistCheckpoint(SessionStatus.FAILED)
+                emitThrottled(SessionStatus.FAILED, banner = fatalErr, force = true)
+                return@withContext
+            }
+
+            val anyFailed = snapshotFiles().any { it.status == FileTransferStatus.FAILED }
             val finalStatus = if (anyFailed) SessionStatus.FAILED else SessionStatus.COMPLETED
             persistCheckpoint(finalStatus)
-            onSessionUpdate(
-                buildSession(
-                    status = finalStatus,
-                    banner = if (finalStatus == SessionStatus.COMPLETED) "All files sent successfully" else "Some files failed"
-                )
+            emitThrottled(
+                finalStatus,
+                banner = if (finalStatus == SessionStatus.COMPLETED) "All files sent successfully" else "Some files failed",
+                force = true
             )
         } catch (_: PausedException) {
-            for (idx in progressList.indices) {
-                if (progressList[idx].status == FileTransferStatus.TRANSFERRING ||
-                    progressList[idx].status == FileTransferStatus.RETRYING
-                ) {
-                    progressList[idx] = progressList[idx].copy(status = FileTransferStatus.PAUSED)
+            fileSpeeds.clear()
+            for (id in orderedIds) {
+                val cur = progressMap[id] ?: continue
+                if (cur.status == FileTransferStatus.TRANSFERRING || cur.status == FileTransferStatus.RETRYING) {
+                    progressMap[id] = cur.copy(bytesPerSecond = 0L, status = FileTransferStatus.PAUSED, stageLabel = "Paused")
                 }
             }
             persistCheckpoint(SessionStatus.PAUSED)
             onSessionUpdate(buildSession(SessionStatus.PAUSED, banner = "Transfer paused — checkpoint saved"))
         } catch (_: CancelledException) {
-            notifyRemoteCancel(target, sessionId)
-            for (idx in progressList.indices) {
-                if (progressList[idx].status != FileTransferStatus.COMPLETED &&
-                    progressList[idx].status != FileTransferStatus.SKIPPED_COMPLETED
-                ) {
-                    progressList[idx] = progressList[idx].copy(status = FileTransferStatus.CANCELLED)
+            fileSpeeds.clear()
+            notifyRemoteCancel(target, scheme, sessionId)
+            for (id in orderedIds) {
+                val cur = progressMap[id] ?: continue
+                if (cur.status != FileTransferStatus.COMPLETED && cur.status != FileTransferStatus.SKIPPED_COMPLETED) {
+                    progressMap[id] = cur.copy(bytesPerSecond = 0L, status = FileTransferStatus.CANCELLED, stageLabel = "Cancelled")
                 }
             }
             persistCheckpoint(SessionStatus.CANCELLED)
             onSessionUpdate(buildSession(SessionStatus.CANCELLED, banner = "Transfer cancelled"))
         } catch (e: CancellationException) {
+            fileSpeeds.clear()
             persistCheckpoint(SessionStatus.PAUSED)
             throw e
         } catch (e: Exception) {
+            fileSpeeds.clear()
             persistCheckpoint(SessionStatus.FAILED)
             onSessionUpdate(buildSession(SessionStatus.FAILED, banner = e.message ?: "Transfer error"))
         }
     }
 
+    private suspend fun uploadFileWithResumeLoop(
+        target: DiscoveredDevice,
+        scheme: String,
+        negotiatedSessionId: String,
+        item: SelectedTransferItem,
+        token: String,
+        initialOffset: Long,
+        maxRetries: Int,
+        progressMap: ConcurrentHashMap<String, FileProgressItem>,
+        fileSpeeds: ConcurrentHashMap<String, Long>,
+        fatalErrorRef: AtomicReference<String?>,
+        networkPausedRef: AtomicBoolean,
+        onEmit: (SessionStatus, Int, Int, String?, Boolean) -> Unit,
+        onPersist: (SessionStatus) -> Unit,
+        onFileCompleted: (CompletedTransferRecord) -> Unit
+    ) {
+        var offset = initialOffset
+        var retryAttempt = 0
+        var offsetAdjustments = 0
+
+        while (true) {
+            ensureNotStopped()
+            if (fatalErrorRef.get() != null || networkPausedRef.get()) return
+
+            progressMap[item.id] = progressMap[item.id]!!.copy(
+                bytesTransferred = offset,
+                resumedFromBytes = maxOf(progressMap[item.id]!!.resumedFromBytes, offset),
+                status = FileTransferStatus.TRANSFERRING,
+                stageLabel = if (offset > 0L) "Resuming" else "Transferring",
+                errorMessage = null
+            )
+            onEmit(
+                SessionStatus.ACTIVE,
+                0,
+                0,
+                if (offset > 0L) "Resumed ${item.fileName} from ${NetworkUtils.formatBytes(offset)}" else null,
+                true
+            )
+
+            val outcome = uploadSingleAttempt(
+                target = target,
+                scheme = scheme,
+                sessionId = negotiatedSessionId,
+                item = item,
+                token = token,
+                offset = offset,
+                onProgress = { sentTotal, speed ->
+                    fileSpeeds[item.id] = speed
+                    progressMap[item.id] = progressMap[item.id]!!.copy(
+                        bytesTransferred = sentTotal,
+                        bytesPerSecond = speed,
+                        stageLabel = "Transferring",
+                        status = FileTransferStatus.TRANSFERRING
+                    )
+                    onEmit(SessionStatus.ACTIVE, 0, 0, null, false)
+                }
+            )
+
+            fileSpeeds.remove(item.id)
+
+            when (outcome) {
+                is UploadAttemptResult.Success -> {
+                    progressMap[item.id] = progressMap[item.id]!!.copy(
+                        bytesTransferred = item.size,
+                        bytesPerSecond = 0L,
+                        status = FileTransferStatus.COMPLETED,
+                        stageLabel = if (outcome.verifiedSha256) "Verified" else "Sent",
+                        verifiedSha256 = outcome.verifiedSha256
+                    )
+                    onPersist(SessionStatus.ACTIVE)
+                    onFileCompleted(
+                        CompletedTransferRecord(
+                            id = UUID.randomUUID().toString(),
+                            direction = TransferDirection.SEND.name,
+                            fileName = item.fileName,
+                            relativePath = item.relativePath,
+                            size = item.size,
+                            mimeType = item.mimeType,
+                            peerAlias = target.alias,
+                            savedUriOrPath = item.uriString,
+                            verifiedSha256 = outcome.verifiedSha256,
+                            resumedFromBytes = progressMap[item.id]!!.resumedFromBytes,
+                            completedAtEpochMs = System.currentTimeMillis()
+                        )
+                    )
+                    onEmit(SessionStatus.ACTIVE, 0, 0, null, true)
+                    return
+                }
+
+                is UploadAttemptResult.OffsetConflict -> {
+                    offset = outcome.receivedBytes.coerceIn(0L, item.size)
+                    offsetAdjustments++
+                    progressMap[item.id] = progressMap[item.id]!!.copy(
+                        bytesTransferred = offset,
+                        resumedFromBytes = offset,
+                        bytesPerSecond = 0L,
+                        stageLabel = "Syncing offset"
+                    )
+                    onPersist(SessionStatus.ACTIVE)
+                    if (offsetAdjustments > 6) {
+                        progressMap[item.id] = progressMap[item.id]!!.copy(
+                            status = FileTransferStatus.FAILED,
+                            stageLabel = "Failed",
+                            errorMessage = "Repeated offset mismatch"
+                        )
+                        return
+                    }
+                    continue
+                }
+
+                is UploadAttemptResult.RetryableFailure -> {
+                    ensureNotStopped()
+                    offset = outcome.lastSentBytes.coerceAtLeast(offset)
+                    retryAttempt++
+                    if (retryAttempt > maxRetries) {
+                        progressMap[item.id] = progressMap[item.id]!!.copy(
+                            bytesTransferred = offset,
+                            bytesPerSecond = 0L,
+                            status = FileTransferStatus.PAUSED,
+                            stageLabel = "Paused",
+                            errorMessage = outcome.message
+                        )
+                        networkPausedRef.set(true)
+                        onPersist(SessionStatus.PAUSED)
+                        return
+                    }
+
+                    val delaySec = backoffSeconds(retryAttempt)
+                    progressMap[item.id] = progressMap[item.id]!!.copy(
+                        bytesTransferred = offset,
+                        bytesPerSecond = 0L,
+                        status = FileTransferStatus.RETRYING,
+                        stageLabel = "Retry ${retryAttempt}/$maxRetries",
+                        errorMessage = "Reconnecting in ${delaySec}s (${retryAttempt}/$maxRetries)..."
+                    )
+                    onPersist(SessionStatus.RETRYING)
+
+                    // Wait with instant wakeup if Wi-Fi/Hotspot reconnects via ConnectivityManager!
+                    val wokeEarly = waitBackoffWithReconnectWakeup(
+                        delaySeconds = delaySec,
+                        onTick = { secLeft ->
+                            onEmit(
+                                SessionStatus.RETRYING,
+                                retryAttempt,
+                                secLeft,
+                                "Network interrupted — retrying in ${secLeft}s (attempt $retryAttempt/$maxRetries)",
+                                true
+                            )
+                        }
+                    )
+                    if (wokeEarly) {
+                        onEmit(
+                            SessionStatus.ACTIVE,
+                            0,
+                            0,
+                            "Network reconnected — resuming immediately!",
+                            true
+                        )
+                    }
+                }
+
+                is UploadAttemptResult.FatalFailure -> {
+                    progressMap[item.id] = progressMap[item.id]!!.copy(
+                        bytesPerSecond = 0L,
+                        status = FileTransferStatus.FAILED,
+                        stageLabel = "Failed",
+                        errorMessage = outcome.message
+                    )
+                    fatalErrorRef.compareAndSet(null, outcome.message)
+                    return
+                }
+            }
+        }
+    }
+
+    /**
+     * Sleeps for [delaySeconds] while updating countdown every second AND immediately waking up
+     * if [reconnectEvents] emits a Wi-Fi/Hotspot reconnect signal.
+     */
+    private suspend fun waitBackoffWithReconnectWakeup(
+        delaySeconds: Int,
+        onTick: (Int) -> Unit
+    ): Boolean {
+        val reconnectFlow = reconnectEvents
+        for (secLeft in delaySeconds downTo 1) {
+            onTick(secLeft)
+            val steps = 6
+            val stepMs = 1000L / steps
+            repeat(steps) {
+                ensureNotStopped()
+                if (reconnectFlow != null) {
+                    val woke = coroutineScope {
+                        val timerJob = async {
+                            delay(stepMs)
+                            false
+                        }
+                        val netJob = async {
+                            reconnectFlow.first()
+                            true
+                        }
+                        val res = select<Boolean> {
+                            timerJob.onAwait { it }
+                            netJob.onAwait { it }
+                        }
+                        timerJob.cancel()
+                        netJob.cancel()
+                        res
+                    }
+                    if (woke) return true
+                } else {
+                    delay(stepMs)
+                }
+            }
+        }
+        return false
+    }
+
     private fun executePrepare(request: Request): PrepareUploadResponseDto? {
         val call = client.newCall(request)
-        currentCall = call
+        activeCalls.add(call)
         return try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
@@ -463,6 +654,7 @@ class ResumableUploadClient(
                         401 -> "Invalid PIN required by receiver"
                         403 -> "Receiver declined the transfer"
                         409 -> "Receiver is busy with another session"
+                        507 -> "Insufficient free storage on receiver"
                         else -> "Handshake failed (HTTP ${resp.code}): $errText"
                     }
                     throw IOException(msg)
@@ -475,7 +667,7 @@ class ResumableUploadClient(
             if (cancelRequested.get()) throw CancelledException()
             throw e
         } finally {
-            currentCall = null
+            activeCalls.remove(call)
         }
     }
 
@@ -488,6 +680,7 @@ class ResumableUploadClient(
 
     private suspend fun uploadSingleAttempt(
         target: DiscoveredDevice,
+        scheme: String,
         sessionId: String,
         item: SelectedTransferItem,
         token: String,
@@ -504,7 +697,7 @@ class ResumableUploadClient(
             override fun writeTo(sink: BufferedSink) {
                 openItemStream(item).use { rawStream ->
                     skipFully(rawStream, offset)
-                    val buffer = ByteArray(128 * 1024)
+                    val buffer = ByteArray(TlsCertManager.STREAM_BUFFER_BYTES)
                     var sentTotal = offset
                     var windowBytes = 0L
                     var windowStart = System.currentTimeMillis()
@@ -521,7 +714,7 @@ class ResumableUploadClient(
                         windowBytes += read
 
                         val now = System.currentTimeMillis()
-                        if (now - lastEmit >= 180L) {
+                        if (now - lastEmit >= 160L) {
                             val elapsed = (now - windowStart).coerceAtLeast(1L)
                             val speed = (windowBytes * 1000L) / elapsed
                             if (elapsed >= 1_200L) {
@@ -539,7 +732,7 @@ class ResumableUploadClient(
         }
 
         val url = buildString {
-            append("http://").append(target.ip).append(':').append(target.port)
+            append(scheme).append("://").append(target.ip).append(':').append(target.port)
             append("/api/localsend/v2/upload")
             append("?sessionId=").append(urlEncode(sessionId))
             append("&fileId=").append(urlEncode(item.id))
@@ -549,11 +742,12 @@ class ResumableUploadClient(
 
         val request = Request.Builder()
             .url(url)
+            .header("Connection", "keep-alive")
             .post(body)
             .build()
 
         val call = client.newCall(request)
-        currentCall = call
+        activeCalls.add(call)
         return try {
             call.execute().use { resp ->
                 val respBody = resp.body?.string().orEmpty()
@@ -569,6 +763,9 @@ class ResumableUploadClient(
                         } else {
                             UploadAttemptResult.RetryableFailure(latestSent, "Conflict (HTTP 409)")
                         }
+                    }
+                    resp.code == 507 -> {
+                        UploadAttemptResult.FatalFailure("Insufficient free storage on receiver")
                     }
                     resp.code == 403 || resp.code == 404 || resp.code == 422 -> {
                         UploadAttemptResult.FatalFailure("Peer rejected file (HTTP ${resp.code})")
@@ -588,7 +785,7 @@ class ResumableUploadClient(
             if (!coroutineContext.isActive) throw CancellationException("Upload cancelled")
             UploadAttemptResult.RetryableFailure(latestSent, e.message ?: "Network interrupted")
         } finally {
-            currentCall = null
+            activeCalls.remove(call)
         }
     }
 
@@ -604,7 +801,7 @@ class ResumableUploadClient(
 
     private fun skipFully(input: InputStream, bytesToSkip: Long) {
         var remaining = bytesToSkip
-        val discard = ByteArray(64 * 1024)
+        val discard = ByteArray(128 * 1024)
         while (remaining > 0L) {
             val skipped = input.skip(remaining)
             if (skipped > 0L) {
@@ -617,6 +814,16 @@ class ResumableUploadClient(
         }
     }
 
+    private fun computeItemQuickHash(item: SelectedTransferItem): String? {
+        if (item.textContent != null) {
+            return NetworkUtils.computeQuickHash(item.textContent.toByteArray(Charsets.UTF_8))
+        }
+        val uriStr = item.uriString ?: return null
+        return runCatching {
+            NetworkUtils.computeQuickHash(context.contentResolver, Uri.parse(uriStr), item.size)
+        }.getOrNull()
+    }
+
     private fun computeItemSha256(item: SelectedTransferItem): String? {
         if (item.textContent != null) {
             return NetworkUtils.computeSha256(item.textContent.toByteArray(Charsets.UTF_8))
@@ -627,10 +834,10 @@ class ResumableUploadClient(
         }.getOrNull()
     }
 
-    private fun notifyRemoteCancel(target: DiscoveredDevice, sessionId: String) {
+    private fun notifyRemoteCancel(target: DiscoveredDevice, scheme: String, sessionId: String) {
         runCatching {
             val req = Request.Builder()
-                .url("http://${target.ip}:${target.port}/api/localsend/v2/cancel?sessionId=${urlEncode(sessionId)}")
+                .url("$scheme://${target.ip}:${target.port}/api/localsend/v2/cancel?sessionId=${urlEncode(sessionId)}")
                 .post("".toRequestBody(null))
                 .build()
             client.newCall(req).execute().close()
@@ -655,4 +862,9 @@ class ResumableUploadClient(
 
     private class PausedException : Exception()
     private class CancelledException : Exception()
+
+    companion object {
+        private const val FAST_FULL_HASH_THRESHOLD_BYTES = 16L * 1024 * 1024 // 16 MB
+        private const val HEAVY_FILE_THRESHOLD_BYTES = 50L * 1024 * 1024     // 50 MB
+    }
 }

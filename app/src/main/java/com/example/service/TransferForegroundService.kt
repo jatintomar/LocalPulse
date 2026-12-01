@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.Manifest
 import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
@@ -8,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -16,8 +18,10 @@ import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.network.NetworkUtils
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,27 +35,56 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Snapshot of the active Foreground Service screen-off protection state.
+ * Byte-accurate transfer progress payload rendered into the ongoing Foreground Service notification.
+ */
+data class TransferNotificationProgress(
+    val title: String,
+    val currentFileName: String? = null,
+    val statusDetail: String? = null,
+    val transferredBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val bytesPerSecond: Long = 0L,
+    val completedFiles: Int = 0,
+    val totalFiles: Int = 0,
+    val isSending: Boolean = true,
+    val canPause: Boolean = false,
+    val indeterminate: Boolean = false
+) {
+    val progressPromille: Int
+        get() = if (totalBytes > 0L) {
+            ((transferredBytes.coerceIn(0L, totalBytes) * 1000L) / totalBytes).toInt().coerceIn(0, 1000)
+        } else if (totalFiles > 0) {
+            ((completedFiles.coerceIn(0, totalFiles) * 1000L) / totalFiles).toInt().coerceIn(0, 1000)
+        } else {
+            0
+        }
+
+    val progressPercent: Int
+        get() = (progressPromille / 10).coerceIn(0, 100)
+}
+
+/**
+ * Snapshot of the active Foreground Service screen-off protection and notification progress state.
  */
 data class ForegroundServiceState(
     val isRunning: Boolean = false,
     val wakeLockHeld: Boolean = false,
     val wifiLockHeld: Boolean = false,
     val startedAtElapsedMs: Long = 0L,
+    val transferredBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val progressPercent: Int = 0,
     val lastError: String? = null
 )
 
 /**
  * Production-grade Android `dataSync` Foreground Service engineered for long screen-off LAN transfers:
- * - Acquires and periodically renews a non-reference-counted `PARTIAL_WAKE_LOCK` (30-min rolling window)
- *   so CPU streaming continues uninterrupted across multi-hour screen-off transfers without risking leaks.
- * - Acquires a `WifiLock` (`WIFI_MODE_FULL_LOW_LATENCY` on API 29+, `WIFI_MODE_FULL_HIGH_PERF` on API 24-28)
- *   to keep the Wi-Fi radio awake and high-throughput when the screen locks.
- * - Throttles ongoing notification updates (>= 750ms) and updates in-place via `NotificationManager.notify`
- *   instead of repeatedly invoking `startForegroundService()`.
- * - Exposes Pause (checkpoint-preserving) and Cancel actions right from the notification shade.
- * - Overrides `onTimeout(startId, fgsType)` for Android 15+ (API 35+) 6-hour `dataSync` compliance,
- *   gracefully pausing and checkpointing active transfers before stopping cleanly.
+ * - Creates a dedicated silent `NotificationChannel` on Android O+ (API 26+) so frequent byte-progress
+ *   updates never buzz, vibrate, or wake the screen.
+ * - Renders an ongoing notification (`setOngoing(true)`) with a smooth 1000-step progress bar,
+ *   exact transferred/total bytes, throughput speed, ETA, file counter, and Pause/Cancel actions.
+ * - Acquires and periodically renews a rolling `PARTIAL_WAKE_LOCK` + low-latency `WifiLock`.
+ * - Overrides `onTimeout(startId, fgsType)` for Android 15+ (API 35+) 6-hour `dataSync` compliance.
  */
 class TransferForegroundService : Service() {
 
@@ -63,7 +96,7 @@ class TransferForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
-        ensureNotificationChannel()
+        ensureNotificationChannel(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -86,30 +119,39 @@ class TransferForegroundService : Service() {
             }
 
             else -> {
-                val title = intent?.getStringExtra(EXTRA_TITLE)
-                    ?: getString(R.string.notification_transfer_title)
-                val subtitle = intent?.getStringExtra(EXTRA_SUBTITLE)
-                    ?: "Transferring over local Wi-Fi..."
-                val progress = intent?.getIntExtra(EXTRA_PROGRESS, -1) ?: -1
-                val canPause = intent?.getBooleanExtra(EXTRA_CAN_PAUSE, false) ?: false
+                val payload = TransferNotificationProgress(
+                    title = intent?.getStringExtra(EXTRA_TITLE)
+                        ?: getString(R.string.notification_transfer_title),
+                    currentFileName = intent?.getStringExtra(EXTRA_FILE_NAME),
+                    statusDetail = intent?.getStringExtra(EXTRA_STATUS_DETAIL),
+                    transferredBytes = intent?.getLongExtra(EXTRA_TRANSFERRED_BYTES, 0L) ?: 0L,
+                    totalBytes = intent?.getLongExtra(EXTRA_TOTAL_BYTES, 0L) ?: 0L,
+                    bytesPerSecond = intent?.getLongExtra(EXTRA_SPEED_BPS, 0L) ?: 0L,
+                    completedFiles = intent?.getIntExtra(EXTRA_COMPLETED_FILES, 0) ?: 0,
+                    totalFiles = intent?.getIntExtra(EXTRA_TOTAL_FILES, 0) ?: 0,
+                    isSending = intent?.getBooleanExtra(EXTRA_IS_SENDING, true) ?: true,
+                    canPause = intent?.getBooleanExtra(EXTRA_CAN_PAUSE, false) ?: false,
+                    indeterminate = intent?.getBooleanExtra(EXTRA_INDETERMINATE, false) ?: false
+                )
 
+                ensureNotificationChannel(this)
                 acquireOrRenewLocks()
                 startWakeLockRenewalLoop()
 
-                val notification = buildNotification(
-                    title = title,
-                    subtitle = subtitle,
-                    progress = progress,
-                    canPause = canPause
-                )
-
+                val notification = buildProgressNotification(payload)
                 val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                 } else {
                     0
                 }
                 ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
-                publishState(isRunning = true, lastError = null)
+                publishState(
+                    isRunning = true,
+                    transferredBytes = payload.transferredBytes,
+                    totalBytes = payload.totalBytes,
+                    progressPercent = payload.progressPercent,
+                    lastError = null
+                )
             }
         }
         return START_NOT_STICKY
@@ -131,20 +173,31 @@ class TransferForegroundService : Service() {
         if (activeInstance === this) {
             activeInstance = null
         }
-        publishState(isRunning = false, lastError = _serviceState.value.lastError)
+        publishState(
+            isRunning = false,
+            transferredBytes = 0L,
+            totalBytes = 0L,
+            progressPercent = 0,
+            lastError = _serviceState.value.lastError
+        )
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    internal fun updateNotificationInPlace(
-        title: String,
-        subtitle: String,
-        progress: Int,
-        canPause: Boolean
-    ) {
+    internal fun updateProgressInPlace(payload: TransferNotificationProgress) {
         acquireOrRenewLocks()
-        val notification = buildNotification(title, subtitle, progress, canPause)
+        publishState(
+            isRunning = true,
+            transferredBytes = payload.transferredBytes,
+            totalBytes = payload.totalBytes,
+            progressPercent = payload.progressPercent,
+            lastError = null
+        )
+
+        if (!canPostNotifications(this)) return
+        ensureNotificationChannel(this)
+        val notification = buildProgressNotification(payload)
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         nm?.notify(NOTIFICATION_ID, notification)
     }
@@ -153,7 +206,13 @@ class TransferForegroundService : Service() {
         renewalJob?.cancel()
         renewalJob = null
         releaseLocks()
-        publishState(isRunning = false, lastError = errorMessage)
+        publishState(
+            isRunning = false,
+            transferredBytes = 0L,
+            totalBytes = 0L,
+            progressPercent = 0,
+            lastError = errorMessage
+        )
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -169,7 +228,6 @@ class TransferForegroundService : Service() {
                     setReferenceCounted(false)
                 }
             }
-            // Rolling 30-minute window resets safely because referenceCounting is false
             wakeLock?.acquire(WAKELOCK_WINDOW_MS)
         }
 
@@ -190,8 +248,6 @@ class TransferForegroundService : Service() {
                 wifiLock?.acquire()
             }
         }
-
-        publishState(isRunning = true, lastError = null)
     }
 
     private fun startWakeLockRenewalLoop() {
@@ -217,7 +273,13 @@ class TransferForegroundService : Service() {
         wifiLock = null
     }
 
-    private fun publishState(isRunning: Boolean, lastError: String?) {
+    private fun publishState(
+        isRunning: Boolean,
+        transferredBytes: Long,
+        totalBytes: Long,
+        progressPercent: Int,
+        lastError: String?
+    ) {
         val current = _serviceState.value
         _serviceState.value = ForegroundServiceState(
             isRunning = isRunning,
@@ -228,32 +290,14 @@ class TransferForegroundService : Service() {
                 current.startedAtElapsedMs > 0L -> current.startedAtElapsedMs
                 else -> SystemClock.elapsedRealtime()
             },
+            transferredBytes = transferredBytes,
+            totalBytes = totalBytes,
+            progressPercent = progressPercent,
             lastError = lastError
         )
     }
 
-    private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.notification_channel_transfer_name),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.notification_channel_transfer_desc)
-                setShowBadge(false)
-                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            }
-            nm.createNotificationChannel(channel)
-        }
-    }
-
-    private fun buildNotification(
-        title: String,
-        subtitle: String,
-        progress: Int,
-        canPause: Boolean
-    ): Notification {
+    private fun buildProgressNotification(payload: TransferNotificationProgress): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -274,19 +318,81 @@ class TransferForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val isIndeterminate = payload.indeterminate || (payload.totalBytes <= 0L && payload.totalFiles <= 0)
+        val titleText = if (!isIndeterminate) {
+            "${payload.title} (${payload.progressPercent}%)"
+        } else {
+            payload.title
+        }
+
+        val byteLine = if (payload.totalBytes > 0L) {
+            "${NetworkUtils.formatBytes(payload.transferredBytes)} / ${NetworkUtils.formatBytes(payload.totalBytes)}"
+        } else {
+            "${payload.completedFiles}/${payload.totalFiles} files"
+        }
+
+        val remainingBytes = (payload.totalBytes - payload.transferredBytes).coerceAtLeast(0L)
+        val speedAndEta = if (payload.bytesPerSecond > 0L) {
+            "${NetworkUtils.formatSpeed(payload.bytesPerSecond)} • ETA ${NetworkUtils.formatEta(remainingBytes, payload.bytesPerSecond)}"
+        } else {
+            null
+        }
+
+        val compactText = payload.statusDetail ?: buildString {
+            append(byteLine)
+            if (payload.totalFiles > 1) {
+                append(" • ").append(payload.completedFiles).append('/').append(payload.totalFiles).append(" files")
+            }
+        }
+
+        val expandedText = buildString {
+            if (!payload.currentFileName.isNullOrBlank()) {
+                append(payload.currentFileName).append('\n')
+            }
+            append(byteLine)
+            if (payload.totalFiles > 0) {
+                append(" (").append(payload.completedFiles).append('/').append(payload.totalFiles).append(" files)")
+            }
+            if (speedAndEta != null) {
+                append('\n').append(speedAndEta)
+            }
+            if (!payload.statusDetail.isNullOrBlank()) {
+                append('\n').append(payload.statusDetail)
+            }
+        }
+
+        val smallIcon = if (payload.isSending) {
+            android.R.drawable.stat_sys_upload
+        } else {
+            android.R.drawable.stat_sys_download
+        }
+
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle(title)
-            .setContentText(subtitle)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(subtitle))
+            .setSmallIcon(smallIcon)
+            .setContentTitle(titleText)
+            .setContentText(compactText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(expandedText))
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openPending)
 
-        if (canPause) {
+        if (speedAndEta != null) {
+            builder.setSubText(speedAndEta)
+        }
+
+        if (isIndeterminate) {
+            builder.setProgress(0, 0, true)
+        } else {
+            // 1000-step scale keeps the notification bar moving smoothly on multi-GB files
+            builder.setProgress(PROGRESS_MAX_SCALE, payload.progressPromille, false)
+        }
+
+        if (payload.canPause) {
             val pauseIntent = Intent(this, TransferForegroundService::class.java).apply {
                 action = ACTION_PAUSE_TRANSFER
             }
@@ -309,18 +415,13 @@ class TransferForegroundService : Service() {
             cancelPending
         )
 
-        if (progress in 0..100) {
-            builder.setProgress(100, progress, false)
-        } else {
-            builder.setProgress(0, 0, true)
-        }
-
         return builder.build()
     }
 
     companion object {
-        private const val CHANNEL_ID = "localpulse_transfer_channel"
+        const val CHANNEL_ID = "localpulse_transfer_channel"
         private const val NOTIFICATION_ID = 53317
+        private const val PROGRESS_MAX_SCALE = 1000
 
         private const val ACTION_START_OR_UPDATE = "com.example.action.TRANSFER_UPDATE"
         private const val ACTION_STOP = "com.example.action.TRANSFER_STOP"
@@ -328,13 +429,20 @@ class TransferForegroundService : Service() {
         private const val ACTION_CANCEL_TRANSFER = "com.example.action.TRANSFER_CANCEL"
 
         private const val EXTRA_TITLE = "extra_title"
-        private const val EXTRA_SUBTITLE = "extra_subtitle"
-        private const val EXTRA_PROGRESS = "extra_progress"
+        private const val EXTRA_FILE_NAME = "extra_file_name"
+        private const val EXTRA_STATUS_DETAIL = "extra_status_detail"
+        private const val EXTRA_TRANSFERRED_BYTES = "extra_transferred_bytes"
+        private const val EXTRA_TOTAL_BYTES = "extra_total_bytes"
+        private const val EXTRA_SPEED_BPS = "extra_speed_bps"
+        private const val EXTRA_COMPLETED_FILES = "extra_completed_files"
+        private const val EXTRA_TOTAL_FILES = "extra_total_files"
+        private const val EXTRA_IS_SENDING = "extra_is_sending"
         private const val EXTRA_CAN_PAUSE = "extra_can_pause"
+        private const val EXTRA_INDETERMINATE = "extra_indeterminate"
 
         private const val WAKELOCK_WINDOW_MS = 30L * 60L * 1000L // 30 minutes rolling window
         private const val WAKELOCK_RENEWAL_INTERVAL_MS = 15L * 60L * 1000L // Renew every 15 minutes
-        private const val MIN_UPDATE_INTERVAL_MS = 750L
+        private const val MIN_UPDATE_INTERVAL_MS = 500L
 
         private val _serviceState = MutableStateFlow(ForegroundServiceState())
         val serviceState: StateFlow<ForegroundServiceState> = _serviceState.asStateFlow()
@@ -349,6 +457,9 @@ class TransferForegroundService : Service() {
         private var lastTitle: String = ""
 
         @Volatile
+        private var lastPromille: Int = -1
+
+        @Volatile
         private var lastCanPause: Boolean = false
 
         @Volatile
@@ -361,42 +472,89 @@ class TransferForegroundService : Service() {
         var onServiceTimeout: (() -> Unit)? = null
 
         /**
-         * Starts the foreground service if not already running, or updates the notification
-         * in-place with rate-limiting (>= 750ms) to avoid Android NotificationManager throttling.
+         * Creates the silent low-importance NotificationChannel required on Android O+ (API 26+).
+         */
+        fun ensureNotificationChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    ?: return
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    context.getString(R.string.notification_channel_transfer_name),
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = context.getString(R.string.notification_channel_transfer_desc)
+                    setSound(null, null)
+                    enableVibration(false)
+                    enableLights(false)
+                    setShowBadge(false)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                }
+                nm.createNotificationChannel(channel)
+            }
+        }
+
+        private fun canPostNotifications(context: Context): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+        }
+
+        /**
+         * Starts the Foreground Service with an ongoing progress notification if not already running,
+         * or updates the byte-progress bar in-place as bytes are transferred (throttled safely so
+         * Android NotificationManager never drops updates).
          */
         fun startOrUpdate(
             context: Context,
-            title: String,
-            subtitle: String,
-            progressPercent: Int,
-            canPause: Boolean = false,
+            progress: TransferNotificationProgress,
             forceUpdate: Boolean = false
         ) {
             val now = SystemClock.elapsedRealtime()
             val instance = activeInstance
-            val stateChanged = title != lastTitle || canPause != lastCanPause
+            val promille = progress.progressPromille
+            val stateChanged = progress.title != lastTitle || progress.canPause != lastCanPause
+            val meaningfulDelta = kotlin.math.abs(promille - lastPromille) >= 5
 
             if (instance != null && _serviceState.value.isRunning) {
-                if (!forceUpdate && !stateChanged && (now - lastUpdateElapsedMs) < MIN_UPDATE_INTERVAL_MS) {
+                if (!forceUpdate && !stateChanged && !meaningfulDelta && (now - lastUpdateElapsedMs) < MIN_UPDATE_INTERVAL_MS) {
+                    return
+                }
+                if (!forceUpdate && !stateChanged && (now - lastUpdateElapsedMs) < 300L) {
                     return
                 }
                 lastUpdateElapsedMs = now
-                lastTitle = title
-                lastCanPause = canPause
-                instance.updateNotificationInPlace(title, subtitle, progressPercent, canPause)
+                lastTitle = progress.title
+                lastPromille = promille
+                lastCanPause = progress.canPause
+                instance.updateProgressInPlace(progress)
                 return
             }
 
+            ensureNotificationChannel(context)
             lastUpdateElapsedMs = now
-            lastTitle = title
-            lastCanPause = canPause
+            lastTitle = progress.title
+            lastPromille = promille
+            lastCanPause = progress.canPause
 
             val intent = Intent(context, TransferForegroundService::class.java).apply {
                 action = ACTION_START_OR_UPDATE
-                putExtra(EXTRA_TITLE, title)
-                putExtra(EXTRA_SUBTITLE, subtitle)
-                putExtra(EXTRA_PROGRESS, progressPercent)
-                putExtra(EXTRA_CAN_PAUSE, canPause)
+                putExtra(EXTRA_TITLE, progress.title)
+                putExtra(EXTRA_FILE_NAME, progress.currentFileName)
+                putExtra(EXTRA_STATUS_DETAIL, progress.statusDetail)
+                putExtra(EXTRA_TRANSFERRED_BYTES, progress.transferredBytes)
+                putExtra(EXTRA_TOTAL_BYTES, progress.totalBytes)
+                putExtra(EXTRA_SPEED_BPS, progress.bytesPerSecond)
+                putExtra(EXTRA_COMPLETED_FILES, progress.completedFiles)
+                putExtra(EXTRA_TOTAL_FILES, progress.totalFiles)
+                putExtra(EXTRA_IS_SENDING, progress.isSending)
+                putExtra(EXTRA_CAN_PAUSE, progress.canPause)
+                putExtra(EXTRA_INDETERMINATE, progress.indeterminate)
             }
 
             try {
@@ -420,6 +578,7 @@ class TransferForegroundService : Service() {
         fun stop(context: Context) {
             lastUpdateElapsedMs = 0L
             lastTitle = ""
+            lastPromille = -1
             if (activeInstance == null && !_serviceState.value.isRunning) return
             runCatching {
                 val intent = Intent(context, TransferForegroundService::class.java).apply {

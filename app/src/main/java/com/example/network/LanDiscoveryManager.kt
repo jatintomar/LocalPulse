@@ -55,19 +55,21 @@ class LanDiscoveryManager(
 
     private val dtoAdapter = NetworkUtils.moshi.adapter(DeviceInfoDto::class.java)
 
-    private val probeClient = OkHttpClient.Builder()
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .writeTimeout(3, TimeUnit.SECONDS)
-        .build()
+    private val probeClient = TlsCertManager.configureLanClient(
+        OkHttpClient.Builder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .writeTimeout(3, TimeUnit.SECONDS)
+    ).build()
 
     // Ultra-fast client dedicated to LAN/Hotspot subnet sweeping (local RTT is < 20ms)
-    private val fastSweepClient = OkHttpClient.Builder()
-        .connectTimeout(420, TimeUnit.MILLISECONDS)
-        .readTimeout(700, TimeUnit.MILLISECONDS)
-        .writeTimeout(500, TimeUnit.MILLISECONDS)
-        .retryOnConnectionFailure(false)
-        .build()
+    private val fastSweepClient = TlsCertManager.configureLanClient(
+        OkHttpClient.Builder()
+            .connectTimeout(420, TimeUnit.MILLISECONDS)
+            .readTimeout(700, TimeUnit.MILLISECONDS)
+            .writeTimeout(500, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+    ).build()
 
     private var listenerJob: Job? = null
     private var announceJob: Job? = null
@@ -124,7 +126,7 @@ class LanDiscoveryManager(
 
                         if (info.announce == true) {
                             scope.launch(Dispatchers.IO) {
-                                replyDirectRegister(senderIp, info.port)
+                                replyDirectRegister(senderIp, info.port, info.protocol)
                             }
                         }
                     } catch (_: SocketTimeoutException) {
@@ -210,38 +212,54 @@ class LanDiscoveryManager(
     }
 
     /**
-     * Probes an explicit IP:Port over HTTP `/api/localsend/v2/info` and registers it in the peer list.
+     * Probes an explicit IP:Port over HTTP or HTTPS `/api/localsend/v2/info` and registers it in the peer list.
      */
-    suspend fun probeManualPeer(ip: String, port: Int): Result<DiscoveredDevice> = withContext(Dispatchers.IO) {
+    suspend fun probeManualPeer(
+        ip: String,
+        port: Int,
+        preferredProtocol: String? = null
+    ): Result<DiscoveredDevice> = withContext(Dispatchers.IO) {
         val cleanIp = ip.trim()
         if (cleanIp.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("Enter a valid IP address"))
         }
-        val url = "http://$cleanIp:$port/api/localsend/v2/info"
-        val req = Request.Builder().url(url).get().build()
-        runCatching {
-            probeClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("Peer returned HTTP ${resp.code}")
-                }
-                val body = resp.body?.string() ?: throw IllegalStateException("Empty peer response")
-                val info = dtoAdapter.fromJson(body) ?: throw IllegalStateException("Invalid peer JSON")
-                val device = DiscoveredDevice(
-                    alias = info.alias,
-                    ip = cleanIp,
-                    port = info.port.takeIf { it in 1024..65535 } ?: port,
-                    fingerprint = info.fingerprint,
-                    deviceModel = info.deviceModel,
-                    deviceType = info.deviceType,
-                    protocol = "http",
-                    supportsResume = info.resumableV1,
-                    isManual = true,
-                    lastSeenMs = System.currentTimeMillis()
-                )
-                upsertDevice(device)
-                device
-            }
+        val schemes = when (preferredProtocol?.lowercase()) {
+            "https" -> listOf("https", "http")
+            "http" -> listOf("http", "https")
+            else -> if (settingsProvider().httpsEnabled) listOf("https", "http") else listOf("http", "https")
         }
+
+        var lastError: Throwable? = null
+        for (scheme in schemes) {
+            val url = "$scheme://$cleanIp:$port/api/localsend/v2/info"
+            val req = Request.Builder().url(url).get().build()
+            val attempt = runCatching {
+                probeClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("Peer returned HTTP ${resp.code}")
+                    }
+                    val body = resp.body?.string() ?: throw IllegalStateException("Empty peer response")
+                    val info = dtoAdapter.fromJson(body) ?: throw IllegalStateException("Invalid peer JSON")
+                    val device = DiscoveredDevice(
+                        alias = info.alias,
+                        ip = cleanIp,
+                        port = info.port.takeIf { it in 1024..65535 } ?: port,
+                        fingerprint = info.fingerprint,
+                        deviceModel = info.deviceModel,
+                        deviceType = info.deviceType,
+                        protocol = info.protocol.ifBlank { scheme },
+                        supportsResume = info.resumableV1,
+                        isManual = true,
+                        lastSeenMs = System.currentTimeMillis()
+                    )
+                    upsertDevice(device)
+                    device
+                }
+            }
+            if (attempt.isSuccess) return@withContext attempt
+            lastError = attempt.exceptionOrNull()
+        }
+        Result.failure(lastError ?: IllegalStateException("Could not reach $cleanIp:$port"))
     }
 
     /**
@@ -372,41 +390,47 @@ class LanDiscoveryManager(
         selfPayloadJson: String,
         selfFingerprint: String
     ) {
-        runCatching {
-            val body = selfPayloadJson.toRequestBody("application/json; charset=utf-8".toMediaType())
-            val req = Request.Builder()
-                .url("http://$peerIp:$peerPort/api/localsend/v2/register")
-                .post(body)
-                .build()
-            fastSweepClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return
-                val respBody = resp.body?.string() ?: return
-                val info = dtoAdapter.fromJson(respBody) ?: return
-                if (info.fingerprint == selfFingerprint) return
-                upsertDevice(
-                    DiscoveredDevice(
-                        alias = info.alias,
-                        ip = peerIp,
-                        port = info.port.takeIf { it in 1024..65535 } ?: peerPort,
-                        fingerprint = info.fingerprint,
-                        deviceModel = info.deviceModel,
-                        deviceType = info.deviceType,
-                        protocol = info.protocol,
-                        supportsResume = info.resumableV1,
-                        isManual = false,
-                        lastSeenMs = System.currentTimeMillis()
+        val schemes = if (settingsProvider().httpsEnabled) listOf("https", "http") else listOf("http", "https")
+        for (scheme in schemes) {
+            val found = runCatching {
+                val body = selfPayloadJson.toRequestBody("application/json; charset=utf-8".toMediaType())
+                val req = Request.Builder()
+                    .url("$scheme://$peerIp:$peerPort/api/localsend/v2/register")
+                    .post(body)
+                    .build()
+                fastSweepClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use false
+                    val respBody = resp.body?.string() ?: return@use false
+                    val info = dtoAdapter.fromJson(respBody) ?: return@use false
+                    if (info.fingerprint == selfFingerprint) return@use true
+                    upsertDevice(
+                        DiscoveredDevice(
+                            alias = info.alias,
+                            ip = peerIp,
+                            port = info.port.takeIf { it in 1024..65535 } ?: peerPort,
+                            fingerprint = info.fingerprint,
+                            deviceModel = info.deviceModel,
+                            deviceType = info.deviceType,
+                            protocol = info.protocol.ifBlank { scheme },
+                            supportsResume = info.resumableV1,
+                            isManual = false,
+                            lastSeenMs = System.currentTimeMillis()
+                        )
                     )
-                )
-            }
+                    true
+                }
+            }.getOrDefault(false)
+            if (found) return
         }
     }
 
-    private fun replyDirectRegister(peerIp: String, peerPort: Int) {
+    private fun replyDirectRegister(peerIp: String, peerPort: Int, peerProtocol: String = "http") {
+        val scheme = if (peerProtocol.equals("https", ignoreCase = true)) "https" else "http"
         runCatching {
             val body = buildAnnouncementJson(announce = false)
                 .toRequestBody("application/json; charset=utf-8".toMediaType())
             val req = Request.Builder()
-                .url("http://$peerIp:$peerPort/api/localsend/v2/register")
+                .url("$scheme://$peerIp:$peerPort/api/localsend/v2/register")
                 .post(body)
                 .build()
             probeClient.newCall(req).execute().close()
@@ -422,7 +446,7 @@ class LanDiscoveryManager(
             deviceType = "mobile",
             fingerprint = settings.fingerprint,
             port = settings.port,
-            protocol = "http",
+            protocol = if (settings.httpsEnabled) "https" else "http",
             download = false,
             announce = announce,
             resumableV1 = true
