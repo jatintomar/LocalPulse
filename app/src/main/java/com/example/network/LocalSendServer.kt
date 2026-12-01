@@ -4,6 +4,7 @@ import com.example.data.FinalizationResult
 import com.example.data.PartialStorageManager
 import com.example.model.ActiveTransferSession
 import com.example.model.AppSettings
+import com.example.model.CompletedManifestEntry
 import com.example.model.CompletedTransferRecord
 import com.example.model.DeviceInfoDto
 import com.example.model.FileMetaDto
@@ -110,7 +111,9 @@ class LocalSendServer(
         val progressMap: ConcurrentHashMap<String, FileProgressItem>,
         val fileSpeeds: ConcurrentHashMap<String, Long> = ConcurrentHashMap(),
         val cancelled: AtomicBoolean = AtomicBoolean(false),
+        val cancelledFileIds: MutableSet<String> = ConcurrentHashMap.newKeySet(),
         val activeSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet(),
+        val activeFileSockets: ConcurrentHashMap<String, Socket> = ConcurrentHashMap(),
         val startedAtMs: Long = System.currentTimeMillis()
     ) {
         fun totalSpeed(): Long = fileSpeeds.values.sum()
@@ -125,13 +128,13 @@ class LocalSendServer(
                     val factory = TlsCertManager.getServerSslSocketFactory(settingsProvider().alias)
                     factory.createServerSocket().apply {
                         reuseAddress = true
-                        runCatching { receiveBufferSize = TlsCertManager.SOCKET_BUFFER_BYTES }
+                        runCatching { receiveBufferSize = TlsCertManager.effectiveSocketBufferBytes() }
                         bind(InetSocketAddress("0.0.0.0", port))
                     }
                 } else {
                     ServerSocket().apply {
                         reuseAddress = true
-                        runCatching { receiveBufferSize = TlsCertManager.SOCKET_BUFFER_BYTES }
+                        runCatching { receiveBufferSize = TlsCertManager.effectiveSocketBufferBytes() }
                         bind(InetSocketAddress("0.0.0.0", port))
                     }
                 }
@@ -190,12 +193,40 @@ class LocalSendServer(
         activeSessions.remove(sessionId)
     }
 
+    fun cancelSingleReceiveFile(sessionId: String, fileId: String) {
+        val ctx = activeSessions[sessionId] ?: return
+        ctx.cancelledFileIds.add(fileId)
+        ctx.fileSpeeds.remove(fileId)
+        ctx.activeFileSockets.remove(fileId)?.let { runCatching { it.close() } }
+
+        val slot = ctx.slots[fileId]
+        if (slot != null) {
+            storage.discardPartial(slot.stagingKey)
+            onPartialsChanged()
+        }
+
+        val current = ctx.progressMap[fileId]
+        if (current != null &&
+            current.status != FileTransferStatus.COMPLETED &&
+            current.status != FileTransferStatus.SKIPPED_COMPLETED
+        ) {
+            ctx.progressMap[fileId] = current.copy(
+                bytesPerSecond = 0L,
+                stageLabel = "Cancelled",
+                status = FileTransferStatus.CANCELLED,
+                errorMessage = "Cancelled by user"
+            )
+        }
+        evaluateAndEmitSessionStatus(ctx)
+    }
+
     private suspend fun handleClientSocket(socket: Socket) {
         runCatching {
+            val sockBuf = TlsCertManager.effectiveSocketBufferBytes()
             socket.soTimeout = 30_000
             socket.tcpNoDelay = true
-            socket.receiveBufferSize = TlsCertManager.SOCKET_BUFFER_BYTES
-            socket.sendBufferSize = TlsCertManager.SOCKET_BUFFER_BYTES
+            socket.receiveBufferSize = sockBuf
+            socket.sendBufferSize = sockBuf
         }
         try {
             val input = BufferedInputStream(socket.getInputStream(), TlsCertManager.STREAM_BUFFER_BYTES)
@@ -269,6 +300,13 @@ class LocalSendServer(
                         writeJsonResponse(output, 200, "OK", """{"status":"cancelled"}""", keepAlive = clientWantsKeepAlive)
                         clientWantsKeepAlive
                     }
+                    method == "POST" && path == "/api/localsend/v2/cancel-file" -> {
+                        val sid = queryParams["sessionId"]
+                        val fid = queryParams["fileId"]
+                        if (sid != null && fid != null) cancelSingleReceiveFile(sid, fid)
+                        writeJsonResponse(output, 200, "OK", """{"status":"file_cancelled"}""", keepAlive = clientWantsKeepAlive)
+                        clientWantsKeepAlive
+                    }
                     else -> {
                         writeJsonResponse(output, 404, "Not Found", simpleErrAdapter.toJson(SimpleErrorDto("Unknown route: $path")), keepAlive = false)
                         false
@@ -338,6 +376,7 @@ class LocalSendServer(
         val completedFiles = mutableListOf<String>()
         val slots = ConcurrentHashMap<String, ReceiveFileSlot>()
         val progressMap = ConcurrentHashMap<String, FileProgressItem>()
+        val manifestSnapshot = storage.loadCompletedManifestSnapshot()
 
         var resumableCount = 0
         var resumableBytesTotal = 0L
@@ -347,7 +386,7 @@ class LocalSendServer(
         for ((fileKey, meta) in req.files) {
             val normalizedMeta = meta.copy(id = meta.id.ifBlank { fileKey })
             val isFolderOrMulti = req.files.size > 1 || !normalizedMeta.relativePath.isNullOrBlank()
-            val alreadyDone = isFolderOrMulti && storage.isAlreadyCompletedForSender(req.info.alias, normalizedMeta)
+            val alreadyDone = isFolderOrMulti && storage.isAlreadyCompletedForSender(normalizedMeta, manifestSnapshot)
 
             if (alreadyDone) {
                 completedFiles.add(fileKey)
@@ -501,7 +540,8 @@ class LocalSendServer(
             if (slot.skippedCompleted ||
                 prog?.status == FileTransferStatus.COMPLETED ||
                 prog?.status == FileTransferStatus.SKIPPED_COMPLETED ||
-                prog?.status == FileTransferStatus.FINALIZING
+                prog?.status == FileTransferStatus.FINALIZING ||
+                prog?.status == FileTransferStatus.CANCELLED
             ) {
                 completed.add(fileId)
             } else {
@@ -547,6 +587,10 @@ class LocalSendServer(
             writeJsonResponse(output, 409, "Conflict", simpleErrAdapter.toJson(SimpleErrorDto("Session cancelled")), keepAlive = false)
             return false
         }
+        if (ctx.cancelledFileIds.contains(fileId)) {
+            writeJsonResponse(output, 410, "Gone", simpleErrAdapter.toJson(SimpleErrorDto("File cancelled")), keepAlive = false)
+            return false
+        }
 
         val partFile = storage.partFileForKey(slot.stagingKey)
         val currentPartLength = if (partFile.exists()) partFile.length() else 0L
@@ -575,6 +619,7 @@ class LocalSendServer(
         }
 
         ctx.activeSockets.add(socket)
+        ctx.activeFileSockets[fileId] = socket
         var bytesWrittenTotal = currentPartLength
         var lastEmitMs = System.currentTimeMillis()
         var lastMetaFlushMs = lastEmitMs
@@ -602,8 +647,8 @@ class LocalSendServer(
                 raf.seek(requestedOffset)
 
                 val onChunk: (ByteArray, Int) -> Unit = { buf, len ->
-                    if (ctx.cancelled.get()) {
-                        throw InterruptedException("Session cancelled")
+                    if (ctx.cancelled.get() || ctx.cancelledFileIds.contains(fileId)) {
+                        throw InterruptedException("Transfer cancelled")
                     }
                     raf.write(buf, 0, len)
                     onTheFlyDigest?.update(buf, 0, len)
@@ -646,6 +691,12 @@ class LocalSendServer(
             ctx.fileSpeeds.remove(fileId)
             storage.updatePartProgress(slot.stagingKey, bytesWrittenTotal)
             onPartialsChanged()
+
+            if (ctx.cancelledFileIds.contains(fileId)) {
+                storage.discardPartial(slot.stagingKey)
+                onPartialsChanged()
+                return false
+            }
 
             if (slot.meta.size > 0L && bytesWrittenTotal < slot.meta.size) {
                 ctx.progressMap[fileId] = ctx.progressMap[fileId]!!.copy(
@@ -718,20 +769,27 @@ class LocalSendServer(
             return canKeepAlive
         } catch (e: Exception) {
             ctx.fileSpeeds.remove(fileId)
-            storage.updatePartProgress(slot.stagingKey, bytesWrittenTotal)
-            onPartialsChanged()
-            if (!ctx.cancelled.get()) {
-                ctx.progressMap[fileId] = ctx.progressMap[fileId]!!.copy(
-                    bytesTransferred = bytesWrittenTotal,
-                    bytesPerSecond = 0L,
-                    stageLabel = "Paused",
-                    status = FileTransferStatus.PAUSED,
-                    errorMessage = "Paused at ${NetworkUtils.formatBytes(bytesWrittenTotal)} — ready to resume"
-                )
-                emitSessionUpdate(ctx, SessionStatus.PAUSED, "Stream interrupted — partial bytes safely staged")
+            if (ctx.cancelledFileIds.contains(fileId)) {
+                storage.discardPartial(slot.stagingKey)
+                onPartialsChanged()
+                evaluateAndEmitSessionStatus(ctx)
+            } else {
+                storage.updatePartProgress(slot.stagingKey, bytesWrittenTotal)
+                onPartialsChanged()
+                if (!ctx.cancelled.get()) {
+                    ctx.progressMap[fileId] = ctx.progressMap[fileId]!!.copy(
+                        bytesTransferred = bytesWrittenTotal,
+                        bytesPerSecond = 0L,
+                        stageLabel = "Paused",
+                        status = FileTransferStatus.PAUSED,
+                        errorMessage = "Paused at ${NetworkUtils.formatBytes(bytesWrittenTotal)} — ready to resume"
+                    )
+                    emitSessionUpdate(ctx, SessionStatus.PAUSED, "Stream interrupted — partial bytes safely staged")
+                }
             }
             return false
         } finally {
+            ctx.activeFileSockets.remove(fileId, socket)
             ctx.activeSockets.remove(socket)
         }
     }
@@ -745,7 +803,11 @@ class LocalSendServer(
         alreadyVerified: Boolean,
         settingsSnapshot: AppSettings
     ) {
-        if (ctx.cancelled.get()) return
+        if (ctx.cancelled.get() || ctx.cancelledFileIds.contains(fileId)) {
+            storage.discardPartial(slot.stagingKey)
+            onPartialsChanged()
+            return
+        }
         try {
             val result = storage.finalizePartFileWithVerify(
                 stagingKey = slot.stagingKey,
@@ -755,7 +817,8 @@ class LocalSendServer(
                 saveLocationMode = settingsSnapshot.saveLocationMode,
                 customSafTreeUri = settingsSnapshot.saveTreeUri,
                 expectedSha256 = expectedSha,
-                alreadyVerified = alreadyVerified
+                alreadyVerified = alreadyVerified,
+                lastModified = slot.meta.lastModified
             )
             onPartialsChanged()
 
@@ -779,6 +842,20 @@ class LocalSendServer(
                         verifiedSha256 = result.verifiedSha256,
                         savedLocation = result.savedLocation
                     )
+                    val completedNow = System.currentTimeMillis()
+                    storage.recordCompletedManifest(
+                        CompletedManifestEntry(
+                            fileName = slot.meta.fileName,
+                            relativePath = slot.meta.relativePath,
+                            size = finalBytes,
+                            lastModified = slot.meta.lastModified,
+                            quickHash = slot.meta.quickHash,
+                            sha256 = slot.meta.sha256,
+                            verifiedSha256 = result.verifiedSha256,
+                            savedLocation = result.savedLocation,
+                            completedAtEpochMs = completedNow
+                        )
+                    )
                     onTransferCompleted(
                         CompletedTransferRecord(
                             id = UUID.randomUUID().toString(),
@@ -791,25 +868,10 @@ class LocalSendServer(
                             savedUriOrPath = result.savedLocation,
                             verifiedSha256 = result.verifiedSha256,
                             resumedFromBytes = slot.initialOffset,
-                            completedAtEpochMs = System.currentTimeMillis()
+                            completedAtEpochMs = completedNow
                         )
                     )
-                    val allDone = ctx.progressMap.values.all {
-                        it.status == FileTransferStatus.COMPLETED || it.status == FileTransferStatus.SKIPPED_COMPLETED
-                    }
-                    val anyFailed = ctx.progressMap.values.any { it.status == FileTransferStatus.FAILED }
-                    val nextStatus = when {
-                        allDone -> SessionStatus.COMPLETED
-                        anyFailed && ctx.progressMap.values.none {
-                            it.status == FileTransferStatus.TRANSFERRING || it.status == FileTransferStatus.FINALIZING || it.status == FileTransferStatus.QUEUED
-                        } -> SessionStatus.FAILED
-                        else -> SessionStatus.ACTIVE
-                    }
-                    emitSessionUpdate(
-                        ctx,
-                        nextStatus,
-                        if (nextStatus == SessionStatus.COMPLETED) "Transfer completed" else null
-                    )
+                    evaluateAndEmitSessionStatus(ctx)
                 }
             }
         } catch (e: Exception) {
@@ -821,6 +883,47 @@ class LocalSendServer(
             )
             emitSessionUpdate(ctx, SessionStatus.FAILED, "Save error on ${slot.meta.fileName}")
         }
+    }
+
+    private fun evaluateAndEmitSessionStatus(ctx: ReceiveSessionContext) {
+        if (ctx.cancelled.get()) return
+        val values = ctx.progressMap.values
+        val allCancelled = values.isNotEmpty() && values.all { it.status == FileTransferStatus.CANCELLED }
+        if (allCancelled) {
+            ctx.cancelled.set(true)
+            emitSessionUpdate(ctx, SessionStatus.CANCELLED, "Transfer cancelled")
+            activeSessions.remove(ctx.sessionId)
+            return
+        }
+        val anyActiveOrQueued = values.any {
+            it.status == FileTransferStatus.TRANSFERRING ||
+                it.status == FileTransferStatus.FINALIZING ||
+                it.status == FileTransferStatus.QUEUED ||
+                it.status == FileTransferStatus.HASHING ||
+                it.status == FileTransferStatus.RETRYING
+        }
+        val anyFailed = values.any { it.status == FileTransferStatus.FAILED }
+        val allFinished = values.all {
+            it.status == FileTransferStatus.COMPLETED ||
+                it.status == FileTransferStatus.SKIPPED_COMPLETED ||
+                it.status == FileTransferStatus.CANCELLED
+        }
+        val cancelledCount = values.count { it.status == FileTransferStatus.CANCELLED }
+        val nextStatus = when {
+            allFinished -> SessionStatus.COMPLETED
+            anyFailed && !anyActiveOrQueued -> SessionStatus.FAILED
+            !anyActiveOrQueued && values.any { it.status == FileTransferStatus.PAUSED } -> SessionStatus.PAUSED
+            else -> SessionStatus.ACTIVE
+        }
+        val banner = when (nextStatus) {
+            SessionStatus.COMPLETED -> if (cancelledCount > 0) {
+                "Transfer completed ($cancelledCount file(s) cancelled)"
+            } else {
+                "Transfer completed"
+            }
+            else -> null
+        }
+        emitSessionUpdate(ctx, nextStatus, banner)
     }
 
     private fun emitSessionUpdate(

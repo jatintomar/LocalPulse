@@ -2,12 +2,15 @@ package com.example.data
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.system.Os
+import com.example.model.CompletedManifestEntry
 import com.example.model.CompletedTransferRecord
 import com.example.model.FileMetaDto
 import com.example.model.PartialStagingMeta
@@ -24,17 +27,25 @@ import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.math.abs
 
 sealed class FinalizationResult {
     data class Success(val savedLocation: String, val verifiedSha256: Boolean) : FinalizationResult()
     data class ChecksumMismatch(val expected: String, val actual: String) : FinalizationResult()
 }
 
+data class ManifestKey(
+    val fileName: String,
+    val relativePath: String?,
+    val size: Long
+)
+
 /**
  * Manages:
  * 1) App-private `.part` staging files + `.meta.json` sidecars (Byte-level resume)
- * 2) Stale-partial validation (size + lastModified + quickHash/sha256) & folder-level completed manifest lookup
+ * 2) Stale-partial validation (size + lastModified + quickHash/sha256) & scalable folder-level completed manifest lookup
  * 3) Single-pass verify-while-copy finalization (512 KB buffers) to Downloads, Downloads/LocalPulse, or SAF Tree
+ *    while preserving original file & subfolder timestamps
  * 4) Free storage (`StatFs`) pre-checks & persistent disk storage of resumable sessions and transfer history
  */
 class PartialStorageManager(private val context: Context) {
@@ -42,9 +53,14 @@ class PartialStorageManager(private val context: Context) {
     private val lock = ReentrantLock()
     private val partialsDir: File = File(context.filesDir, "partials").apply { mkdirs() }
     private val storeFile: File = File(context.filesDir, "transfer_store.json")
+    private val manifestFile: File = File(context.filesDir, "completed_manifest.jsonl")
 
     private val metaAdapter = NetworkUtils.moshi.adapter(PartialStagingMeta::class.java)
     private val envelopeAdapter = NetworkUtils.moshi.adapter(PersistedStoreEnvelope::class.java)
+    private val manifestEntryAdapter = NetworkUtils.moshi.adapter(CompletedManifestEntry::class.java)
+
+    private var cachedManifest: MutableMap<ManifestKey, CompletedManifestEntry>? = null
+    private var manifestLineCount: Int = 0
 
     fun getAvailableStorageBytes(): Long {
         return runCatching {
@@ -87,7 +103,7 @@ class PartialStorageManager(private val context: Context) {
                 existingMeta.relativePath == fileMeta.relativePath &&
                 (fileMeta.sha256 == null || existingMeta.sha256 == null || existingMeta.sha256 == fileMeta.sha256) &&
                 (fileMeta.quickHash == null || existingMeta.quickHash == null || existingMeta.quickHash == fileMeta.quickHash) &&
-                (fileMeta.lastModified == null || existingMeta.lastModified == null || existingMeta.lastModified == fileMeta.lastModified) &&
+                (fileMeta.lastModified == null || existingMeta.lastModified == null || abs(existingMeta.lastModified - fileMeta.lastModified) <= 2_000L) &&
                 actualLen in 0..fileMeta.size
 
             if (matches) {
@@ -130,21 +146,149 @@ class PartialStorageManager(private val context: Context) {
     }
 
     /**
-     * Checks if a file from a folder/multi-file session was already completed recently
-     * with identical (relativePath or fileName, size) so Folder Resume can skip re-sending it.
+     * Returns an O(1)-lookup snapshot of completed received files across sessions (up to 50,000 files),
+     * unaffected by the 200-item UI history cap or "Clear History".
      */
-    fun isAlreadyCompletedForSender(senderAlias: String, fileMeta: FileMetaDto): Boolean = lock.withLock {
-        val envelope = loadEnvelopeLocked()
+    fun loadCompletedManifestSnapshot(): Map<ManifestKey, CompletedManifestEntry> = lock.withLock {
+        ensureManifestLoadedLocked().toMap()
+    }
+
+    fun recordCompletedManifest(entry: CompletedManifestEntry) = lock.withLock {
+        val map = ensureManifestLoadedLocked()
+        val safeName = NetworkUtils.sanitizeFileName(entry.fileName)
+        val cleanRel = NetworkUtils.sanitizeRelativePath(entry.relativePath)
+        val normalized = entry.copy(fileName = safeName, relativePath = cleanRel)
+        val key = ManifestKey(fileName = safeName, relativePath = cleanRel, size = normalized.size)
+        map[key] = normalized
+        runCatching {
+            manifestFile.appendText(manifestEntryAdapter.toJson(normalized) + "\n")
+            manifestLineCount++
+            if (manifestLineCount > MAX_MANIFEST_LINES) {
+                compactManifestLocked(map)
+            }
+        }
+    }
+
+    /**
+     * Checks if a file from a folder/multi-file session was already received with matching path, size,
+     * metadata/hash, and still exists at its saved destination so Folder Resume skips already-sent files
+     * even after clearing the selection tray and starting over.
+     */
+    fun isAlreadyCompletedForSender(
+        fileMeta: FileMetaDto,
+        manifestSnapshot: Map<ManifestKey, CompletedManifestEntry>
+    ): Boolean {
         val targetRel = NetworkUtils.sanitizeRelativePath(fileMeta.relativePath)
         val targetName = NetworkUtils.sanitizeFileName(fileMeta.fileName)
-        envelope.history.any { rec ->
-            rec.direction == "RECEIVE" &&
-                rec.size == fileMeta.size &&
-                rec.fileName == targetName &&
-                rec.relativePath == targetRel &&
-                (fileMeta.sha256 == null || rec.verifiedSha256) &&
-                (System.currentTimeMillis() - rec.completedAtEpochMs) < 7L * 24 * 60 * 60 * 1000
+        val entry = manifestSnapshot[ManifestKey(targetName, targetRel, fileMeta.size)] ?: return false
+
+        val ageMs = System.currentTimeMillis() - entry.completedAtEpochMs
+        if (ageMs > MANIFEST_MAX_AGE_MS) return false
+
+        if (fileMeta.lastModified != null && entry.lastModified != null &&
+            abs(fileMeta.lastModified - entry.lastModified) > 2_000L
+        ) {
+            return false
         }
+        if (fileMeta.quickHash != null && entry.quickHash != null &&
+            fileMeta.quickHash != entry.quickHash
+        ) {
+            return false
+        }
+        if (fileMeta.sha256 != null) {
+            if (entry.sha256 != null && !fileMeta.sha256.equals(entry.sha256, ignoreCase = true)) {
+                return false
+            }
+            if (entry.sha256 == null && !entry.verifiedSha256) {
+                return false
+            }
+        }
+
+        // Verify file wasn't manually deleted from destination
+        val savedLoc = entry.savedLocation
+        if (!savedLoc.isNullOrBlank()) {
+            if (savedLoc.startsWith("/")) {
+                val dest = File(savedLoc)
+                if (!dest.exists() || dest.length() != fileMeta.size) return false
+            } else if (savedLoc.startsWith("content://media/")) {
+                val stillExists = runCatching {
+                    context.contentResolver.query(
+                        Uri.parse(savedLoc),
+                        arrayOf(MediaStore.MediaColumns._ID),
+                        null,
+                        null,
+                        null
+                    )?.use { it.moveToFirst() } ?: false
+                }.getOrDefault(true)
+                if (!stillExists) return false
+            }
+        }
+        return true
+    }
+
+    private fun ensureManifestLoadedLocked(): MutableMap<ManifestKey, CompletedManifestEntry> {
+        cachedManifest?.let { return it }
+        val map = LinkedHashMap<ManifestKey, CompletedManifestEntry>()
+        var lines = 0
+        if (manifestFile.exists()) {
+            runCatching {
+                manifestFile.forEachLine { line ->
+                    if (line.isBlank()) return@forEachLine
+                    lines++
+                    val parsed = runCatching { manifestEntryAdapter.fromJson(line) }.getOrNull() ?: return@forEachLine
+                    val safeName = NetworkUtils.sanitizeFileName(parsed.fileName)
+                    val cleanRel = NetworkUtils.sanitizeRelativePath(parsed.relativePath)
+                    val key = ManifestKey(safeName, cleanRel, parsed.size)
+                    map[key] = parsed.copy(fileName = safeName, relativePath = cleanRel)
+                }
+            }
+        } else {
+            // Seed from existing receive history on upgrade so previously completed folder transfers remain resumable
+            val envelope = loadEnvelopeLocked()
+            envelope.history.filter { it.direction == "RECEIVE" }.forEach { rec ->
+                val safeName = NetworkUtils.sanitizeFileName(rec.fileName)
+                val cleanRel = NetworkUtils.sanitizeRelativePath(rec.relativePath)
+                val entry = CompletedManifestEntry(
+                    fileName = safeName,
+                    relativePath = cleanRel,
+                    size = rec.size,
+                    verifiedSha256 = rec.verifiedSha256,
+                    savedLocation = rec.savedUriOrPath,
+                    completedAtEpochMs = rec.completedAtEpochMs
+                )
+                map[ManifestKey(safeName, cleanRel, rec.size)] = entry
+            }
+            if (map.isNotEmpty()) {
+                compactManifestLocked(map)
+                lines = map.size
+            }
+        }
+        manifestLineCount = lines
+        cachedManifest = map
+        return map
+    }
+
+    private fun compactManifestLocked(map: MutableMap<ManifestKey, CompletedManifestEntry>) {
+        val kept = if (map.size > MAX_MANIFEST_ENTRIES) {
+            map.values.sortedByDescending { it.completedAtEpochMs }.take(MAX_MANIFEST_ENTRIES)
+        } else {
+            map.values.toList()
+        }
+        map.clear()
+        val tmp = File(manifestFile.parentFile, "${manifestFile.name}.tmp")
+        tmp.bufferedWriter().use { writer ->
+            for (entry in kept) {
+                val key = ManifestKey(entry.fileName, entry.relativePath, entry.size)
+                map[key] = entry
+                writer.write(manifestEntryAdapter.toJson(entry))
+                writer.newLine()
+            }
+        }
+        if (!tmp.renameTo(manifestFile)) {
+            manifestFile.writeText(tmp.readText())
+            tmp.delete()
+        }
+        manifestLineCount = map.size
     }
 
     fun getCurrentPartBytes(stagingKey: String): Long = lock.withLock {
@@ -197,7 +341,7 @@ class PartialStorageManager(private val context: Context) {
      * Single-Pass Verify-While-Copy Finalization:
      * Streams `.part` ONCE in 512 KB chunks into the target destination (`Downloads`,
      * `Downloads/LocalPulse`, or custom SAF DocumentTree) while simultaneously updating SHA-256
-     * (if `expectedSha256 != null && !alreadyVerified`).
+     * (if `expectedSha256 != null && !alreadyVerified`) and preserving original `lastModified` timestamps.
      * - On checksum mismatch: deletes the written destination file and `.part` cleanly!
      * - On success: removes `.part` and `.meta.json` only after destination flush completes.
      */
@@ -209,7 +353,8 @@ class PartialStorageManager(private val context: Context) {
         saveLocationMode: SaveLocationMode,
         customSafTreeUri: String?,
         expectedSha256: String?,
-        alreadyVerified: Boolean
+        alreadyVerified: Boolean,
+        lastModified: Long? = null
     ): FinalizationResult {
         val partFile = partFileForKey(stagingKey)
         require(partFile.exists()) { "Staging part file missing for $stagingKey" }
@@ -235,7 +380,8 @@ class PartialStorageManager(private val context: Context) {
                     subDirs = subDirs,
                     fileName = safeName,
                     mimeType = mimeType,
-                    digest = digest
+                    digest = digest,
+                    lastModified = lastModified
                 )
                 cleanupDestOnMismatch = cleaner
                 loc
@@ -247,7 +393,8 @@ class PartialStorageManager(private val context: Context) {
                     fileName = safeName,
                     mimeType = mimeType,
                     includeLocalPulseFolder = false,
-                    digest = digest
+                    digest = digest,
+                    lastModified = lastModified
                 )
                 cleanupDestOnMismatch = cleaner
                 loc
@@ -259,7 +406,8 @@ class PartialStorageManager(private val context: Context) {
                 fileName = safeName,
                 mimeType = mimeType,
                 includeLocalPulseFolder = useLocalPulseSubfolder,
-                digest = digest
+                digest = digest,
+                lastModified = lastModified
             )
             cleanupDestOnMismatch = cleaner
             loc
@@ -307,7 +455,8 @@ class PartialStorageManager(private val context: Context) {
         subDirs: List<String>,
         fileName: String,
         mimeType: String,
-        digest: MessageDigest?
+        digest: MessageDigest?,
+        lastModified: Long?
     ): Pair<String, () -> Unit> {
         val resolver = context.contentResolver
         var currentParentDocId = DocumentsContract.getTreeDocumentId(treeUri)
@@ -338,6 +487,7 @@ class PartialStorageManager(private val context: Context) {
             resolver.openOutputStream(createdUri, "w")?.use { output ->
                 copyStreamWithOptionalDigest(partFile, output, digest)
             } ?: throw IllegalStateException("Unable to open SAF output stream for $createdUri")
+            applyTimestampToContentUri(createdUri, lastModified)
         } catch (e: Exception) {
             runCatching { DocumentsContract.deleteDocument(resolver, createdUri) }
             throw e
@@ -377,15 +527,59 @@ class PartialStorageManager(private val context: Context) {
         }.getOrNull()
     }
 
+    @Suppress("DEPRECATION")
     private fun copyPartToDownloads(
         partFile: File,
         subDirs: List<String>,
         fileName: String,
         mimeType: String,
         includeLocalPulseFolder: Boolean,
-        digest: MessageDigest?
+        digest: MessageDigest?,
+        lastModified: Long?
     ): Pair<String, () -> Unit> {
         val safeMime = mimeType.ifBlank { "application/octet-stream" }
+        val hasAllFilesAccess = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
+
+        if (hasAllFilesAccess) {
+            val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            var baseTarget = if (includeLocalPulseFolder) File(publicDownloads, "LocalPulse") else publicDownloads
+            baseTarget.mkdirs()
+            val createdSubDirs = mutableListOf<File>()
+            for (sub in subDirs) {
+                baseTarget = File(baseTarget, sub)
+                baseTarget.mkdirs()
+                createdSubDirs.add(baseTarget)
+            }
+            val destFile = resolveUniqueFile(baseTarget, fileName)
+            try {
+                FileOutputStream(destFile).use { output ->
+                    copyStreamWithOptionalDigest(partFile, output, digest)
+                }
+                if (lastModified != null && lastModified > 0L) {
+                    runCatching { destFile.setLastModified(lastModified) }
+                    for (subDir in createdSubDirs.asReversed()) {
+                        runCatching { subDir.setLastModified(lastModified) }
+                    }
+                }
+                runCatching {
+                    MediaScannerConnection.scanFile(
+                        context,
+                        arrayOf(destFile.absolutePath),
+                        arrayOf(safeMime),
+                        null
+                    )
+                }
+                val cleaner = {
+                    runCatching { destFile.delete() }
+                    Unit
+                }
+                return destFile.absolutePath to cleaner
+            } catch (e: Exception) {
+                runCatching { destFile.delete() }
+                // Fall through to MediaStore if direct write failed
+            }
+        }
+
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val relPathBuilder = StringBuilder(Environment.DIRECTORY_DOWNLOADS)
             if (includeLocalPulseFolder) {
@@ -394,10 +588,15 @@ class PartialStorageManager(private val context: Context) {
             if (subDirs.isNotEmpty()) {
                 relPathBuilder.append("/").append(subDirs.joinToString("/"))
             }
+            val tsSeconds = lastModified?.takeIf { it > 0L }?.div(1000L)
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
                 put(MediaStore.Downloads.MIME_TYPE, safeMime)
                 put(MediaStore.Downloads.RELATIVE_PATH, relPathBuilder.toString())
+                if (tsSeconds != null) {
+                    put(MediaStore.Downloads.DATE_MODIFIED, tsSeconds)
+                    put(MediaStore.Downloads.DATE_ADDED, tsSeconds)
+                }
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val resolver = context.contentResolver
@@ -409,8 +608,13 @@ class PartialStorageManager(private val context: Context) {
                     copyStreamWithOptionalDigest(partFile, output, digest)
                 } ?: throw IllegalStateException("MediaStore openOutputStream failed")
 
+                applyTimestampToContentUri(itemUri, lastModified)
+
                 val doneValues = ContentValues().apply {
                     put(MediaStore.Downloads.IS_PENDING, 0)
+                    if (tsSeconds != null) {
+                        put(MediaStore.Downloads.DATE_MODIFIED, tsSeconds)
+                    }
                 }
                 resolver.update(itemUri, doneValues, null, null)
                 val cleaner = {
@@ -425,14 +629,22 @@ class PartialStorageManager(private val context: Context) {
         } else {
             val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
             var targetDir = if (includeLocalPulseFolder) File(baseDir, "LocalPulse") else baseDir
+            val createdSubDirs = mutableListOf<File>()
             for (sub in subDirs) {
                 targetDir = File(targetDir, sub)
+                createdSubDirs.add(targetDir)
             }
             targetDir.mkdirs()
             val destFile = resolveUniqueFile(targetDir, fileName)
             try {
                 FileOutputStream(destFile).use { output ->
                     copyStreamWithOptionalDigest(partFile, output, digest)
+                }
+                if (lastModified != null && lastModified > 0L) {
+                    runCatching { destFile.setLastModified(lastModified) }
+                    for (subDir in createdSubDirs.asReversed()) {
+                        runCatching { subDir.setLastModified(lastModified) }
+                    }
                 }
             } catch (e: Exception) {
                 destFile.delete()
@@ -443,6 +655,37 @@ class PartialStorageManager(private val context: Context) {
                 Unit
             }
             destFile.absolutePath to cleaner
+        }
+    }
+
+    private fun applyTimestampToContentUri(uri: Uri, lastModifiedMs: Long?) {
+        if (lastModifiedMs == null || lastModifiedMs <= 0L) return
+        val updated = runCatching {
+            context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                val fdPath = "/proc/self/fd/${pfd.fd}"
+                val targetPath = runCatching { Os.readlink(fdPath) }.getOrNull()
+                if (!targetPath.isNullOrBlank() &&
+                    targetPath.startsWith("/") &&
+                    !targetPath.endsWith(" (deleted)")
+                ) {
+                    File(targetPath).setLastModified(lastModifiedMs)
+                } else {
+                    File(fdPath).setLastModified(lastModifiedMs)
+                }
+            } ?: false
+        }.getOrDefault(false)
+
+        if (!updated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()) {
+            runCatching {
+                val docId = DocumentsContract.getDocumentId(uri)
+                if (docId.startsWith("primary:")) {
+                    val rel = docId.removePrefix("primary:")
+                    val localFile = File(Environment.getExternalStorageDirectory(), rel)
+                    if (localFile.exists()) {
+                        localFile.setLastModified(lastModifiedMs)
+                    }
+                }
+            }
         }
     }
 
@@ -516,5 +759,11 @@ class PartialStorageManager(private val context: Context) {
             target.writeText(tmp.readText())
             tmp.delete()
         }
+    }
+
+    companion object {
+        private const val MAX_MANIFEST_ENTRIES = 50_000
+        private const val MAX_MANIFEST_LINES = 60_000
+        private const val MANIFEST_MAX_AGE_MS = 30L * 24 * 60 * 60 * 1000
     }
 }

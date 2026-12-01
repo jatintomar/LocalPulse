@@ -72,6 +72,7 @@ fun ReceiveScreen(
     onRefreshNetwork: () -> Unit,
     onShowQrPair: () -> Unit,
     onCancelReceive: (String) -> Unit,
+    onCancelReceiveFile: (String, String) -> Unit = { _, _ -> },
     onDismissReceive: () -> Unit,
     onOpenTransfersTab: () -> Unit,
     modifier: Modifier = Modifier
@@ -310,6 +311,7 @@ fun ReceiveScreen(
                     ActiveTransferCard(
                         session = activeReceiveSession,
                         onCancel = { onCancelReceive(activeReceiveSession.sessionId) },
+                        onCancelFile = { fileId -> onCancelReceiveFile(activeReceiveSession.sessionId, fileId) },
                         onDismiss = onDismissReceive
                     )
                 }

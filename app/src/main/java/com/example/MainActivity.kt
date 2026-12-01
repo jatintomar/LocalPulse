@@ -69,6 +69,7 @@ import com.example.ui.components.ManualConnectDialog
 import com.example.ui.components.QrCodePairDialog
 import com.example.ui.components.TextNoteDialog
 import com.example.ui.screens.ReceiveScreen
+import com.example.ui.screens.RootTurboScreen
 import com.example.ui.screens.SendScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.TransfersScreen
@@ -115,29 +116,57 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     private fun dispatchIncomingShareIntent(intent: Intent?) {
         if (intent == null) return
-        when (intent.action) {
-            Intent.ACTION_SEND -> {
-                val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                } else {
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
-                }
-                val text = intent.getStringExtra(Intent.EXTRA_TEXT)
-                val uris = listOfNotNull(streamUri)
-                if (uris.isNotEmpty() || !text.isNullOrBlank()) {
-                    transferViewModel.handleSharedContent(uris, text)
+        if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) return
+
+        val collectedUris = LinkedHashSet<Uri>()
+
+        val singleStream: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+        if (singleStream != null) {
+            collectedUris.add(singleStream)
+        }
+
+        val multiStreams: List<Uri> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+        } else {
+            intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+        }
+        collectedUris.addAll(multiStreams)
+
+        val clipData = intent.clipData
+        var clipText: String? = null
+        if (clipData != null) {
+            for (i in 0 until clipData.itemCount) {
+                val item = clipData.getItemAt(i)
+                item.uri?.let { collectedUris.add(it) }
+                if (clipText == null && !item.text.isNullOrBlank()) {
+                    clipText = item.text.toString()
                 }
             }
-            Intent.ACTION_SEND_MULTIPLE -> {
-                val streamUris: List<Uri> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
-                } else {
-                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
-                }
-                if (streamUris.isNotEmpty()) {
-                    transferViewModel.handleSharedContent(streamUris, null)
+        }
+
+        intent.data?.let { collectedUris.add(it) }
+
+        if ((intent.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0) {
+            collectedUris.forEach { uri ->
+                runCatching {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
                 }
             }
+        }
+
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT)
+            ?: intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+            ?: clipText
+
+        if (collectedUris.isNotEmpty() || !text.isNullOrBlank()) {
+            transferViewModel.handleSharedContent(collectedUris.toList(), text)
         }
     }
 }
@@ -161,22 +190,35 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     val stagedPartials by viewModel.stagedPartials.collectAsStateWithLifecycle()
     val stagedBytesTotal by viewModel.stagedBytesTotal.collectAsStateWithLifecycle()
     val history by viewModel.history.collectAsStateWithLifecycle()
+    val rootStatus by viewModel.rootStatus.collectAsStateWithLifecycle()
+    val isCheckingRoot by viewModel.isCheckingRoot.collectAsStateWithLifecycle()
+    val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
+    val isLoadingInstalledApps by viewModel.isLoadingInstalledApps.collectAsStateWithLifecycle()
+    val rootTurboState by viewModel.rootTurboTransferState.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(PulseTab.RECEIVE) }
     var showManualConnectDialog by rememberSaveable { mutableStateOf(false) }
     var showTextNoteDialog by rememberSaveable { mutableStateOf(false) }
     var showQrPairDialog by rememberSaveable { mutableStateOf(false) }
     var showFolderBrowserDialog by rememberSaveable { mutableStateOf(false) }
+    var showRootTurboScreen by rememberSaveable { mutableStateOf(false) }
+    var rootTurboInitialTab by rememberSaveable { mutableStateOf(0) }
 
-    // Keep the device screen on while any Send or Receive transfer is actively in progress
-    val isTransferInProgress = remember(activeSendSession?.status, activeReceiveSession?.status) {
+    // Keep the device screen on while any transfer (standard or Root Turbo) is actively in progress
+    val isTransferInProgress = remember(
+        activeSendSession?.status,
+        activeReceiveSession?.status,
+        rootTurboState.isRunning
+    ) {
         val inProgressStates = setOf(
             SessionStatus.ACTIVE,
             SessionStatus.PREPARING,
             SessionStatus.WAITING_APPROVAL,
             SessionStatus.RETRYING
         )
-        (activeSendSession?.status in inProgressStates) || (activeReceiveSession?.status in inProgressStates)
+        (activeSendSession?.status in inProgressStates) ||
+            (activeReceiveSession?.status in inProgressStates) ||
+            rootTurboState.isRunning
     }
 
     DisposableEffect(context, isTransferInProgress) {
@@ -216,13 +258,16 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     }
 
     // Automatically jump to Send tab when files/text arrive from Android Share Sheet
-    LaunchedEffect(Unit) {
-        viewModel.navigateToSendTab.collectLatest {
+    val shouldNavigateToSend by viewModel.navigateToSendTab.collectAsStateWithLifecycle()
+    LaunchedEffect(shouldNavigateToSend) {
+        if (shouldNavigateToSend) {
+            showRootTurboScreen = false
             currentTab = PulseTab.SEND
+            viewModel.consumeNavigateToSendTab()
         }
     }
 
-    BackHandler(enabled = currentTab != PulseTab.RECEIVE) {
+    BackHandler(enabled = !showRootTurboScreen && currentTab != PulseTab.RECEIVE) {
         currentTab = PulseTab.RECEIVE
     }
 
@@ -269,7 +314,27 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
 
     val resumableBadgeCount = resumableSessions.size + stagedPartials.size
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    if (showRootTurboScreen) {
+        RootTurboScreen(
+            initialTab = rootTurboInitialTab,
+            rootStatus = rootStatus,
+            isCheckingRoot = isCheckingRoot,
+            transferState = rootTurboState,
+            discoveredDevices = discoveredDevices,
+            installedApps = installedApps,
+            isLoadingApps = isLoadingInstalledApps,
+            onRefreshDiagnostics = viewModel::refreshRootDiagnostics,
+            onApplyKernelTurbo = viewModel::applyKernelTurbo,
+            onToggleUsbTethering = viewModel::toggleUsbTethering,
+            onToggleReceiver = viewModel::toggleRootReceiver,
+            onLoadInstalledApps = viewModel::loadInstalledApps,
+            onStartCloneSend = viewModel::startRootCloneSend,
+            onCancelTransfer = viewModel::cancelRootTurboTransfer,
+            onBack = { showRootTurboScreen = false },
+            snackbarHostState = snackbarHostState
+        )
+    } else {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useNavRail = maxWidth >= 600.dp
 
         Scaffold(
@@ -347,6 +412,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             onRefreshNetwork = viewModel::refreshNetworkInterfaces,
                             onShowQrPair = { showQrPairDialog = true },
                             onCancelReceive = viewModel::cancelActiveReceive,
+                            onCancelReceiveFile = viewModel::cancelSingleReceiveFile,
                             onDismissReceive = viewModel::dismissReceiveSessionCard,
                             onOpenTransfersTab = { currentTab = PulseTab.TRANSFERS }
                         )
@@ -372,7 +438,12 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             onPauseSend = viewModel::pauseActiveSend,
                             onResumeSend = viewModel::resumeActiveSend,
                             onCancelSend = viewModel::cancelActiveSend,
-                            onDismissSend = viewModel::dismissSendSessionCard
+                            onCancelSendFile = viewModel::cancelSingleSendFile,
+                            onDismissSend = viewModel::dismissSendSessionCard,
+                            onOpenRootTurbo = { tab ->
+                                rootTurboInitialTab = tab
+                                showRootTurboScreen = true
+                            }
                         )
 
                         PulseTab.TRANSFERS -> TransfersScreen(
@@ -403,12 +474,18 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             onUpdateAutoRetry = viewModel::updateAutoRetry,
                             onUpdateHttpsEnabled = viewModel::updateHttpsEnabled,
                             onUpdateMaxParallelStreams = viewModel::updateMaxParallelStreams,
+                            onUpdateRootTurboEnabled = viewModel::updateRootTurboEnabled,
+                            onOpenRootTurbo = { tab ->
+                                rootTurboInitialTab = tab
+                                showRootTurboScreen = true
+                            },
                             onUpdateThemeMode = viewModel::updateThemeMode,
                             onClearAllPartials = viewModel::clearAllStagedPartials
                         )
                     }
                 }
             }
+        }
         }
     }
 
@@ -474,9 +551,9 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                     }
                 }
             },
-            onSelectLocalFolder = { dir ->
+            onSelectLocalEntries = { entries ->
                 showFolderBrowserDialog = false
-                viewModel.addLocalFolder(dir)
+                viewModel.addLocalEntries(entries)
             },
             onUseSystemSafPicker = {
                 showFolderBrowserDialog = false

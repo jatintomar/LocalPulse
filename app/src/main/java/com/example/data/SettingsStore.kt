@@ -34,6 +34,7 @@ class SettingsStore(private val context: Context) {
         val AUTO_RETRY = booleanPreferencesKey("auto_retry")
         val HTTPS_ENABLED = booleanPreferencesKey("https_enabled")
         val MAX_PARALLEL_STREAMS = intPreferencesKey("max_parallel_streams")
+        val ROOT_TURBO_ENABLED = booleanPreferencesKey("root_turbo_enabled")
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
@@ -67,6 +68,7 @@ class SettingsStore(private val context: Context) {
             autoRetryBackoff = prefs[Keys.AUTO_RETRY] ?: true,
             httpsEnabled = prefs[Keys.HTTPS_ENABLED] ?: false,
             maxParallelStreams = (prefs[Keys.MAX_PARALLEL_STREAMS] ?: 3).coerceIn(1, 3),
+            rootTurboEnabled = prefs[Keys.ROOT_TURBO_ENABLED] ?: false,
             themeMode = runCatching {
                 ThemeMode.valueOf(prefs[Keys.THEME_MODE] ?: ThemeMode.SYSTEM.name)
             }.getOrDefault(ThemeMode.SYSTEM)
@@ -158,6 +160,10 @@ class SettingsStore(private val context: Context) {
 
     suspend fun updateMaxParallelStreams(streams: Int) {
         context.settingsDataStore.edit { it[Keys.MAX_PARALLEL_STREAMS] = streams.coerceIn(1, 3) }
+    }
+
+    suspend fun updateRootTurboEnabled(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.ROOT_TURBO_ENABLED] = enabled }
     }
 
     suspend fun updateThemeMode(mode: ThemeMode) {

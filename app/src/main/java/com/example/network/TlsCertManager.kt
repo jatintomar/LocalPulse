@@ -34,8 +34,15 @@ import javax.net.ssl.X509TrustManager
  */
 object TlsCertManager {
 
-    const val SOCKET_BUFFER_BYTES = 1024 * 1024 // 1 MB TCP buffer
-    const val STREAM_BUFFER_BYTES = 512 * 1024  // 512 KB disk/stream buffer
+    const val SOCKET_BUFFER_BYTES = 1024 * 1024       // 1 MB default TCP buffer
+    const val TURBO_SOCKET_BUFFER_BYTES = 4 * 1024 * 1024 // 4 MB Root Turbo TCP buffer
+    const val STREAM_BUFFER_BYTES = 512 * 1024        // 512 KB disk/stream buffer
+
+    @Volatile
+    var rootTurboEnabled: Boolean = false
+
+    fun effectiveSocketBufferBytes(): Int =
+        if (rootTurboEnabled) TURBO_SOCKET_BUFFER_BYTES else SOCKET_BUFFER_BYTES
 
     @Volatile
     private var cachedServerSslContext: SSLContext? = null
@@ -111,8 +118,9 @@ object TlsCertManager {
         private val delegate = getDefault()
 
         private fun tune(socket: Socket): Socket {
-            runCatching { socket.sendBufferSize = SOCKET_BUFFER_BYTES }
-            runCatching { socket.receiveBufferSize = SOCKET_BUFFER_BYTES }
+            val buf = effectiveSocketBufferBytes()
+            runCatching { socket.sendBufferSize = buf }
+            runCatching { socket.receiveBufferSize = buf }
             runCatching { socket.tcpNoDelay = true }
             return socket
         }

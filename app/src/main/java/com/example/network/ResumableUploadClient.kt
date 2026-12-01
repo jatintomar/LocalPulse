@@ -71,8 +71,8 @@ class ResumableUploadClient(
     private val client: OkHttpClient = TlsCertManager.configureLanClient(
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .writeTimeout(120, TimeUnit.SECONDS)
             .connectionPool(ConnectionPool(6, 60, TimeUnit.SECONDS))
             .retryOnConnectionFailure(false)
     ).build()
@@ -83,7 +83,9 @@ class ResumableUploadClient(
 
     private val pauseRequested = AtomicBoolean(false)
     private val cancelRequested = AtomicBoolean(false)
+    private val cancelledFileIds = ConcurrentHashMap.newKeySet<String>()
     private val activeCalls = ConcurrentHashMap.newKeySet<okhttp3.Call>()
+    private val activeFileCalls = ConcurrentHashMap<String, okhttp3.Call>()
 
     fun requestPause() {
         pauseRequested.set(true)
@@ -93,6 +95,11 @@ class ResumableUploadClient(
     fun requestCancel() {
         cancelRequested.set(true)
         activeCalls.forEach { runCatching { it.cancel() } }
+    }
+
+    fun cancelFile(fileId: String) {
+        cancelledFileIds.add(fileId)
+        activeFileCalls.remove(fileId)?.let { runCatching { it.cancel() } }
     }
 
     suspend fun sendItems(
@@ -105,6 +112,8 @@ class ResumableUploadClient(
     ) = withContext(Dispatchers.IO) {
         pauseRequested.set(false)
         cancelRequested.set(false)
+        cancelledFileIds.clear()
+        activeFileCalls.clear()
 
         val settings = settingsProvider()
         val sessionId = existingSessionId ?: UUID.randomUUID().toString()
@@ -167,14 +176,17 @@ class ResumableUploadClient(
         fun persistCheckpoint(status: SessionStatus) {
             val filesNow = snapshotFiles()
             val allFinished = filesNow.all {
-                it.status == FileTransferStatus.COMPLETED || it.status == FileTransferStatus.SKIPPED_COMPLETED
+                it.status == FileTransferStatus.COMPLETED ||
+                    it.status == FileTransferStatus.SKIPPED_COMPLETED ||
+                    it.status == FileTransferStatus.CANCELLED
             }
             if (allFinished || status == SessionStatus.CANCELLED) {
                 storage.removeResumableSession(sessionId)
                 return
             }
-            val persistedFiles = items.map { item ->
-                val p = progressMap[item.id]!!
+            val persistedFiles = items.mapNotNull { item ->
+                val p = progressMap[item.id] ?: return@mapNotNull null
+                if (p.status == FileTransferStatus.CANCELLED) return@mapNotNull null
                 PersistedFileEntry(
                     fileId = item.id,
                     fileName = item.fileName,
@@ -215,6 +227,15 @@ class ResumableUploadClient(
             emitThrottled(SessionStatus.PREPARING, banner = "Preparing fast-start fingerprints...", force = true)
             for (item in items) {
                 ensureNotStopped()
+                if (cancelledFileIds.contains(item.id)) {
+                    progressMap[item.id] = progressMap[item.id]!!.copy(
+                        bytesPerSecond = 0L,
+                        status = FileTransferStatus.CANCELLED,
+                        stageLabel = "Cancelled",
+                        errorMessage = "Cancelled by user"
+                    )
+                    continue
+                }
                 val qh = computeItemQuickHash(item)
                 if (qh != null) quickHashCache[item.id] = qh
                 if (settings.verifySha256 && item.size <= FAST_FULL_HASH_THRESHOLD_BYTES) {
@@ -240,6 +261,7 @@ class ResumableUploadClient(
 
             val fileDtos = LinkedHashMap<String, FileMetaDto>()
             for (item in items) {
+                if (cancelledFileIds.contains(item.id)) continue
                 fileDtos[item.id] = FileMetaDto(
                     id = item.id,
                     fileName = item.fileName,
@@ -319,12 +341,28 @@ class ResumableUploadClient(
 
             val pendingItems = items.filter { item ->
                 val st = progressMap[item.id]?.status
-                st != FileTransferStatus.SKIPPED_COMPLETED && st != FileTransferStatus.COMPLETED
+                st != FileTransferStatus.SKIPPED_COMPLETED &&
+                    st != FileTransferStatus.COMPLETED &&
+                    st != FileTransferStatus.CANCELLED
             }
 
             coroutineScope {
                 pendingItems.map { item ->
                     async(Dispatchers.IO) {
+                        if (cancelledFileIds.contains(item.id)) {
+                            fileSpeeds.remove(item.id)
+                            progressMap[item.id] = progressMap[item.id]!!.copy(
+                                bytesPerSecond = 0L,
+                                status = FileTransferStatus.CANCELLED,
+                                stageLabel = "Cancelled",
+                                errorMessage = "Cancelled by user"
+                            )
+                            notifyRemoteCancelFile(target, scheme, negotiatedSessionId, item.id)
+                            persistCheckpoint(SessionStatus.ACTIVE)
+                            emitThrottled(SessionStatus.ACTIVE, force = true)
+                            return@async
+                        }
+
                         val token = prepareResponse.files[item.id] ?: return@async
                         val isHeavy = item.size >= HEAVY_FILE_THRESHOLD_BYTES
 
@@ -356,7 +394,18 @@ class ResumableUploadClient(
                         }
 
                         streamSemaphore.withPermit {
-                            if (isHeavy) {
+                            if (cancelledFileIds.contains(item.id)) {
+                                fileSpeeds.remove(item.id)
+                                progressMap[item.id] = progressMap[item.id]!!.copy(
+                                    bytesPerSecond = 0L,
+                                    status = FileTransferStatus.CANCELLED,
+                                    stageLabel = "Cancelled",
+                                    errorMessage = "Cancelled by user"
+                                )
+                                notifyRemoteCancelFile(target, scheme, negotiatedSessionId, item.id)
+                                persistCheckpoint(SessionStatus.ACTIVE)
+                                emitThrottled(SessionStatus.ACTIVE, force = true)
+                            } else if (isHeavy) {
                                 heavyFileSemaphore.withPermit { runUpload() }
                             } else {
                                 runUpload()
@@ -386,12 +435,28 @@ class ResumableUploadClient(
                 return@withContext
             }
 
-            val anyFailed = snapshotFiles().any { it.status == FileTransferStatus.FAILED }
-            val finalStatus = if (anyFailed) SessionStatus.FAILED else SessionStatus.COMPLETED
+            val finalFiles = snapshotFiles()
+            val allCancelled = finalFiles.isNotEmpty() && finalFiles.all { it.status == FileTransferStatus.CANCELLED }
+            val anyFailed = finalFiles.any { it.status == FileTransferStatus.FAILED }
+            val cancelledCount = finalFiles.count { it.status == FileTransferStatus.CANCELLED }
+            val finalStatus = when {
+                allCancelled -> SessionStatus.CANCELLED
+                anyFailed -> SessionStatus.FAILED
+                else -> SessionStatus.COMPLETED
+            }
+            val finalBanner = when (finalStatus) {
+                SessionStatus.CANCELLED -> "Transfer cancelled"
+                SessionStatus.FAILED -> "Some files failed"
+                else -> if (cancelledCount > 0) {
+                    "Completed ($cancelledCount file(s) cancelled)"
+                } else {
+                    "All files sent successfully"
+                }
+            }
             persistCheckpoint(finalStatus)
             emitThrottled(
                 finalStatus,
-                banner = if (finalStatus == SessionStatus.COMPLETED) "All files sent successfully" else "Some files failed",
+                banner = finalBanner,
                 force = true
             )
         } catch (_: PausedException) {
@@ -446,158 +511,176 @@ class ResumableUploadClient(
         var retryAttempt = 0
         var offsetAdjustments = 0
 
-        while (true) {
-            ensureNotStopped()
-            if (fatalErrorRef.get() != null || networkPausedRef.get()) return
+        try {
+            while (true) {
+                ensureNotStopped(item.id)
+                if (fatalErrorRef.get() != null || networkPausedRef.get()) return
 
-            progressMap[item.id] = progressMap[item.id]!!.copy(
-                bytesTransferred = offset,
-                resumedFromBytes = maxOf(progressMap[item.id]!!.resumedFromBytes, offset),
-                status = FileTransferStatus.TRANSFERRING,
-                stageLabel = if (offset > 0L) "Resuming" else "Transferring",
-                errorMessage = null
-            )
-            onEmit(
-                SessionStatus.ACTIVE,
-                0,
-                0,
-                if (offset > 0L) "Resumed ${item.fileName} from ${NetworkUtils.formatBytes(offset)}" else null,
-                true
-            )
+                progressMap[item.id] = progressMap[item.id]!!.copy(
+                    bytesTransferred = offset,
+                    resumedFromBytes = maxOf(progressMap[item.id]!!.resumedFromBytes, offset),
+                    status = FileTransferStatus.TRANSFERRING,
+                    stageLabel = if (offset > 0L) "Resuming" else "Transferring",
+                    errorMessage = null
+                )
+                onEmit(
+                    SessionStatus.ACTIVE,
+                    0,
+                    0,
+                    if (offset > 0L) "Resumed ${item.fileName} from ${NetworkUtils.formatBytes(offset)}" else null,
+                    true
+                )
 
-            val outcome = uploadSingleAttempt(
-                target = target,
-                scheme = scheme,
-                sessionId = negotiatedSessionId,
-                item = item,
-                token = token,
-                offset = offset,
-                onProgress = { sentTotal, speed ->
-                    fileSpeeds[item.id] = speed
-                    progressMap[item.id] = progressMap[item.id]!!.copy(
-                        bytesTransferred = sentTotal,
-                        bytesPerSecond = speed,
-                        stageLabel = "Transferring",
-                        status = FileTransferStatus.TRANSFERRING
-                    )
-                    onEmit(SessionStatus.ACTIVE, 0, 0, null, false)
-                }
-            )
-
-            fileSpeeds.remove(item.id)
-
-            when (outcome) {
-                is UploadAttemptResult.Success -> {
-                    progressMap[item.id] = progressMap[item.id]!!.copy(
-                        bytesTransferred = item.size,
-                        bytesPerSecond = 0L,
-                        status = FileTransferStatus.COMPLETED,
-                        stageLabel = if (outcome.verifiedSha256) "Verified" else "Sent",
-                        verifiedSha256 = outcome.verifiedSha256
-                    )
-                    onPersist(SessionStatus.ACTIVE)
-                    onFileCompleted(
-                        CompletedTransferRecord(
-                            id = UUID.randomUUID().toString(),
-                            direction = TransferDirection.SEND.name,
-                            fileName = item.fileName,
-                            relativePath = item.relativePath,
-                            size = item.size,
-                            mimeType = item.mimeType,
-                            peerAlias = target.alias,
-                            savedUriOrPath = item.uriString,
-                            verifiedSha256 = outcome.verifiedSha256,
-                            resumedFromBytes = progressMap[item.id]!!.resumedFromBytes,
-                            completedAtEpochMs = System.currentTimeMillis()
-                        )
-                    )
-                    onEmit(SessionStatus.ACTIVE, 0, 0, null, true)
-                    return
-                }
-
-                is UploadAttemptResult.OffsetConflict -> {
-                    offset = outcome.receivedBytes.coerceIn(0L, item.size)
-                    offsetAdjustments++
-                    progressMap[item.id] = progressMap[item.id]!!.copy(
-                        bytesTransferred = offset,
-                        resumedFromBytes = offset,
-                        bytesPerSecond = 0L,
-                        stageLabel = "Syncing offset"
-                    )
-                    onPersist(SessionStatus.ACTIVE)
-                    if (offsetAdjustments > 6) {
+                val outcome = uploadSingleAttempt(
+                    target = target,
+                    scheme = scheme,
+                    sessionId = negotiatedSessionId,
+                    item = item,
+                    token = token,
+                    offset = offset,
+                    onProgress = { sentTotal, speed ->
+                        fileSpeeds[item.id] = speed
                         progressMap[item.id] = progressMap[item.id]!!.copy(
-                            status = FileTransferStatus.FAILED,
-                            stageLabel = "Failed",
-                            errorMessage = "Repeated offset mismatch"
+                            bytesTransferred = sentTotal,
+                            bytesPerSecond = speed,
+                            stageLabel = "Transferring",
+                            status = FileTransferStatus.TRANSFERRING
                         )
+                        onEmit(SessionStatus.ACTIVE, 0, 0, null, false)
+                    }
+                )
+
+                fileSpeeds.remove(item.id)
+
+                when (outcome) {
+                    is UploadAttemptResult.Success -> {
+                        progressMap[item.id] = progressMap[item.id]!!.copy(
+                            bytesTransferred = item.size,
+                            bytesPerSecond = 0L,
+                            status = FileTransferStatus.COMPLETED,
+                            stageLabel = if (outcome.verifiedSha256) "Verified" else "Sent",
+                            verifiedSha256 = outcome.verifiedSha256
+                        )
+                        onPersist(SessionStatus.ACTIVE)
+                        onFileCompleted(
+                            CompletedTransferRecord(
+                                id = UUID.randomUUID().toString(),
+                                direction = TransferDirection.SEND.name,
+                                fileName = item.fileName,
+                                relativePath = item.relativePath,
+                                size = item.size,
+                                mimeType = item.mimeType,
+                                peerAlias = target.alias,
+                                savedUriOrPath = item.uriString,
+                                verifiedSha256 = outcome.verifiedSha256,
+                                resumedFromBytes = progressMap[item.id]!!.resumedFromBytes,
+                                completedAtEpochMs = System.currentTimeMillis()
+                            )
+                        )
+                        onEmit(SessionStatus.ACTIVE, 0, 0, null, true)
                         return
                     }
-                    continue
-                }
 
-                is UploadAttemptResult.RetryableFailure -> {
-                    ensureNotStopped()
-                    offset = outcome.lastSentBytes.coerceAtLeast(offset)
-                    retryAttempt++
-                    if (retryAttempt > maxRetries) {
+                    is UploadAttemptResult.FileCancelled -> {
+                        throw FileCancelledException(item.id)
+                    }
+
+                    is UploadAttemptResult.OffsetConflict -> {
+                        offset = outcome.receivedBytes.coerceIn(0L, item.size)
+                        offsetAdjustments++
+                        progressMap[item.id] = progressMap[item.id]!!.copy(
+                            bytesTransferred = offset,
+                            resumedFromBytes = offset,
+                            bytesPerSecond = 0L,
+                            stageLabel = "Syncing offset"
+                        )
+                        onPersist(SessionStatus.ACTIVE)
+                        if (offsetAdjustments > 6) {
+                            progressMap[item.id] = progressMap[item.id]!!.copy(
+                                status = FileTransferStatus.FAILED,
+                                stageLabel = "Failed",
+                                errorMessage = "Repeated offset mismatch"
+                            )
+                            return
+                        }
+                        continue
+                    }
+
+                    is UploadAttemptResult.RetryableFailure -> {
+                        ensureNotStopped(item.id)
+                        offset = outcome.lastSentBytes.coerceAtLeast(offset)
+                        retryAttempt++
+                        if (retryAttempt > maxRetries) {
+                            progressMap[item.id] = progressMap[item.id]!!.copy(
+                                bytesTransferred = offset,
+                                bytesPerSecond = 0L,
+                                status = FileTransferStatus.PAUSED,
+                                stageLabel = "Paused",
+                                errorMessage = outcome.message
+                            )
+                            networkPausedRef.set(true)
+                            onPersist(SessionStatus.PAUSED)
+                            return
+                        }
+
+                        val delaySec = backoffSeconds(retryAttempt)
                         progressMap[item.id] = progressMap[item.id]!!.copy(
                             bytesTransferred = offset,
                             bytesPerSecond = 0L,
-                            status = FileTransferStatus.PAUSED,
-                            stageLabel = "Paused",
-                            errorMessage = outcome.message
+                            status = FileTransferStatus.RETRYING,
+                            stageLabel = "Retry ${retryAttempt}/$maxRetries",
+                            errorMessage = "Reconnecting in ${delaySec}s (${retryAttempt}/$maxRetries)..."
                         )
-                        networkPausedRef.set(true)
-                        onPersist(SessionStatus.PAUSED)
-                        return
-                    }
+                        onPersist(SessionStatus.RETRYING)
 
-                    val delaySec = backoffSeconds(retryAttempt)
-                    progressMap[item.id] = progressMap[item.id]!!.copy(
-                        bytesTransferred = offset,
-                        bytesPerSecond = 0L,
-                        status = FileTransferStatus.RETRYING,
-                        stageLabel = "Retry ${retryAttempt}/$maxRetries",
-                        errorMessage = "Reconnecting in ${delaySec}s (${retryAttempt}/$maxRetries)..."
-                    )
-                    onPersist(SessionStatus.RETRYING)
-
-                    // Wait with instant wakeup if Wi-Fi/Hotspot reconnects via ConnectivityManager!
-                    val wokeEarly = waitBackoffWithReconnectWakeup(
-                        delaySeconds = delaySec,
-                        onTick = { secLeft ->
+                        // Wait with instant wakeup if Wi-Fi/Hotspot reconnects via ConnectivityManager!
+                        val wokeEarly = waitBackoffWithReconnectWakeup(
+                            delaySeconds = delaySec,
+                            fileId = item.id,
+                            onTick = { secLeft ->
+                                onEmit(
+                                    SessionStatus.RETRYING,
+                                    retryAttempt,
+                                    secLeft,
+                                    "Network interrupted — retrying in ${secLeft}s (attempt $retryAttempt/$maxRetries)",
+                                    true
+                                )
+                            }
+                        )
+                        if (wokeEarly) {
                             onEmit(
-                                SessionStatus.RETRYING,
-                                retryAttempt,
-                                secLeft,
-                                "Network interrupted — retrying in ${secLeft}s (attempt $retryAttempt/$maxRetries)",
+                                SessionStatus.ACTIVE,
+                                0,
+                                0,
+                                "Network reconnected — resuming immediately!",
                                 true
                             )
                         }
-                    )
-                    if (wokeEarly) {
-                        onEmit(
-                            SessionStatus.ACTIVE,
-                            0,
-                            0,
-                            "Network reconnected — resuming immediately!",
-                            true
+                    }
+
+                    is UploadAttemptResult.FatalFailure -> {
+                        progressMap[item.id] = progressMap[item.id]!!.copy(
+                            bytesPerSecond = 0L,
+                            status = FileTransferStatus.FAILED,
+                            stageLabel = "Failed",
+                            errorMessage = outcome.message
                         )
+                        fatalErrorRef.compareAndSet(null, outcome.message)
+                        return
                     }
                 }
-
-                is UploadAttemptResult.FatalFailure -> {
-                    progressMap[item.id] = progressMap[item.id]!!.copy(
-                        bytesPerSecond = 0L,
-                        status = FileTransferStatus.FAILED,
-                        stageLabel = "Failed",
-                        errorMessage = outcome.message
-                    )
-                    fatalErrorRef.compareAndSet(null, outcome.message)
-                    return
-                }
             }
+        } catch (_: FileCancelledException) {
+            fileSpeeds.remove(item.id)
+            progressMap[item.id] = progressMap[item.id]!!.copy(
+                bytesPerSecond = 0L,
+                status = FileTransferStatus.CANCELLED,
+                stageLabel = "Cancelled",
+                errorMessage = "Cancelled by user"
+            )
+            notifyRemoteCancelFile(target, scheme, negotiatedSessionId, item.id)
+            onPersist(SessionStatus.ACTIVE)
+            onEmit(SessionStatus.ACTIVE, 0, 0, "Cancelled ${item.fileName}", true)
         }
     }
 
@@ -607,6 +690,7 @@ class ResumableUploadClient(
      */
     private suspend fun waitBackoffWithReconnectWakeup(
         delaySeconds: Int,
+        fileId: String? = null,
         onTick: (Int) -> Unit
     ): Boolean {
         val reconnectFlow = reconnectEvents
@@ -615,7 +699,7 @@ class ResumableUploadClient(
             val steps = 6
             val stepMs = 1000L / steps
             repeat(steps) {
-                ensureNotStopped()
+                ensureNotStopped(fileId)
                 if (reconnectFlow != null) {
                     val woke = coroutineScope {
                         val timerJob = async {
@@ -673,6 +757,7 @@ class ResumableUploadClient(
 
     private sealed class UploadAttemptResult {
         data class Success(val verifiedSha256: Boolean) : UploadAttemptResult()
+        data object FileCancelled : UploadAttemptResult()
         data class OffsetConflict(val receivedBytes: Long) : UploadAttemptResult()
         data class RetryableFailure(val lastSentBytes: Long, val message: String) : UploadAttemptResult()
         data class FatalFailure(val message: String) : UploadAttemptResult()
@@ -706,6 +791,7 @@ class ResumableUploadClient(
                     while (true) {
                         if (pauseRequested.get()) throw PausedException()
                         if (cancelRequested.get()) throw CancelledException()
+                        if (cancelledFileIds.contains(item.id)) throw FileCancelledException(item.id)
                         val read = rawStream.read(buffer)
                         if (read <= 0) break
                         sink.write(buffer, 0, read)
@@ -748,6 +834,7 @@ class ResumableUploadClient(
 
         val call = client.newCall(request)
         activeCalls.add(call)
+        activeFileCalls[item.id] = call
         return try {
             call.execute().use { resp ->
                 val respBody = resp.body?.string().orEmpty()
@@ -755,6 +842,9 @@ class ResumableUploadClient(
                     resp.isSuccessful -> {
                         val verified = respBody.contains("\"verifiedSha256\":true")
                         UploadAttemptResult.Success(verifiedSha256 = verified)
+                    }
+                    resp.code == 410 -> {
+                        UploadAttemptResult.FileCancelled
                     }
                     resp.code == 409 -> {
                         val parsed = runCatching { offsetErrAdapter.fromJson(respBody) }.getOrNull()
@@ -779,12 +869,16 @@ class ResumableUploadClient(
             throw e
         } catch (e: CancelledException) {
             throw e
+        } catch (e: FileCancelledException) {
+            throw e
         } catch (e: Exception) {
             if (pauseRequested.get()) throw PausedException()
             if (cancelRequested.get()) throw CancelledException()
+            if (cancelledFileIds.contains(item.id)) throw FileCancelledException(item.id)
             if (!coroutineContext.isActive) throw CancellationException("Upload cancelled")
             UploadAttemptResult.RetryableFailure(latestSent, e.message ?: "Network interrupted")
         } finally {
+            activeFileCalls.remove(item.id, call)
             activeCalls.remove(call)
         }
     }
@@ -866,9 +960,28 @@ class ResumableUploadClient(
         }
     }
 
-    private suspend fun ensureNotStopped() {
+    private fun notifyRemoteCancelFile(
+        target: DiscoveredDevice,
+        scheme: String,
+        sessionId: String,
+        fileId: String
+    ) {
+        runCatching {
+            val req = Request.Builder()
+                .url(
+                    "$scheme://${target.ip}:${target.port}/api/localsend/v2/cancel-file" +
+                        "?sessionId=${urlEncode(sessionId)}&fileId=${urlEncode(fileId)}"
+                )
+                .post("".toRequestBody(null))
+                .build()
+            client.newCall(req).execute().close()
+        }
+    }
+
+    private suspend fun ensureNotStopped(fileId: String? = null) {
         if (pauseRequested.get()) throw PausedException()
         if (cancelRequested.get()) throw CancelledException()
+        if (fileId != null && cancelledFileIds.contains(fileId)) throw FileCancelledException(fileId)
         if (!coroutineContext.isActive) throw CancellationException()
     }
 
@@ -884,6 +997,7 @@ class ResumableUploadClient(
 
     private class PausedException : Exception()
     private class CancelledException : Exception()
+    private class FileCancelledException(val fileId: String) : Exception()
 
     companion object {
         private const val FAST_FULL_HASH_THRESHOLD_BYTES = 16L * 1024 * 1024 // 16 MB

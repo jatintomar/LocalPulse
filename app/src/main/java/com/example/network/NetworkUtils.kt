@@ -35,7 +35,8 @@ object NetworkUtils {
         val broadcastAddress: String?,
         val prefixLength: Int,
         val isHotspot: Boolean,
-        val priority: Int
+        val priority: Int,
+        val isUsbTether: Boolean = false
     )
 
     private val excludedPrefixes = listOf(
@@ -43,9 +44,8 @@ object NetworkUtils {
     )
 
     /**
-     * Enumerates active LAN and Android Mobile Hotspot IPv4 interfaces (Wi-Fi, SoftAP/Hotspot,
-     * USB tethering, Ethernet) while excluding cellular data & VPN interfaces so multicast,
-     * subnet broadcast, and HTTP subnet discovery always target the real local network.
+     * Enumerates active LAN, USB 3.2 Tethering (NCM/RNDIS), and Android Mobile Hotspot IPv4 interfaces
+     * while excluding cellular data & VPN interfaces. Wired USB 3.2 interfaces are prioritized first.
      */
     fun getActiveLanInterfaces(): List<LanInterfaceInfo> {
         val result = mutableListOf<LanInterfaceInfo>()
@@ -57,15 +57,19 @@ object NetworkUtils {
                 val name = iface.name.lowercase(Locale.US)
                 if (excludedPrefixes.any { name.startsWith(it) }) continue
 
+                val isUsbTether = name.startsWith("ncm") ||
+                    name.startsWith("usb") ||
+                    name.startsWith("rndis")
+
                 val isHotspot = name.startsWith("ap") ||
                     name.startsWith("swlan") ||
                     name.startsWith("softap") ||
                     name.startsWith("tether") ||
-                    name.startsWith("rndis") ||
                     name == "wlan1" ||
                     name == "wlan2"
 
                 val priority = when {
+                    isUsbTether -> -1
                     isHotspot -> 0
                     name.startsWith("wlan") || name.startsWith("wifi") -> 1
                     name.startsWith("eth") || name.startsWith("en") -> 2
@@ -87,7 +91,8 @@ object NetworkUtils {
                                 broadcastAddress = broadcast,
                                 prefixLength = prefix,
                                 isHotspot = isHotspot || isTypicalHotspotIp(ip),
-                                priority = if (isTypicalHotspotIp(ip)) 0 else priority
+                                priority = if (isUsbTether) -1 else if (isTypicalHotspotIp(ip)) 0 else priority,
+                                isUsbTether = isUsbTether
                             )
                         )
                     }

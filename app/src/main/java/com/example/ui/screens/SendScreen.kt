@@ -27,10 +27,12 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.PermMedia
 import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material.icons.rounded.AddLink
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Replay
@@ -90,7 +92,9 @@ fun SendScreen(
     onPauseSend: () -> Unit,
     onResumeSend: () -> Unit,
     onCancelSend: () -> Unit,
+    onCancelSendFile: (String) -> Unit = {},
     onDismissSend: () -> Unit,
+    onOpenRootTurbo: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var pinPromptDevice by remember { mutableStateOf<DiscoveredDevice?>(null) }
@@ -174,6 +178,70 @@ fun SendScreen(
                 }
             }
 
+            // Optional Root Turbo Clone & USB 3.2 / Wi-Fi 6 Guide shortcut
+            item {
+                Card(
+                    onClick = { onOpenRootTurbo(0) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("send_root_turbo_card"),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surface
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Bolt,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Root Turbo & Phone Clone",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "USB 3.2 / Wi-Fi 6 • Android/data, Apps & WhatsApp",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        TextButton(
+                            onClick = { onOpenRootTurbo(1) },
+                            modifier = Modifier.testTag("send_root_guide_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.MenuBook,
+                                contentDescription = "Open Guide",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Guide")
+                        }
+                    }
+                }
+            }
+
             // Selection Tray Summary
             if (isResolvingSelection || selectedItems.isNotEmpty()) {
                 item {
@@ -194,6 +262,7 @@ fun SendScreen(
                         onPause = onPauseSend,
                         onResume = onResumeSend,
                         onCancel = onCancelSend,
+                        onCancelFile = onCancelSendFile,
                         onDismiss = onDismissSend
                     )
                 }

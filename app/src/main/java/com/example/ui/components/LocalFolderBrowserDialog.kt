@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -60,6 +62,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.network.NetworkUtils
 import com.example.ui.theme.MonoMetricStyle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -71,17 +74,22 @@ private data class FolderEntryInfo(
     val directChildCount: Int
 )
 
+private data class FileEntryInfo(
+    val file: File,
+    val size: Long
+)
+
 private data class DirectoryListingState(
     val isLoading: Boolean = true,
     val subfolders: List<FolderEntryInfo> = emptyList(),
-    val directFileCount: Int = 0
+    val files: List<FileEntryInfo> = emptyList()
 )
 
 /**
- * In-app folder browser and one-tap "Complete Download Folder" selector.
+ * In-app multi-select folder & file browser + one-tap "Complete Download Folder" selector.
  * Solves Android 11+'s SAF OpenDocumentTree restriction ("Can't use this folder") on the root
  * Download directory by guiding the user to grant All Files Access and then letting them pick
- * the entire Download folder (or any other internal storage directory) with full subfolder paths.
+ * multiple folders and files at once (even across different directories) with full subfolder paths.
  */
 @Composable
 fun LocalFolderBrowserDialog(
@@ -90,7 +98,7 @@ fun LocalFolderBrowserDialog(
     initialHasAllFilesAccess: Boolean,
     onRefreshAccessCheck: () -> Boolean,
     onRequestAllFilesAccess: () -> Unit,
-    onSelectLocalFolder: (File) -> Unit,
+    onSelectLocalEntries: (List<File>) -> Unit,
     onUseSystemSafPicker: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -100,6 +108,7 @@ fun LocalFolderBrowserDialog(
         mutableStateOf(if (downloadsDir.exists()) downloadsDir else storageRootDir)
     }
     var listing by remember { mutableStateOf(DirectoryListingState()) }
+    var selectedEntries by remember { mutableStateOf<Map<String, File>>(emptyMap()) }
 
     // Automatically re-check All Files Access permission when returning from Android Settings
     DisposableEffect(lifecycleOwner) {
@@ -124,11 +133,16 @@ fun LocalFolderBrowserDialog(
                     val count = runCatching { dir.listFiles()?.size ?: 0 }.getOrDefault(0)
                     FolderEntryInfo(file = dir, directChildCount = count)
                 }
-            val filesCount = children.count { it.isFile && it.canRead() }
+            val files = children
+                .filter { it.isFile && it.canRead() }
+                .sortedBy { it.name.lowercase(Locale.US) }
+                .map { file ->
+                    FileEntryInfo(file = file, size = file.length().coerceAtLeast(0L))
+                }
             DirectoryListingState(
                 isLoading = false,
                 subfolders = folders,
-                directFileCount = filesCount
+                files = files
             )
         }
         listing = result
@@ -151,7 +165,7 @@ fun LocalFolderBrowserDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 // Header
                 Row(
@@ -171,16 +185,16 @@ fun LocalFolderBrowserDialog(
                         )
                         Column {
                             Text(
-                                text = "Select Folder to Send",
+                                text = "Select Folders & Files",
                                 style = MaterialTheme.typography.titleLarge,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = if (hasAccess) {
-                                    "Includes all nested subfolders"
+                                    "Check multiple folders/files or tap a folder to open"
                                 } else {
-                                    "Send complete Download or any folder"
+                                    "Send complete Download or any folders & files"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -210,8 +224,24 @@ fun LocalFolderBrowserDialog(
                         storageRootDir = storageRootDir,
                         currentDir = currentDir,
                         listing = listing,
+                        selectedEntries = selectedEntries,
+                        onToggleEntry = { file ->
+                            val key = file.absolutePath
+                            selectedEntries = if (selectedEntries.containsKey(key)) {
+                                selectedEntries - key
+                            } else {
+                                selectedEntries + (key to file)
+                            }
+                        },
+                        onSelectAllInCurrentDir = {
+                            val additions = LinkedHashMap<String, File>(selectedEntries)
+                            listing.subfolders.forEach { additions[it.file.absolutePath] = it.file }
+                            listing.files.forEach { additions[it.file.absolutePath] = it.file }
+                            selectedEntries = additions
+                        },
+                        onClearSelected = { selectedEntries = emptyMap() },
                         onNavigateTo = { currentDir = it },
-                        onSelectLocalFolder = onSelectLocalFolder,
+                        onSelectLocalEntries = onSelectLocalEntries,
                         onUseSystemSafPicker = onUseSystemSafPicker
                     )
                 }
@@ -261,7 +291,7 @@ private fun AllFilesAccessPromptContent(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
-                text = "Allow \"All files access\" for LocalPulse once to select and send your entire Download folder (with all subfolders intact) or browse any storage folder directly.",
+                text = "Allow \"All files access\" for LocalPulse once to select and send your entire Download folder or multi-select any folders and files directly.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface
             )
@@ -318,13 +348,17 @@ private fun LocalDirectoryBrowserContent(
     storageRootDir: File,
     currentDir: File,
     listing: DirectoryListingState,
+    selectedEntries: Map<String, File>,
+    onToggleEntry: (File) -> Unit,
+    onSelectAllInCurrentDir: () -> Unit,
+    onClearSelected: () -> Unit,
     onNavigateTo: (File) -> Unit,
-    onSelectLocalFolder: (File) -> Unit,
+    onSelectLocalEntries: (List<File>) -> Unit,
     onUseSystemSafPicker: () -> Unit
 ) {
     // One-tap shortcut card to send the entire Download folder immediately
     Card(
-        onClick = { onSelectLocalFolder(downloadsDir) },
+        onClick = { onSelectLocalEntries(listOf(downloadsDir)) },
         modifier = Modifier
             .fillMaxWidth()
             .testTag("send_complete_download_folder_button"),
@@ -336,21 +370,21 @@ private fun LocalDirectoryBrowserContent(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(40.dp)
+                modifier = Modifier.size(38.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = Icons.Rounded.Download,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
@@ -410,7 +444,7 @@ private fun LocalDirectoryBrowserContent(
         )
     }
 
-    // Current path breadcrumb + Up button
+    // Current path breadcrumb + Up button + Select All / Clear
     val canGoUp = currentDir.absolutePath != storageRootDir.absolutePath &&
         currentDir.parentFile != null &&
         currentDir.absolutePath.startsWith(storageRootDir.absolutePath)
@@ -463,23 +497,40 @@ private fun LocalDirectoryBrowserContent(
                 )
                 if (!listing.isLoading) {
                     Text(
-                        text = "${listing.subfolders.size} folder(s) • ${listing.directFileCount} direct file(s)",
+                        text = "${listing.subfolders.size} folder(s) • ${listing.files.size} file(s)" +
+                            if (selectedEntries.isNotEmpty()) " • ${selectedEntries.size} checked" else "",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (selectedEntries.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+            if (!listing.isLoading && (listing.subfolders.isNotEmpty() || listing.files.isNotEmpty())) {
+                TextButton(
+                    onClick = onSelectAllInCurrentDir,
+                    modifier = Modifier.testTag("select_all_in_folder_button")
+                ) {
+                    Text("All", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            if (selectedEntries.isNotEmpty()) {
+                TextButton(
+                    onClick = onClearSelected,
+                    modifier = Modifier.testTag("clear_checked_entries_button")
+                ) {
+                    Text("Clear", style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
     }
 
-    // Subfolder list
+    // Combined Subfolder + File multi-select list
     Surface(
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         color = MaterialTheme.colorScheme.surface,
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 160.dp, max = 270.dp)
+            .heightIn(min = 160.dp, max = 280.dp)
     ) {
         when {
             listing.isLoading -> {
@@ -493,7 +544,7 @@ private fun LocalDirectoryBrowserContent(
                 }
             }
 
-            listing.subfolders.isEmpty() -> {
+            listing.subfolders.isEmpty() && listing.files.isEmpty() -> {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -507,11 +558,7 @@ private fun LocalDirectoryBrowserContent(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = if (listing.directFileCount > 0) {
-                            "No subfolders here (${listing.directFileCount} files ready to send)"
-                        } else {
-                            "No subfolders in this directory"
-                        },
+                        text = "This directory is empty",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -520,21 +567,32 @@ private fun LocalDirectoryBrowserContent(
 
             else -> {
                 LazyColumn(modifier = Modifier.fillMaxWidth()) {
-                    items(listing.subfolders, key = { it.file.absolutePath }) { entry ->
+                    items(listing.subfolders, key = { "dir_${it.file.absolutePath}" }) { entry ->
+                        val isChecked = selectedEntries.containsKey(entry.file.absolutePath)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 52.dp)
+                                .background(
+                                    if (isChecked) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+                                    else MaterialTheme.colorScheme.surface
+                                )
                                 .clickable { onNavigateTo(entry.file) }
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                .padding(start = 6.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
+                            Checkbox(
+                                checked = isChecked,
+                                onCheckedChange = { onToggleEntry(entry.file) },
+                                modifier = Modifier.testTag("select_folder_checkbox")
+                            )
                             Icon(
                                 imageVector = Icons.Rounded.Folder,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
                             )
+                            Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = entry.file.name,
@@ -544,7 +602,7 @@ private fun LocalDirectoryBrowserContent(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "${entry.directChildCount} item(s)",
+                                    text = "${entry.directChildCount} item(s) • Tap to open",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -555,7 +613,50 @@ private fun LocalDirectoryBrowserContent(
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    }
+
+                    items(listing.files, key = { "file_${it.file.absolutePath}" }) { fileEntry ->
+                        val isChecked = selectedEntries.containsKey(fileEntry.file.absolutePath)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .background(
+                                    if (isChecked) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+                                    else MaterialTheme.colorScheme.surface
+                                )
+                                .clickable { onToggleEntry(fileEntry.file) }
+                                .padding(start = 6.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = isChecked,
+                                onCheckedChange = { onToggleEntry(fileEntry.file) },
+                                modifier = Modifier.testTag("select_file_checkbox")
+                            )
+                            Icon(
+                                imageVector = iconForMimeType("", fileEntry.file.name),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = fileEntry.file.name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = NetworkUtils.formatBytes(fileEntry.size),
+                                    style = MonoMetricStyle,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                     }
                 }
             }
@@ -581,24 +682,42 @@ private fun LocalDirectoryBrowserContent(
             Text("System Picker")
         }
 
-        Button(
-            onClick = { onSelectLocalFolder(currentDir) },
-            modifier = Modifier
-                .heightIn(min = 48.dp)
-                .testTag("select_current_local_folder_button"),
-            shape = RoundedCornerShape(14.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.CheckCircle,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = "Select \"$targetLabel\"",
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+        if (selectedEntries.isNotEmpty()) {
+            Button(
+                onClick = { onSelectLocalEntries(selectedEntries.values.toList()) },
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("add_selected_entries_button"),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Add Selected (${selectedEntries.size})")
+            }
+        } else {
+            Button(
+                onClick = { onSelectLocalEntries(listOf(currentDir)) },
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("select_current_local_folder_button"),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Select \"$targetLabel\"",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }

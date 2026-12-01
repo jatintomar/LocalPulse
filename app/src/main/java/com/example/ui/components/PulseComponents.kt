@@ -259,6 +259,7 @@ fun ActiveTransferCard(
     onPause: (() -> Unit)? = null,
     onResume: (() -> Unit)? = null,
     onCancel: () -> Unit,
+    onCancelFile: ((String) -> Unit)? = null,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -531,7 +532,14 @@ fun ActiveTransferCard(
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     visibleInlineFiles.forEach { file ->
-                        FileProgressRow(file = file)
+                        FileProgressRow(
+                            file = file,
+                            onCancel = if (!isFinished && onCancelFile != null) {
+                                { onCancelFile(file.fileId) }
+                            } else {
+                                null
+                            }
+                        )
                     }
                 }
             } else if (isFinished) {
@@ -540,9 +548,13 @@ fun ActiveTransferCard(
                     color = accentColor.copy(alpha = 0.08f),
                     modifier = Modifier.fillMaxWidth()
                 ) {
+                    val extras = buildList {
+                        if (session.skippedCount > 0) add("${session.skippedCount} already on device")
+                        if (session.cancelledCount > 0) add("${session.cancelledCount} cancelled")
+                    }
+                    val suffix = if (extras.isNotEmpty()) " (${extras.joinToString(", ")})" else ""
                     Text(
-                        text = "${session.completedCount} of ${session.files.size} file(s) completed" +
-                            if (session.skippedCount > 0) " (${session.skippedCount} already on device)" else "",
+                        text = "${session.completedCount} of ${session.files.size} file(s) completed$suffix",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
@@ -622,6 +634,7 @@ fun ActiveTransferCard(
     if (showAllFilesDialog) {
         AllTransferFilesDialog(
             session = session,
+            onCancelFile = if (!isFinished) onCancelFile else null,
             onDismiss = { showAllFilesDialog = false }
         )
     }
@@ -638,6 +651,7 @@ private enum class AllFilesFilter(val label: String) {
 @Composable
 private fun AllTransferFilesDialog(
     session: ActiveTransferSession,
+    onCancelFile: ((String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     var selectedFilter by remember { mutableStateOf(AllFilesFilter.ALL) }
@@ -652,7 +666,9 @@ private fun AllTransferFilesDialog(
     }
     val queuedCount = session.files.count { it.status == FileTransferStatus.QUEUED }
     val doneCount = session.files.count {
-        it.status == FileTransferStatus.COMPLETED || it.status == FileTransferStatus.SKIPPED_COMPLETED
+        it.status == FileTransferStatus.COMPLETED ||
+            it.status == FileTransferStatus.SKIPPED_COMPLETED ||
+            it.status == FileTransferStatus.CANCELLED
     }
 
     val filteredFiles = remember(session.files, selectedFilter) {
@@ -668,7 +684,9 @@ private fun AllTransferFilesDialog(
             }
             AllFilesFilter.QUEUED -> session.files.filter { it.status == FileTransferStatus.QUEUED }
             AllFilesFilter.DONE -> session.files.filter {
-                it.status == FileTransferStatus.COMPLETED || it.status == FileTransferStatus.SKIPPED_COMPLETED
+                it.status == FileTransferStatus.COMPLETED ||
+                    it.status == FileTransferStatus.SKIPPED_COMPLETED ||
+                    it.status == FileTransferStatus.CANCELLED
             }
         }
         base.sortedBy { fileSortPriority(it.status) }
@@ -730,7 +748,10 @@ private fun AllTransferFilesDialog(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(filteredFiles, key = { it.fileId }) { file ->
-                            FileProgressRow(file = file)
+                            FileProgressRow(
+                                file = file,
+                                onCancel = onCancelFile?.let { cb -> { cb(file.fileId) } }
+                            )
                         }
                     }
                 }
@@ -748,7 +769,10 @@ private fun AllTransferFilesDialog(
 }
 
 @Composable
-private fun FileProgressRow(file: FileProgressItem) {
+private fun FileProgressRow(
+    file: FileProgressItem,
+    onCancel: (() -> Unit)? = null
+) {
     val pulseColors = LocalPulseColors.current
     val frac = if (file.size > 0L) {
         (file.bytesTransferred.toDouble() / file.size.toDouble()).toFloat().coerceIn(0f, 1f)
@@ -823,75 +847,109 @@ private fun FileProgressRow(file: FileProgressItem) {
 
             Spacer(modifier = Modifier.width(8.dp))
 
-            when (file.status) {
-                FileTransferStatus.COMPLETED -> {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        if (file.verifiedSha256) {
-                            Text(
-                                text = "Verified",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = pulseColors.verified
+            val canCancel = onCancel != null && (
+                file.status == FileTransferStatus.TRANSFERRING ||
+                    file.status == FileTransferStatus.QUEUED ||
+                    file.status == FileTransferStatus.HASHING ||
+                    file.status == FileTransferStatus.RETRYING ||
+                    file.status == FileTransferStatus.PAUSED
+                )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                when (file.status) {
+                    FileTransferStatus.COMPLETED -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (file.verifiedSha256) {
+                                Text(
+                                    text = "Verified",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = pulseColors.verified
+                                )
+                            }
+                            Icon(
+                                imageVector = if (file.verifiedSha256) Icons.Rounded.VerifiedUser else Icons.Rounded.CheckCircle,
+                                contentDescription = if (file.verifiedSha256) "SHA-256 Verified" else "Completed",
+                                tint = pulseColors.verified,
+                                modifier = Modifier.size(18.dp)
                             )
                         }
-                        Icon(
-                            imageVector = if (file.verifiedSha256) Icons.Rounded.VerifiedUser else Icons.Rounded.CheckCircle,
-                            contentDescription = if (file.verifiedSha256) "SHA-256 Verified" else "Completed",
-                            tint = pulseColors.verified,
-                            modifier = Modifier.size(18.dp)
+                    }
+                    FileTransferStatus.SKIPPED_COMPLETED -> {
+                        StatusPill(
+                            text = "Skipped",
+                            containerColor = pulseColors.verifiedContainer,
+                            contentColor = pulseColors.verified
+                        )
+                    }
+                    FileTransferStatus.FINALIZING -> {
+                        StatusPill(
+                            text = file.stageLabel ?: "Saving",
+                            containerColor = pulseColors.verifiedContainer,
+                            contentColor = pulseColors.verified
+                        )
+                    }
+                    FileTransferStatus.PAUSED, FileTransferStatus.RETRYING -> {
+                        StatusPill(
+                            text = file.stageLabel ?: if (file.status == FileTransferStatus.RETRYING) "Retry" else "Paused",
+                            containerColor = pulseColors.checkpointContainer,
+                            contentColor = pulseColors.checkpoint
+                        )
+                    }
+                    FileTransferStatus.FAILED -> {
+                        StatusPill(
+                            text = "Failed",
+                            containerColor = pulseColors.dangerContainer,
+                            contentColor = pulseColors.danger
+                        )
+                    }
+                    FileTransferStatus.CANCELLED -> {
+                        StatusPill(
+                            text = "Cancelled",
+                            containerColor = pulseColors.dangerContainer,
+                            contentColor = pulseColors.danger
+                        )
+                    }
+                    FileTransferStatus.TRANSFERRING -> {
+                        Text(
+                            text = "${(frac * 100).toInt()}%",
+                            style = MonoHeaderStyle,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    FileTransferStatus.HASHING -> {
+                        Text(
+                            text = "Hashing",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    else -> {
+                        Text(
+                            text = "${(frac * 100).toInt()}%",
+                            style = MonoMetricStyle,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
-                FileTransferStatus.SKIPPED_COMPLETED -> {
-                    StatusPill(
-                        text = "Skipped",
-                        containerColor = pulseColors.verifiedContainer,
-                        contentColor = pulseColors.verified
-                    )
-                }
-                FileTransferStatus.FINALIZING -> {
-                    StatusPill(
-                        text = file.stageLabel ?: "Saving",
-                        containerColor = pulseColors.verifiedContainer,
-                        contentColor = pulseColors.verified
-                    )
-                }
-                FileTransferStatus.PAUSED, FileTransferStatus.RETRYING -> {
-                    StatusPill(
-                        text = file.stageLabel ?: if (file.status == FileTransferStatus.RETRYING) "Retry" else "Paused",
-                        containerColor = pulseColors.checkpointContainer,
-                        contentColor = pulseColors.checkpoint
-                    )
-                }
-                FileTransferStatus.FAILED -> {
-                    StatusPill(
-                        text = "Failed",
-                        containerColor = pulseColors.dangerContainer,
-                        contentColor = pulseColors.danger
-                    )
-                }
-                FileTransferStatus.TRANSFERRING -> {
-                    Text(
-                        text = "${(frac * 100).toInt()}%",
-                        style = MonoHeaderStyle,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-                FileTransferStatus.HASHING -> {
-                    Text(
-                        text = "Hashing",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-                else -> {
-                    Text(
-                        text = "${(frac * 100).toInt()}%",
-                        style = MonoMetricStyle,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+
+                if (canCancel) {
+                    IconButton(
+                        onClick = { onCancel?.invoke() },
+                        modifier = Modifier.testTag("cancel_single_file_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Cancel ${file.fileName}",
+                            tint = pulseColors.danger,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
         }

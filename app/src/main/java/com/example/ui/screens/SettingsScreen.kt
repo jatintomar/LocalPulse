@@ -18,8 +18,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -64,6 +66,8 @@ fun SettingsScreen(
     onUpdateAutoRetry: (Boolean) -> Unit,
     onUpdateHttpsEnabled: (Boolean) -> Unit,
     onUpdateMaxParallelStreams: (Int) -> Unit,
+    onUpdateRootTurboEnabled: (Boolean) -> Unit,
+    onOpenRootTurbo: (Int) -> Unit,
     onUpdateThemeMode: (ThemeMode) -> Unit,
     onClearAllPartials: () -> Unit,
     modifier: Modifier = Modifier
@@ -242,6 +246,47 @@ fun SettingsScreen(
                         onCheckedChange = onUpdateAutoRetry,
                         testTag = "settings_autoretry_switch"
                     )
+                }
+            }
+
+            // Optional Root Turbo & Phone-to-Tablet Clone
+            item {
+                SettingsSectionCard(title = "Root Turbo & Full Phone Clone (Optional)") {
+                    SettingsToggleRow(
+                        title = "4 MB Root Turbo Socket Buffers",
+                        subtitle = "Scales HTTP/HTTPS & raw-TCP socket buffers to 4 MB for USB 3.2 Gen 1 and Wi-Fi 6 transfers",
+                        checked = settings.rootTurboEnabled,
+                        onCheckedChange = onUpdateRootTurboEnabled,
+                        testTag = "settings_root_turbo_switch"
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "Rooted devices can bypass Android's FUSE storage layer, tune 16 MB Linux TCP/BBR windows, and stream internal storage, Android/data, user apps, and WhatsApp backups over USB 3.2 or Wi-Fi 6.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = { onOpenRootTurbo(0) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_open_root_turbo_button")
+                    ) {
+                        Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Open Root Turbo & Phone Clone")
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { onOpenRootTurbo(1) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_open_root_guide_button")
+                    ) {
+                        Icon(Icons.Rounded.MenuBook, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("USB 3.2 & Wi-Fi 6 Speed Guide")
+                    }
                 }
             }
 

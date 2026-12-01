@@ -189,6 +189,24 @@ data class PersistedStoreEnvelope(
     val history: List<CompletedTransferRecord> = emptyList()
 )
 
+@JsonClass(generateAdapter = true)
+data class CompletedManifestEntry(
+    val fileName: String,
+    val relativePath: String? = null,
+    val size: Long,
+    val lastModified: Long? = null,
+    val quickHash: String? = null,
+    val sha256: String? = null,
+    val verifiedSha256: Boolean = false,
+    val savedLocation: String? = null,
+    val completedAtEpochMs: Long
+)
+
+@JsonClass(generateAdapter = true)
+data class CompletedManifestStore(
+    val entries: List<CompletedManifestEntry> = emptyList()
+)
+
 // In-memory UI models
 
 data class DiscoveredDevice(
@@ -246,24 +264,31 @@ data class ActiveTransferSession(
     val statusBanner: String? = null,
     val startedAtMs: Long = System.currentTimeMillis()
 ) {
-    val totalBytes: Long get() = files.sumOf { it.size.coerceAtLeast(0L) }
-    val transferredBytes: Long get() = files.sumOf {
+    private val nonCancelledFiles: List<FileProgressItem>
+        get() {
+            val active = files.filter { it.status != FileTransferStatus.CANCELLED }
+            return active.ifEmpty { files }
+        }
+
+    val totalBytes: Long get() = nonCancelledFiles.sumOf { it.size.coerceAtLeast(0L) }
+    val transferredBytes: Long get() = nonCancelledFiles.sumOf {
         when (it.status) {
             FileTransferStatus.COMPLETED, FileTransferStatus.SKIPPED_COMPLETED -> it.size
             else -> it.bytesTransferred.coerceAtMost(it.size)
         }
     }
     val progressFraction: Float get() = if (totalBytes <= 0L) {
-        val done = files.count {
+        val done = nonCancelledFiles.count {
             it.status == FileTransferStatus.COMPLETED || it.status == FileTransferStatus.SKIPPED_COMPLETED
         }
-        if (files.isEmpty()) 0f else done.toFloat() / files.size.toFloat()
+        if (nonCancelledFiles.isEmpty()) 0f else done.toFloat() / nonCancelledFiles.size.toFloat()
     } else {
         (transferredBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
     }
     val completedCount: Int get() = files.count {
         it.status == FileTransferStatus.COMPLETED || it.status == FileTransferStatus.SKIPPED_COMPLETED
     }
+    val cancelledCount: Int get() = files.count { it.status == FileTransferStatus.CANCELLED }
     val activeStreamCount: Int get() = files.count {
         it.status == FileTransferStatus.TRANSFERRING
     }
@@ -302,5 +327,6 @@ data class AppSettings(
     val autoRetryBackoff: Boolean = true,
     val httpsEnabled: Boolean = false,
     val maxParallelStreams: Int = 3,
+    val rootTurboEnabled: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM
 )

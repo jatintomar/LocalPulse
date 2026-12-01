@@ -25,17 +25,24 @@ import com.example.network.LocalSendServer
 import com.example.network.NetworkReconnectMonitor
 import com.example.network.NetworkUtils
 import com.example.network.ResumableUploadClient
+import com.example.network.TlsCertManager
+import com.example.root.InstalledAppItem
+import com.example.root.RootCloneOptions
+import com.example.root.RootEnvironmentStatus
+import com.example.root.RootTurboManager
+import com.example.root.RootTurboStreamEngine
+import com.example.root.RootTurboTransferState
 import com.example.service.TransferForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -46,6 +53,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private val storage = PartialStorageManager(appContext)
     private val fileResolver = FileResolver(appContext)
     private val reconnectMonitor = NetworkReconnectMonitor(appContext)
+    private val rootTurboManager = RootTurboManager(appContext)
+    private val rootTurboEngine = RootTurboStreamEngine(appContext, viewModelScope, rootTurboManager)
 
     private val uploadClient = ResumableUploadClient(
         context = appContext,
@@ -81,14 +90,32 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private val _history = MutableStateFlow<List<CompletedTransferRecord>>(emptyList())
     val history: StateFlow<List<CompletedTransferRecord>> = _history.asStateFlow()
 
-    private val _snackbarMessage = MutableSharedFlow<String>(extraBufferCapacity = 8)
-    val snackbarMessage: SharedFlow<String> = _snackbarMessage.asSharedFlow()
+    private val _snackbarMessage = Channel<String>(Channel.BUFFERED)
+    val snackbarMessage: Flow<String> = _snackbarMessage.receiveAsFlow()
 
-    private val _navigateToSendTab = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
-    val navigateToSendTab: SharedFlow<Unit> = _navigateToSendTab.asSharedFlow()
+    private val _navigateToSendTab = MutableStateFlow(false)
+    val navigateToSendTab: StateFlow<Boolean> = _navigateToSendTab.asStateFlow()
+
+    fun consumeNavigateToSendTab() {
+        _navigateToSendTab.value = false
+    }
 
     private val _isResolvingSelection = MutableStateFlow(false)
     val isResolvingSelection: StateFlow<Boolean> = _isResolvingSelection.asStateFlow()
+
+    private val _rootStatus = MutableStateFlow(RootEnvironmentStatus())
+    val rootStatus: StateFlow<RootEnvironmentStatus> = _rootStatus.asStateFlow()
+
+    private val _isCheckingRoot = MutableStateFlow(false)
+    val isCheckingRoot: StateFlow<Boolean> = _isCheckingRoot.asStateFlow()
+
+    private val _installedApps = MutableStateFlow<List<InstalledAppItem>>(emptyList())
+    val installedApps: StateFlow<List<InstalledAppItem>> = _installedApps.asStateFlow()
+
+    private val _isLoadingInstalledApps = MutableStateFlow(false)
+    val isLoadingInstalledApps: StateFlow<Boolean> = _isLoadingInstalledApps.asStateFlow()
+
+    val rootTurboTransferState: StateFlow<RootTurboTransferState> = rootTurboEngine.state
 
     private val discoveryManager = LanDiscoveryManager(
         context = appContext,
@@ -170,6 +197,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             val initial = settingsStore.ensureInitialized()
             _settings.value = initial
+            TlsCertManager.rootTurboEnabled = initial.rootTurboEnabled
             refreshNetworkInterfaces()
             refreshPersistedState()
             lastBoundPort = initial.port
@@ -181,6 +209,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 val portChanged = lastBoundPort != -1 && updated.port != lastBoundPort
                 val tlsChanged = lastHttpsMode != null && updated.httpsEnabled != lastHttpsMode
                 _settings.value = updated
+                TlsCertManager.rootTurboEnabled = updated.rootTurboEnabled
                 if ((portChanged || tlsChanged) && server.isRunning.value) {
                     lastBoundPort = updated.port
                     lastHttpsMode = updated.httpsEnabled
@@ -286,19 +315,24 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         val cleanText = sharedText?.trim().takeIf { !it.isNullOrBlank() }
         if (!hasUris && cleanText == null) return
 
+        _navigateToSendTab.value = true
         viewModelScope.launch(Dispatchers.IO) {
             _isResolvingSelection.value = true
             val items = mutableListOf<SelectedTransferItem>()
             if (hasUris) {
-                items.addAll(uris.mapNotNull { fileResolver.resolveSingleUri(it) })
+                uris.forEach { uri ->
+                    items.addAll(fileResolver.resolveSharedUri(uri, maxFiles = 10_000))
+                }
             }
-            if (!hasUris && cleanText != null) {
+            if (items.isEmpty() && cleanText != null) {
                 items.add(fileResolver.createTextItem(cleanText))
             }
             if (items.isNotEmpty()) {
                 appendSelection(items)
-                _navigateToSendTab.tryEmit(Unit)
-                emitMessage("Added ${items.size} shared item(s) — pick a nearby device to send")
+                _navigateToSendTab.value = true
+                emitMessage("Added ${items.size} shared file(s) — pick a nearby device to send")
+            } else {
+                emitMessage("Could not read shared item(s) — check file permissions or use Send picker")
             }
             _isResolvingSelection.value = false
         }
@@ -310,8 +344,12 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         if (uris.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             _isResolvingSelection.value = true
-            val resolved = uris.mapNotNull { fileResolver.resolveSingleUri(it) }
-            appendSelection(resolved)
+            val resolved = uris.flatMap { fileResolver.resolveSharedUri(it) }
+            if (resolved.isNotEmpty()) {
+                appendSelection(resolved)
+            } else {
+                emitMessage("Could not read selected file(s)")
+            }
             _isResolvingSelection.value = false
         }
     }
@@ -338,15 +376,24 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     fun getStorageRootDirectory(): File = fileResolver.getStorageRootDirectory()
 
     fun addLocalFolder(directory: File) {
+        addLocalEntries(listOf(directory))
+    }
+
+    fun addLocalEntries(entries: List<File>) {
+        if (entries.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             _isResolvingSelection.value = true
-            val items = fileResolver.resolveLocalDirectory(directory, maxFiles = 10_000)
-            val displayName = directory.name.ifBlank { "Folder" }
+            val items = fileResolver.resolveLocalEntries(entries, maxFiles = 10_000)
             if (items.isEmpty()) {
-                emitMessage("Folder \"$displayName\" is empty or unreadable")
+                emitMessage("Selected folder(s)/file(s) are empty or unreadable")
             } else {
                 appendSelection(items)
-                emitMessage("Added ${items.size} file(s) from \"$displayName\"")
+                val label = if (entries.size == 1) {
+                    entries.first().name.ifBlank { "Selection" }
+                } else {
+                    "${entries.size} selected item(s)"
+                }
+                emitMessage("Added ${items.size} file(s) from $label")
             }
             _isResolvingSelection.value = false
         }
@@ -490,6 +537,10 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         syncForegroundService()
     }
 
+    fun cancelSingleSendFile(fileId: String) {
+        uploadClient.cancelFile(fileId)
+    }
+
     fun dismissSendSessionCard() {
         val status = _activeSendSession.value?.status
         if (status == SessionStatus.COMPLETED ||
@@ -514,6 +565,11 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     fun cancelActiveReceive(sessionId: String) {
         server.cancelActiveReceive(sessionId)
+        syncForegroundService()
+    }
+
+    fun cancelSingleReceiveFile(sessionId: String, fileId: String) {
+        server.cancelSingleReceiveFile(sessionId, fileId)
         syncForegroundService()
     }
 
@@ -660,6 +716,95 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         emitMessage("Parallel streams set to $clamped")
     }
 
+    fun updateRootTurboEnabled(enabled: Boolean) = viewModelScope.launch {
+        settingsStore.updateRootTurboEnabled(enabled)
+        TlsCertManager.rootTurboEnabled = enabled
+        if (enabled) {
+            refreshRootDiagnostics()
+            emitMessage("Root Turbo 4 MB socket buffers enabled")
+        } else {
+            emitMessage("Standard 1 MB socket buffers active")
+        }
+    }
+
+    fun refreshRootDiagnostics() {
+        viewModelScope.launch {
+            _isCheckingRoot.value = true
+            _localIps.value = NetworkUtils.getLocalIpv4Addresses()
+            _rootStatus.value = rootTurboManager.inspectEnvironment()
+            _isCheckingRoot.value = false
+        }
+    }
+
+    fun toggleUsbTethering(enable: Boolean) {
+        viewModelScope.launch {
+            _isCheckingRoot.value = true
+            val (ok, msg) = rootTurboManager.setUsbTetheringEnabled(enable)
+            _localIps.value = NetworkUtils.getLocalIpv4Addresses()
+            if (ok) {
+                discoveryManager.triggerImmediateScan()
+            }
+            _rootStatus.value = rootTurboManager.inspectEnvironment()
+            _isCheckingRoot.value = false
+            emitMessage(msg)
+        }
+    }
+
+    fun applyKernelTurbo() {
+        viewModelScope.launch {
+            _isCheckingRoot.value = true
+            val (ok, msg) = rootTurboManager.applyKernelTurbo()
+            if (ok) {
+                settingsStore.updateRootTurboEnabled(true)
+                TlsCertManager.rootTurboEnabled = true
+            }
+            _localIps.value = NetworkUtils.getLocalIpv4Addresses()
+            _rootStatus.value = rootTurboManager.inspectEnvironment()
+            _isCheckingRoot.value = false
+            emitMessage(msg)
+        }
+    }
+
+    fun toggleRootReceiver() {
+        if (rootTurboEngine.state.value.isReceiverArmed) {
+            rootTurboEngine.stopReceiver()
+            emitMessage("Root Turbo receiver stopped")
+        } else {
+            rootTurboEngine.startReceiver()
+            emitMessage("Root Turbo receiver armed on TCP port ${RootTurboStreamEngine.ROOT_TURBO_PORT}")
+        }
+    }
+
+    fun loadInstalledApps() {
+        viewModelScope.launch {
+            _isLoadingInstalledApps.value = true
+            _installedApps.value = rootTurboManager.listInstalledUserApps()
+            _isLoadingInstalledApps.value = false
+        }
+    }
+
+    fun startRootCloneSend(targetIp: String, options: RootCloneOptions) {
+        val cleanIp = targetIp.trim()
+        if (cleanIp.isEmpty()) {
+            emitMessage("Enter the target tablet IP (USB 3.2 or Wi-Fi 6)")
+            return
+        }
+        if (!options.hasAnythingSelected) {
+            emitMessage("Select at least one data category or app to clone")
+            return
+        }
+        rootTurboEngine.startCloneSend(
+            targetIp = cleanIp,
+            senderAlias = _settings.value.alias,
+            options = options
+        )
+    }
+
+    fun cancelRootTurboTransfer() {
+        rootTurboEngine.cancelActiveTransfer()
+        emitMessage("Root Turbo transfer cancelled")
+    }
+
     fun updateThemeMode(mode: ThemeMode) = viewModelScope.launch {
         settingsStore.updateThemeMode(mode)
     }
@@ -719,10 +864,11 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun emitMessage(message: String) {
-        _snackbarMessage.tryEmit(message)
+        _snackbarMessage.trySend(message)
     }
 
     override fun onCleared() {
+        rootTurboEngine.stopReceiver()
         reconnectMonitor.stop()
         TransferForegroundService.onPauseRequested = null
         TransferForegroundService.onCancelRequested = null
