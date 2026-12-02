@@ -351,15 +351,28 @@ class LanDiscoveryManager(
                 val selfIps = interfaces.map { it.ipAddress }.toSet()
                 val candidateIps = LinkedHashSet<String>()
 
-                // Phase A: Prioritize Hotspot / Router gateways (.1) across every active interface
-                for (iface in interfaces) {
-                    val prefix = ipv4Prefix24(iface.ipAddress) ?: continue
-                    val gw = "$prefix.1"
-                    if (!selfIps.contains(gw)) candidateIps.add(gw)
+                // Phase A0: Read kernel ARP neighbor table (/proc/net/arp) for instant USB Tethering / Hotspot peer IP hits
+                runCatching {
+                    java.io.File("/proc/net/arp").forEachLine { line ->
+                        val ip = line.trim().substringBefore(' ').trim()
+                        if (ip.count { it == '.' } == 3 && !selfIps.contains(ip) && ip != "0.0.0.0") {
+                            candidateIps.add(ip)
+                        }
+                    }
                 }
 
-                // Phase B: Add remaining hosts on up to 2 highest-priority LAN/Hotspot /24 subnets
-                for (iface in interfaces.take(2)) {
+                // Phase A1: Prioritize Hotspot / Router gateways (.1) and Android USB Tethering DHCP hosts (.129, .2, .10, .100, .42)
+                val fastOffsets = intArrayOf(1, 129, 2, 10, 100, 42, 128, 130)
+                for (iface in interfaces) {
+                    val prefix = ipv4Prefix24(iface.ipAddress) ?: continue
+                    for (host in fastOffsets) {
+                        val candidate = "$prefix.$host"
+                        if (!selfIps.contains(candidate)) candidateIps.add(candidate)
+                    }
+                }
+
+                // Phase B: Add remaining hosts on up to 3 highest-priority USB/Hotspot/LAN /24 subnets
+                for (iface in interfaces.take(3)) {
                     val prefix = ipv4Prefix24(iface.ipAddress) ?: continue
                     for (host in 2..254) {
                         val ip = "$prefix.$host"

@@ -59,7 +59,12 @@ object NetworkUtils {
 
                 val isUsbTether = name.startsWith("ncm") ||
                     name.startsWith("usb") ||
-                    name.startsWith("rndis")
+                    name.startsWith("rndis") ||
+                    name.startsWith("ecm") ||
+                    name.startsWith("eem") ||
+                    name.startsWith("eth") ||
+                    name.startsWith("enx") ||
+                    name.startsWith("bnep")
 
                 val isHotspot = name.startsWith("ap") ||
                     name.startsWith("swlan") ||
@@ -72,7 +77,7 @@ object NetworkUtils {
                     isUsbTether -> -1
                     isHotspot -> 0
                     name.startsWith("wlan") || name.startsWith("wifi") -> 1
-                    name.startsWith("eth") || name.startsWith("en") -> 2
+                    name.startsWith("en") -> 2
                     else -> 3
                 }
 
@@ -83,6 +88,8 @@ object NetworkUtils {
                         val prefix = ifaceAddr.networkPrefixLength.toInt().coerceIn(8, 30)
                         val broadcast = ifaceAddr.broadcast?.hostAddress
                             ?: computeDirectedBroadcast(ip, prefix)
+                        val usbMatch = isUsbTether || isTypicalUsbTetherIp(ip)
+                        val hotspotMatch = isHotspot || isTypicalHotspotIp(ip)
                         result.add(
                             LanInterfaceInfo(
                                 networkInterface = iface,
@@ -90,9 +97,13 @@ object NetworkUtils {
                                 ipAddress = ip,
                                 broadcastAddress = broadcast,
                                 prefixLength = prefix,
-                                isHotspot = isHotspot || isTypicalHotspotIp(ip),
-                                priority = if (isUsbTether) -1 else if (isTypicalHotspotIp(ip)) 0 else priority,
-                                isUsbTether = isUsbTether
+                                isHotspot = hotspotMatch,
+                                priority = when {
+                                    usbMatch -> -1
+                                    hotspotMatch -> 0
+                                    else -> priority
+                                },
+                                isUsbTether = usbMatch
                             )
                         )
                     }
@@ -102,6 +113,13 @@ object NetworkUtils {
         return result
             .sortedBy { it.priority }
             .distinctBy { it.ipAddress }
+    }
+
+    private fun isTypicalUsbTetherIp(ip: String): Boolean {
+        return ip.startsWith("192.168.42.") ||
+            ip.startsWith("192.168.47.") ||
+            ip.startsWith("192.168.48.") ||
+            ip.startsWith("192.168.50.")
     }
 
     private fun isTypicalHotspotIp(ip: String): Boolean {

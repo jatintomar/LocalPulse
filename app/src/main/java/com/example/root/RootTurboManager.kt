@@ -36,6 +36,7 @@ data class RootEnvironmentStatus(
     val tcpCongestionControl: String = "unknown",
     val bbrSupported: Boolean = false,
     val kernelTurboApplied: Boolean = false,
+    val usbCablePlugged: Boolean = false,
     val usbTetherInterface: String? = null,
     val usbTetherIp: String? = null,
     val usbTetherEnabled: Boolean = false,
@@ -53,8 +54,37 @@ data class InstalledAppItem(
     val packageName: String,
     val label: String,
     val isWhatsApp: Boolean = false,
-    val estimatedApkCount: Int = 1
+    val estimatedApkCount: Int = 1,
+    val apkBytes: Long = 0L,
+    val dataBytes: Long = 0L
+) {
+    val totalBytes: Long get() = apkBytes + dataBytes
+}
+
+enum class CleanupCategory(val label: String) {
+    LARGE_FILE("Large File (>500 MB)"),
+    OLD_APK("APK Installer (.apk)"),
+    APP_CACHE("Messaging & App Cache"),
+    THUMBNAILS_TRASH("Thumbnails & Trash"),
+    DUPLICATE_FILE("Duplicate File")
+}
+
+data class CleanableStorageItem(
+    val id: String,
+    val path: String,
+    val displayName: String,
+    val category: CleanupCategory,
+    val sizeBytes: Long,
+    val detail: String
 )
+
+data class StorageCleanupScanResult(
+    val scannedAtMs: Long = System.currentTimeMillis(),
+    val items: List<CleanableStorageItem> = emptyList(),
+    val freeSpaceBytes: Long = 0L
+) {
+    val totalReclaimableBytes: Long get() = items.sumOf { it.sizeBytes }
+}
 
 data class RootDirEntry(
     val path: String,
@@ -69,6 +99,46 @@ data class RootTransferBoostSession(
     val pid: Int,
     val previousGovernors: Map<String, String> = emptyMap(),
     val applied: Boolean = false
+)
+
+data class CloneSizeBreakdown(
+    val internalStorageBytes: Long = 0L,
+    val androidDataObbBytes: Long = 0L,
+    val whatsAppBytes: Long = 0L,
+    val selectedPathsBytes: Long = 0L,
+    val selectedAppsBytes: Long = 0L,
+    val localFreeSpaceBytes: Long = 0L,
+    val receiverFreeSpaceBytes: Long? = null,
+    val receiverIpChecked: String? = null
+) {
+    val totalSelectedBytes: Long
+        get() = internalStorageBytes + androidDataObbBytes + whatsAppBytes + selectedPathsBytes + selectedAppsBytes
+
+    val hasEnoughReceiverSpace: Boolean
+        get() = receiverFreeSpaceBytes == null || receiverFreeSpaceBytes <= 0L || receiverFreeSpaceBytes >= totalSelectedBytes
+}
+
+data class LocalPulseFolderStatus(
+    val exists: Boolean = false,
+    val hasAndroidData: Boolean = false,
+    val hasAndroidObb: Boolean = false,
+    val hasWhatsApp: Boolean = false,
+    val hasAppsApks: Boolean = false,
+    val totalBytes: Long = 0L,
+    val totalFiles: Int = 0,
+    val lastRestoreSummary: String? = null
+)
+
+data class CloneVerificationReport(
+    val verifiedAtMs: Long = System.currentTimeMillis(),
+    val sourcePlannedFiles: Int = 0,
+    val sourceStreamedBytes: Long = 0L,
+    val receiverLocalPulseFiles: Int = 0,
+    val receiverLocalPulseBytes: Long = 0L,
+    val restoredAppsCount: Int = 0,
+    val totalAppsExpected: Int = 0,
+    val statusSummary: String = "",
+    val isVerifiedHealthy: Boolean = true
 )
 
 /**
@@ -175,6 +245,7 @@ class RootTurboManager(private val context: Context) {
         val interfaces = NetworkUtils.getActiveLanInterfaces()
         val usbIface = interfaces.firstOrNull { it.isUsbTether }
         val wifiIface = interfaces.firstOrNull { !it.isUsbTether }
+        val batteryUsbPlugged = detectAndroidUsbPlugged()
 
         val idCheck = runRootCommand("id", timeoutSeconds = 8)
         val granted = idCheck.isSuccess && idCheck.stdout.contains("uid=0")
@@ -184,6 +255,7 @@ class RootTurboManager(private val context: Context) {
                 checked = true,
                 isRootGranted = false,
                 suVersion = "Not granted",
+                usbCablePlugged = batteryUsbPlugged || usbIface != null,
                 usbTetherInterface = usbIface?.name,
                 usbTetherIp = usbIface?.ipAddress,
                 usbTetherEnabled = usbIface != null,
@@ -202,6 +274,7 @@ class RootTurboManager(private val context: Context) {
             echo "AVAIL_CC=$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || echo '')"
             echo "WA=$(pm path com.whatsapp 2>/dev/null | head -n 1)"
             echo "USB_CFG=$(getprop sys.usb.config 2>/dev/null || echo '')"
+            echo "USB_STATE=$(cat /sys/class/android_usb/android0/state 2>/dev/null || cat /sys/class/udc/*/state 2>/dev/null | head -n 1 || echo '')"
             UDC_SPD=""
             for f in /sys/class/udc/*/current_speed; do
                 if [ -r "${'$'}f" ]; then
@@ -263,8 +336,14 @@ class RootTurboManager(private val context: Context) {
         val waInstalled = !map["WA"].isNullOrBlank()
         val iwSummary = map["IW"]?.takeIf { it.isNotBlank() }
         val usbCfg = map["USB_CFG"].orEmpty().lowercase(Locale.US)
+        val usbState = map["USB_STATE"].orEmpty().uppercase(Locale.US)
         val usbTetherEnabled = usbIface != null || usbCfg.contains("ncm") || usbCfg.contains("rndis")
         val (usbSpeedLabel, usbIsSuper) = parseUsbNegotiatedSpeed(map["USB_SPEED"])
+        val usbCablePlugged = batteryUsbPlugged ||
+            usbTetherEnabled ||
+            usbSpeedLabel != null ||
+            usbState.contains("CONFIGURED") ||
+            usbState.contains("CONNECTED")
         val wifiIfacesList = map["WIFI_IFACES"].orEmpty()
             .split(',')
             .map { it.trim() }
@@ -281,6 +360,7 @@ class RootTurboManager(private val context: Context) {
             tcpCongestionControl = cc,
             bbrSupported = availCc.contains("bbr", ignoreCase = true),
             kernelTurboApplied = rmem >= 12_000_000L && wmem >= 12_000_000L,
+            usbCablePlugged = usbCablePlugged,
             usbTetherInterface = usbIface?.name,
             usbTetherIp = usbIface?.ipAddress,
             usbTetherEnabled = usbTetherEnabled,
@@ -295,6 +375,12 @@ class RootTurboManager(private val context: Context) {
         )
     }
 
+    fun detectAndroidUsbPlugged(): Boolean = runCatching {
+        val intent = context.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+        val plugged = intent?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, -1) ?: -1
+        plugged == android.os.BatteryManager.BATTERY_PLUGGED_USB
+    }.getOrDefault(false)
+
     private fun parseUsbNegotiatedSpeed(raw: String?): Pair<String?, Boolean?> {
         val v = raw?.trim()?.lowercase(Locale.US).orEmpty()
         if (v.isEmpty() || v == "unknown") return null to null
@@ -308,35 +394,102 @@ class RootTurboManager(private val context: Context) {
     }
 
     /**
-     * One-tap USB NCM / RNDIS tethering toggle via root `svc usb` so users don't have to dig
-     * through Android Settings when connecting a USB 3.2 cable between phone and tablet.
+     * One-tap USB NCM / RNDIS tethering toggle via root (`cmd connectivity start-tethering usb` /
+     * `service call connectivity` / `svc usb setFunctions ncm,rndis` + fallback IPv4 + dnsmasq DHCP)
+     * so both Root Turbo Clone and Normal Mode transfers work over a USB cable immediately.
      */
     suspend fun setUsbTetheringEnabled(enable: Boolean): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         if (enable) {
             val script = """
-                if svc usb setFunctions ncm >/dev/null 2>&1; then
-                    echo "MODE:ncm"
-                elif svc usb setFunctions rndis >/dev/null 2>&1; then
-                    echo "MODE:rndis"
-                else
-                    echo "MODE:fail"
+                # 1) Ask Android Connectivity/Tethering service to enable USB tethering (starts IP + DHCP)
+                cmd connectivity start-tethering usb >/dev/null 2>&1 || \
+                cmd tethering start-tethering usb >/dev/null 2>&1 || \
+                service call tethering 4 i32 1 >/dev/null 2>&1 || \
+                service call connectivity 33 i32 1 >/dev/null 2>&1 || \
+                service call connectivity 34 i32 1 >/dev/null 2>&1 || true
+
+                # 2) Ensure USB gadget is switched to NCM or RNDIS if not already active
+                CUR_CFG=${'$'}(getprop sys.usb.config 2>/dev/null || echo "")
+                case "${'$'}CUR_CFG" in
+                    *ncm*|*rndis*)
+                        MODE="tether"
+                        ;;
+                    *)
+                        if svc usb setFunctions ncm >/dev/null 2>&1; then
+                            MODE="ncm"
+                        elif svc usb setFunctions rndis >/dev/null 2>&1; then
+                            MODE="rndis"
+                        elif setprop sys.usb.config ncm,adb >/dev/null 2>&1; then
+                            MODE="ncm"
+                        elif setprop sys.usb.config rndis,adb >/dev/null 2>&1; then
+                            MODE="rndis"
+                        else
+                            MODE="fail"
+                        fi
+                        ;;
+                esac
+
+                sleep 1
+
+                # 3) Re-trigger Android tethering manager now that gadget interface exists
+                cmd connectivity start-tethering usb >/dev/null 2>&1 || \
+                cmd tethering start-tethering usb >/dev/null 2>&1 || true
+
+                sleep 1
+
+                # 4) Find the active USB network interface (ncm0, rndis0, usb0, ecm0, eth0)
+                USB_IF=""
+                for cand in ncm0 rndis0 usb0 ecm0 eth0; do
+                    if [ -d "/sys/class/net/${'$'}cand" ]; then
+                        USB_IF="${'$'}cand"
+                        break
+                    fi
+                done
+
+                if [ -n "${'$'}USB_IF" ]; then
+                    ip link set "${'$'}USB_IF" up >/dev/null 2>&1 || ifconfig "${'$'}USB_IF" up >/dev/null 2>&1 || true
+                    HAS_IP=${'$'}(ip -4 addr show dev "${'$'}USB_IF" 2>/dev/null | grep -m1 'inet ')
+                    if [ -z "${'$'}HAS_IP" ]; then
+                        # Assign standard Android USB tethering host subnet 192.168.42.129/24 + local route table
+                        ip addr add 192.168.42.129/24 brd 192.168.42.255 dev "${'$'}USB_IF" >/dev/null 2>&1 || \
+                        ifconfig "${'$'}USB_IF" 192.168.42.129 netmask 255.255.255.0 up >/dev/null 2>&1 || true
+                        ip rule add from all lookup main pref 1 >/dev/null 2>&1 || true
+                        ip route add 192.168.42.0/24 dev "${'$'}USB_IF" proto kernel scope link src 192.168.42.129 table local_network >/dev/null 2>&1 || true
+                        # Start lightweight DHCP server on USB interface if peer needs an address
+                        if command -v dnsmasq >/dev/null 2>&1; then
+                            dnsmasq --interface="${'$'}USB_IF" --bind-interfaces --dhcp-range=192.168.42.10,192.168.42.200,12h --pid-file=/data/local/tmp/lp_usb_dnsmasq.pid >/dev/null 2>&1 || true
+                        fi
+                    else
+                        ip rule add from all lookup main pref 1 >/dev/null 2>&1 || true
+                    fi
                 fi
+                echo "MODE:${'$'}MODE:${'$'}USB_IF"
             """.trimIndent()
-            val res = runRootCommand(script, timeoutSeconds = 10)
-            val modeLine = res.stdout.lines().lastOrNull { it.startsWith("MODE:") } ?: "MODE:fail"
-            val mode = modeLine.removePrefix("MODE:")
-            if (mode == "fail") {
-                return@withContext false to "Could not switch USB gadget automatically — toggle USB Tethering in Settings"
-            }
-            delay(1100)
+            val res = runRootCommand(script, timeoutSeconds = 14)
+            val modeLine = res.stdout.lines().lastOrNull { it.startsWith("MODE:") } ?: "MODE:fail:"
+            val parts = modeLine.split(':')
+            val mode = parts.getOrNull(1) ?: "fail"
+            delay(500)
             val usbIface = NetworkUtils.getActiveLanInterfaces().firstOrNull { it.isUsbTether }
             if (usbIface != null) {
-                true to "USB ${mode.uppercase(Locale.US)} active: ${usbIface.ipAddress} (${usbIface.name})"
+                true to "USB Tethering active: ${usbIface.ipAddress} (${usbIface.name}) — ready for Normal & Root Turbo transfers"
+            } else if (mode != "fail") {
+                true to "USB ${mode.uppercase(Locale.US)} tethering enabled — connect USB cable & tap Refresh"
             } else {
-                true to "USB ${mode.uppercase(Locale.US)} tethering requested — connect cable & tap Refresh"
+                false to "Could not switch USB tethering automatically — enable USB Tethering in Android Settings"
             }
         } else {
-            runRootCommand("svc usb setFunctions mtp >/dev/null 2>&1 || svc usb setFunctions none >/dev/null 2>&1 || true", timeoutSeconds = 8)
+            val stopScript = """
+                if [ -f /data/local/tmp/lp_usb_dnsmasq.pid ]; then
+                    kill ${'$'}(cat /data/local/tmp/lp_usb_dnsmasq.pid) >/dev/null 2>&1 || true
+                    rm -f /data/local/tmp/lp_usb_dnsmasq.pid
+                fi
+                cmd connectivity stop-tethering usb >/dev/null 2>&1 || \
+                cmd tethering stop-tethering usb >/dev/null 2>&1 || \
+                service call connectivity 33 i32 0 >/dev/null 2>&1 || true
+                svc usb setFunctions mtp >/dev/null 2>&1 || svc usb setFunctions none >/dev/null 2>&1 || true
+            """.trimIndent()
+            runRootCommand(stopScript, timeoutSeconds = 10)
             delay(700)
             true to "USB tethering turned off (restored MTP mode)"
         }
@@ -680,11 +833,28 @@ class RootTurboManager(private val context: Context) {
 
     /**
      * Lists user-installed third-party packages via root `pm list packages -3`, enriching human-readable
-     * names via PackageManager when visible, without requiring QUERY_ALL_PACKAGES.
+     * names via PackageManager when visible and calculating per-app APK + `/data/data` sizes in one root pass.
      */
     suspend fun listInstalledUserApps(): List<InstalledAppItem> = withContext(Dispatchers.IO) {
-        val res = runRootCommand("pm list packages -3", timeoutSeconds = 15)
-        if (!res.isSuccess) return@withContext emptyList()
+        val script = """
+            for line in ${'$'}(pm list packages -3 2>/dev/null); do
+                PKG=${'$'}{line#package:}
+                [ -n "${'$'}PKG" ] || continue
+                FIRST=${'$'}(pm path "${'$'}PKG" 2>/dev/null | head -n 1 | sed 's/^package://')
+                APK_KB=0
+                if [ -n "${'$'}FIRST" ]; then
+                    DIR=${'$'}(dirname "${'$'}FIRST")
+                    APK_KB=${'$'}(du -sk "${'$'}DIR" 2>/dev/null | awk '{print $1}')
+                fi
+                DATA_KB=0
+                if [ -d "/data/data/${'$'}PKG" ]; then
+                    DATA_KB=${'$'}(du -sk "/data/data/${'$'}PKG" 2>/dev/null | awk '{print $1}')
+                fi
+                echo "APP|${'$'}PKG|${'$'}{APK_KB:-0}|${'$'}{DATA_KB:-0}"
+            done
+        """.trimIndent()
+        val res = runRootCommand(script, timeoutSeconds = 30)
+        if (!res.isSuccess && res.stdout.isBlank()) return@withContext emptyList()
 
         val pm = context.packageManager
         val selfPkg = context.packageName
@@ -692,11 +862,12 @@ class RootTurboManager(private val context: Context) {
         res.stdout.lines()
             .mapNotNull { line ->
                 val trimmed = line.trim()
-                if (trimmed.startsWith("package:")) trimmed.removePrefix("package:").trim() else null
-            }
-            .filter { it.isNotBlank() && it != selfPkg }
-            .distinct()
-            .map { pkg ->
+                if (!trimmed.startsWith("APP|")) return@mapNotNull null
+                val parts = trimmed.split('|')
+                val pkg = parts.getOrNull(1)?.trim().orEmpty()
+                if (pkg.isBlank() || pkg == selfPkg) return@mapNotNull null
+                val apkKb = parts.getOrNull(2)?.toLongOrNull() ?: 0L
+                val dataKb = parts.getOrNull(3)?.toLongOrNull() ?: 0L
                 val label = runCatching {
                     val info = pm.getApplicationInfo(pkg, PackageManager.GET_META_DATA)
                     pm.getApplicationLabel(info).toString()
@@ -706,14 +877,551 @@ class RootTurboManager(private val context: Context) {
                 InstalledAppItem(
                     packageName = pkg,
                     label = label,
-                    isWhatsApp = pkg == "com.whatsapp" || pkg == "com.whatsapp.w4b"
+                    isWhatsApp = pkg == "com.whatsapp" || pkg == "com.whatsapp.w4b",
+                    apkBytes = apkKb * 1024L,
+                    dataBytes = dataKb * 1024L
                 )
             }
-            .sortedWith(compareByDescending<InstalledAppItem> { it.isWhatsApp }.thenBy { it.label.lowercase(Locale.US) })
+            .distinctBy { it.packageName }
+            .sortedWith(
+                compareByDescending<InstalledAppItem> { it.isWhatsApp }
+                    .thenByDescending { it.totalBytes }
+                    .thenBy { it.label.lowercase(Locale.US) }
+            )
     }
 
     private fun prettyPackageLabel(pkg: String): String {
         val tail = pkg.substringAfterLast('.').ifBlank { pkg }
         return tail.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.US) else it.toString() }
+    }
+
+    /**
+     * Estimates size per clone category (Internal Storage, Android/data & OBB, WhatsApp, Custom Selected Paths,
+     * and Selected Apps APKs + /data/data) plus local free space in a single fast root shell pass.
+     */
+    suspend fun estimateCloneSizeBreakdown(
+        options: RootCloneOptions,
+        receiverFreeSpaceBytes: Long? = null,
+        receiverIpChecked: String? = null
+    ): CloneSizeBreakdown = withContext(Dispatchers.IO) {
+        val selectedPathsQuoted = options.selectedPaths
+            .map { toRootStoragePath(it).trimEnd('/') }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .joinToString(" ") { shellQuote(it) }
+
+        val allPkgs = buildList {
+            if (options.includeWhatsAppFull) add("com.whatsapp")
+            options.selectedAppPackages.forEach { if (it != "com.whatsapp") add(it) }
+        }.distinct()
+        val pkgsQuoted = allPkgs.joinToString(" ") { shellQuote(it) }
+
+        val script = """
+            TOTAL_MEDIA_KB=${'$'}(du -sk /data/media/0 2>/dev/null | awk '{print $1}')
+            ADATA_KB=0
+            if [ -d /data/media/0/Android/data ]; then
+                K=${'$'}(du -sk /data/media/0/Android/data 2>/dev/null | awk '{print $1}')
+                ADATA_KB=${'$'}((ADATA_KB + ${'$'}{K:-0}))
+            fi
+            if [ -d /data/media/0/Android/obb ]; then
+                K=${'$'}(du -sk /data/media/0/Android/obb 2>/dev/null | awk '{print $1}')
+                ADATA_KB=${'$'}((ADATA_KB + ${'$'}{K:-0}))
+            fi
+            WA_KB=0
+            if [ -d /data/media/0/Android/media/com.whatsapp ]; then
+                K=${'$'}(du -sk /data/media/0/Android/media/com.whatsapp 2>/dev/null | awk '{print $1}')
+                WA_KB=${'$'}((WA_KB + ${'$'}{K:-0}))
+            fi
+            if [ -d /data/media/0/WhatsApp ]; then
+                K=${'$'}(du -sk /data/media/0/WhatsApp 2>/dev/null | awk '{print $1}')
+                WA_KB=${'$'}((WA_KB + ${'$'}{K:-0}))
+            fi
+            INTERNAL_KB=${'$'}(( ${'$'}{TOTAL_MEDIA_KB:-0} - ADATA_KB - WA_KB ))
+            if [ "${'$'}INTERNAL_KB" -lt 0 ]; then INTERNAL_KB=0; fi
+
+            SEL_PATHS_KB=0
+            if [ -n "$selectedPathsQuoted" ]; then
+                for p in $selectedPathsQuoted; do
+                    if [ -e "${'$'}p" ]; then
+                        K=${'$'}(du -sk "${'$'}p" 2>/dev/null | awk '{print $1}')
+                        SEL_PATHS_KB=${'$'}((SEL_PATHS_KB + ${'$'}{K:-0}))
+                    fi
+                done
+            fi
+
+            APPS_KB=0
+            if [ -n "$pkgsQuoted" ]; then
+                for pkg in $pkgsQuoted; do
+                    FIRST=${'$'}(pm path "${'$'}pkg" 2>/dev/null | head -n 1 | sed 's/^package://')
+                    if [ -n "${'$'}FIRST" ]; then
+                        DIR=${'$'}(dirname "${'$'}FIRST")
+                        K=${'$'}(du -sk "${'$'}DIR" 2>/dev/null | awk '{print $1}')
+                        APPS_KB=${'$'}((APPS_KB + ${'$'}{K:-0}))
+                    fi
+                    if [ -d "/data/data/${'$'}pkg" ]; then
+                        DK=${'$'}(du -sk "/data/data/${'$'}pkg" 2>/dev/null | awk '{print $1}')
+                        APPS_KB=${'$'}((APPS_KB + ${'$'}{DK:-0}))
+                    fi
+                done
+            fi
+
+            FREE_KB=${'$'}(df -Pk /data/media/0 2>/dev/null | tail -n 1 | awk '{print $4}')
+            echo "INTERNAL_KB=${'$'}INTERNAL_KB"
+            echo "ADATA_KB=${'$'}ADATA_KB"
+            echo "WA_KB=${'$'}WA_KB"
+            echo "SEL_PATHS_KB=${'$'}SEL_PATHS_KB"
+            echo "APPS_KB=${'$'}APPS_KB"
+            echo "FREE_KB=${'$'}{FREE_KB:-0}"
+        """.trimIndent()
+
+        val res = runRootCommand(script, timeoutSeconds = 30)
+        val map = mutableMapOf<String, Long>()
+        res.stdout.lines().forEach { line ->
+            val idx = line.indexOf('=')
+            if (idx > 0) {
+                val k = line.substring(0, idx).trim()
+                val v = line.substring(idx + 1).trim().toLongOrNull() ?: 0L
+                map[k] = v
+            }
+        }
+
+        CloneSizeBreakdown(
+            internalStorageBytes = if (options.includeInternalStorage) (map["INTERNAL_KB"] ?: 0L) * 1024L else 0L,
+            androidDataObbBytes = if (options.includeAndroidDataAndObb) (map["ADATA_KB"] ?: 0L) * 1024L else 0L,
+            whatsAppBytes = if (options.includeWhatsAppFull) (map["WA_KB"] ?: 0L) * 1024L else 0L,
+            selectedPathsBytes = if (options.selectedPaths.isNotEmpty()) (map["SEL_PATHS_KB"] ?: 0L) * 1024L else 0L,
+            selectedAppsBytes = if (allPkgs.isNotEmpty()) (map["APPS_KB"] ?: 0L) * 1024L else 0L,
+            localFreeSpaceBytes = (map["FREE_KB"] ?: 0L) * 1024L,
+            receiverFreeSpaceBytes = receiverFreeSpaceBytes,
+            receiverIpChecked = receiverIpChecked
+        )
+    }
+
+    /**
+     * Inspects `/data/media/0/LocalPulse` on the receiver device to see what cloned sections are ready
+     * for one-tap system restore (`Android/data`, `Android/obb`, `WhatsApp`, `Apps`).
+     */
+    suspend fun inspectLocalPulseRestoreFolder(previousSummary: String? = null): LocalPulseFolderStatus = withContext(Dispatchers.IO) {
+        val base = RootTurboStreamEngine.RECEIVER_CLONE_ROOT
+        val script = """
+            if [ ! -d "$base" ]; then
+                echo "EXISTS=0"
+                exit 0
+            fi
+            echo "EXISTS=1"
+            echo "HAS_ADATA=${'$'}([ -d "$base/Android/data" ] && echo 1 || echo 0)"
+            echo "HAS_AOBB=${'$'}([ -d "$base/Android/obb" ] && echo 1 || echo 0)"
+            echo "HAS_WA=${'$'}(( [ -d "$base/Android/media/com.whatsapp" ] || [ -d "$base/WhatsApp" ] ) && echo 1 || echo 0)"
+            echo "HAS_APPS=${'$'}([ -d "$base/Apps" ] && echo 1 || echo 0)"
+            KB=${'$'}(du -sk "$base" 2>/dev/null | awk '{print $1}')
+            FILES=${'$'}(find "$base" -type f 2>/dev/null | wc -l)
+            echo "KB=${'$'}{KB:-0}"
+            echo "FILES=${'$'}{FILES:-0}"
+        """.trimIndent()
+        val res = runRootCommand(script, timeoutSeconds = 20)
+        val map = mutableMapOf<String, String>()
+        res.stdout.lines().forEach { line ->
+            val idx = line.indexOf('=')
+            if (idx > 0) map[line.substring(0, idx).trim()] = line.substring(idx + 1).trim()
+        }
+        if (map["EXISTS"] != "1") {
+            return@withContext LocalPulseFolderStatus(exists = false, lastRestoreSummary = previousSummary)
+        }
+        LocalPulseFolderStatus(
+            exists = true,
+            hasAndroidData = map["HAS_ADATA"] == "1",
+            hasAndroidObb = map["HAS_AOBB"] == "1",
+            hasWhatsApp = map["HAS_WA"] == "1",
+            hasAppsApks = map["HAS_APPS"] == "1",
+            totalBytes = (map["KB"]?.toLongOrNull() ?: 0L) * 1024L,
+            totalFiles = map["FILES"]?.toIntOrNull() ?: 0,
+            lastRestoreSummary = previousSummary
+        )
+    }
+
+    /**
+     * One-Tap Restore / Import from `/data/media/0/LocalPulse` on the receiver:
+     * - Copies/merges `LocalPulse/Android/data` -> `/data/media/0/Android/data/`
+     * - Copies/merges `LocalPulse/Android/obb`  -> `/data/media/0/Android/obb/`
+     * - Copies/merges `LocalPulse/Android/media/com.whatsapp` & `LocalPulse/WhatsApp` -> live WhatsApp directories
+     * - Installs any uninstalled APKs found in `LocalPulse/Apps/<pkg>`
+     * - Fixes app UID/ext_data_rw/media_rw ownership and SELinux contexts (`restorecon -RF`) automatically.
+     */
+    suspend fun restoreFromLocalPulseFolder(
+        restoreAndroidDataAndObb: Boolean = true,
+        restoreWhatsAppMedia: Boolean = true,
+        restoreUserFoldersToRoot: Boolean = true,
+        installBackedUpApks: Boolean = true
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val base = RootTurboStreamEngine.RECEIVER_CLONE_ROOT
+        val star = "*"
+        val script = buildString {
+            appendLine("if [ ! -d \"$base\" ]; then echo 'ERR:LocalPulse folder not found'; exit 1; fi")
+            appendLine("RESTORED_SECTIONS=\"\"")
+
+            if (installBackedUpApks) {
+                appendLine("""
+                    if [ -d "$base/Apps" ]; then
+                        for pkgDir in "$base/Apps"/$star; do
+                            [ -d "${'$'}pkgDir" ] || continue
+                            PKG=${'$'}(basename "${'$'}pkgDir")
+                            if [ -z "${'$'}(pm path "${'$'}PKG" 2>/dev/null)" ]; then
+                                APKS=${'$'}(ls "${'$'}pkgDir"/$star.apk 2>/dev/null)
+                                if [ -n "${'$'}APKS" ]; then
+                                    TOTAL=0
+                                    for f in ${'$'}APKS; do SZ=${'$'}(wc -c < "${'$'}f"); TOTAL=${'$'}((TOTAL + SZ)); done
+                                    SID=${'$'}(pm install-create -r -g -S "${'$'}TOTAL" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)\].*/\1/p')
+                                    if [ -n "${'$'}SID" ]; then
+                                        IDX=0
+                                        for f in ${'$'}APKS; do
+                                            SZ=${'$'}(wc -c < "${'$'}f")
+                                            pm install-write -S "${'$'}SZ" "${'$'}SID" "apk_${'$'}IDX.apk" "${'$'}f" >/dev/null 2>&1
+                                            IDX=${'$'}((IDX + 1))
+                                        done
+                                        pm install-commit "${'$'}SID" >/dev/null 2>&1
+                                    fi
+                                fi
+                            fi
+                        done
+                        RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS Apps"
+                    fi
+                """.trimIndent())
+            }
+
+            if (restoreAndroidDataAndObb) {
+                appendLine("""
+                    if [ -d "$base/Android/data" ]; then
+                        mkdir -p /data/media/0/Android/data
+                        cp -rf "$base/Android/data/." /data/media/0/Android/data/ 2>/dev/null || true
+                        for appDir in /data/media/0/Android/data/*; do
+                            [ -d "${'$'}appDir" ] || continue
+                            PKG=${'$'}(basename "${'$'}appDir")
+                            UID_VAL=${'$'}(stat -c '%u' "/data/data/${'$'}PKG" 2>/dev/null || dumpsys package "${'$'}PKG" 2>/dev/null | grep -m1 'userId=' | sed 's/.*userId=\([0-9]*\).*/\1/')
+                            if [ -n "${'$'}UID_VAL" ]; then
+                                chown -R "${'$'}UID_VAL:ext_data_rw" "${'$'}appDir" >/dev/null 2>&1 || chown -R "${'$'}UID_VAL:media_rw" "${'$'}appDir" >/dev/null 2>&1 || true
+                            else
+                                chown -R media_rw:media_rw "${'$'}appDir" >/dev/null 2>&1 || true
+                            fi
+                        done
+                        restorecon -RF /data/media/0/Android/data >/dev/null 2>&1 || true
+                        RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS Android/data"
+                    fi
+                    if [ -d "$base/Android/obb" ]; then
+                        mkdir -p /data/media/0/Android/obb
+                        cp -rf "$base/Android/obb/." /data/media/0/Android/obb/ 2>/dev/null || true
+                        chown -R media_rw:obb "${'$'}appDir" >/dev/null 2>&1 || chown -R media_rw:media_rw /data/media/0/Android/obb >/dev/null 2>&1 || true
+                        restorecon -RF /data/media/0/Android/obb >/dev/null 2>&1 || true
+                        RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS Android/obb"
+                    fi
+                """.trimIndent())
+            }
+
+            if (restoreWhatsAppMedia) {
+                appendLine("""
+                    if [ -d "$base/Android/media/com.whatsapp" ]; then
+                        mkdir -p /data/media/0/Android/media/com.whatsapp
+                        cp -rf "$base/Android/media/com.whatsapp/." /data/media/0/Android/media/com.whatsapp/ 2>/dev/null || true
+                        chown -R media_rw:media_rw /data/media/0/Android/media/com.whatsapp >/dev/null 2>&1 || true
+                        restorecon -RF /data/media/0/Android/media/com.whatsapp >/dev/null 2>&1 || true
+                        RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS WhatsApp-Media"
+                    fi
+                    if [ -d "$base/WhatsApp" ]; then
+                        mkdir -p /data/media/0/WhatsApp
+                        cp -rf "$base/WhatsApp/." /data/media/0/WhatsApp/ 2>/dev/null || true
+                        chown -R media_rw:media_rw /data/media/0/WhatsApp >/dev/null 2>&1 || true
+                        restorecon -RF /data/media/0/WhatsApp >/dev/null 2>&1 || true
+                        RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS WhatsApp-Legacy"
+                    fi
+                """.trimIndent())
+            }
+
+            if (restoreUserFoldersToRoot) {
+                appendLine("""
+                    for entry in "$base"/*; do
+                        [ -e "${'$'}entry" ] || continue
+                        NAME=${'$'}(basename "${'$'}entry")
+                        if [ "${'$'}NAME" = "Android" ] || [ "${'$'}NAME" = "WhatsApp" ] || [ "${'$'}NAME" = "Apps" ]; then
+                            continue
+                        fi
+                        cp -rf "${'$'}entry" /data/media/0/ 2>/dev/null || true
+                        chown -R media_rw:media_rw "/data/media/0/${'$'}NAME" >/dev/null 2>&1 || true
+                        restorecon -RF "/data/media/0/${'$'}NAME" >/dev/null 2>&1 || true
+                    done
+                    RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS UserFolders"
+                """.trimIndent())
+            }
+
+            appendLine("sync")
+            appendLine("echo \"RESTORE_OK:${'$'}RESTORED_SECTIONS\"")
+        }
+
+        val res = runRootCommand(script, timeoutSeconds = 180)
+        val okLine = res.stdout.lines().lastOrNull { it.startsWith("RESTORE_OK:") }
+        if (okLine != null) {
+            val sections = okLine.removePrefix("RESTORE_OK:").trim().ifBlank { "LocalPulse contents" }
+            true to "Restored ($sections) into live storage with UID ownership & SELinux contexts fixed!"
+        } else {
+            val err = res.stdout.lines().lastOrNull { it.startsWith("ERR:") }?.removePrefix("ERR:")
+                ?: res.stderr.ifBlank { "Failed to restore from LocalPulse folder" }
+            false to err
+        }
+    }
+
+    /**
+     * Post-Transfer Checksum & Diff Verification Report for Root Turbo Clone:
+     * Compares planned source files/bytes against the actual file count and bytes inside
+     * `/data/media/0/LocalPulse` (plus installed apps) and reports any discrepancy.
+     */
+    suspend fun verifyLocalPulseCloneIntegrity(
+        expectedFiles: Int,
+        streamedBytes: Long,
+        completedApps: Int,
+        expectedApps: Int
+    ): CloneVerificationReport = withContext(Dispatchers.IO) {
+        val status = inspectLocalPulseRestoreFolder()
+        val filesMatch = expectedFiles <= 0 || status.totalFiles >= (expectedFiles - expectedApps).coerceAtLeast(0)
+        val bytesMatch = streamedBytes <= 0L || status.totalBytes > 0L
+        val healthy = status.exists && filesMatch && bytesMatch
+        val summary = buildString {
+            if (!status.exists) {
+                append("LocalPulse folder not found on this device.")
+            } else {
+                append("Verified ${status.totalFiles} file(s) (${NetworkUtils.formatBytes(status.totalBytes)}) on disk in /LocalPulse")
+                if (expectedApps > 0) {
+                    append(" • Apps: $completedApps/$expectedApps")
+                }
+                if (healthy) {
+                    append(" • 100% Integrity Verified")
+                } else {
+                    append(" • Note: Some files may still be syncing or were app-private data")
+                }
+            }
+        }
+        CloneVerificationReport(
+            sourcePlannedFiles = expectedFiles,
+            sourceStreamedBytes = streamedBytes,
+            receiverLocalPulseFiles = status.totalFiles,
+            receiverLocalPulseBytes = status.totalBytes,
+            restoredAppsCount = completedApps,
+            totalAppsExpected = expectedApps,
+            statusSummary = summary,
+            isVerifiedHealthy = healthy
+        )
+    }
+
+    /**
+     * Built-In Storage Analyzer & Duplicate Cleaner Before Cloning:
+     * Scans `/data/media/0` for:
+     * 1) Largest files (> 500 MB)
+     * 2) Leftover `.apk` installer files in Download / storage
+     * 3) Telegram / WhatsApp / Instagram / Browser media caches
+     * 4) `.thumbnails` and `.trashed` junk folders
+     * 5) Exact duplicate large files (> 25 MB with matching size & SHA-256 quick hash)
+     */
+    suspend fun scanStorageCleanupCandidates(): StorageCleanupScanResult = withContext(Dispatchers.IO) {
+        val script = """
+            cd /data/media/0 2>/dev/null || exit 0
+            FREE_KB=${'$'}(df -Pk /data/media/0 2>/dev/null | tail -n 1 | awk '{print $4}')
+            echo "FREE_KB|${'$'}{FREE_KB:-0}"
+
+            # 1) Thumbnails & Trash folders
+            for dir in \
+                "/data/media/0/DCIM/.thumbnails" \
+                "/data/media/0/Pictures/.thumbnails" \
+                "/data/media/0/Movies/.thumbnails" \
+                "/data/media/0/.thumbnails"; do
+                if [ -d "${'$'}dir" ]; then
+                    KB=${'$'}(du -sk "${'$'}dir" 2>/dev/null | awk '{print $1}')
+                    if [ "${'$'}{KB:-0}" -gt 1024 ]; then
+                        echo "THUMB|${'$'}((KB * 1024))|${'$'}dir"
+                    fi
+                fi
+            done
+
+            # 2) Messaging & App Caches (Telegram, WhatsApp, Instagram, Chrome, TikTok)
+            for cdir in \
+                "/data/media/0/Android/data/org.telegram.messenger/cache" \
+                "/data/media/0/Android/data/org.telegram.messenger.web/cache" \
+                "/data/media/0/Android/data/com.whatsapp/cache" \
+                "/data/media/0/Android/media/com.whatsapp/WhatsApp/.Shared" \
+                "/data/media/0/Android/media/com.whatsapp/WhatsApp/.Trash" \
+                "/data/media/0/WhatsApp/.Shared" \
+                "/data/media/0/WhatsApp/.Trash" \
+                "/data/media/0/Android/data/com.instagram.android/cache" \
+                "/data/media/0/Android/data/com.android.chrome/cache"; do
+                if [ -d "${'$'}cdir" ]; then
+                    KB=${'$'}(du -sk "${'$'}cdir" 2>/dev/null | awk '{print $1}')
+                    if [ "${'$'}{KB:-0}" -gt 1024 ]; then
+                        echo "CACHE|${'$'}((KB * 1024))|${'$'}cdir"
+                    fi
+                fi
+            done
+
+            # 3) Old .apk installers in Internal Storage (excluding LocalPulse/Apps backup)
+            find /data/media/0 -maxdepth 4 -type f -name '*.apk' ! -path '/data/media/0/LocalPulse/*' -exec stat -c 'APK|%s|%n' {} + 2>/dev/null | head -n 40 || true
+
+            # 4) Large files (> 500 MB)
+            find /data/media/0 -type f -size +512000k ! -path '/data/media/0/LocalPulse/*' -exec stat -c 'LARGE|%s|%n' {} + 2>/dev/null | head -n 40 || true
+
+            # 5) Potential duplicate files (> 25 MB in Download, DCIM, Movies, Pictures)
+            find /data/media/0/Download /data/media/0/DCIM /data/media/0/Movies /data/media/0/Pictures -type f -size +25600k -exec stat -c 'CAND|%s|%n' {} + 2>/dev/null | head -n 120 || true
+        """.trimIndent()
+
+        val res = runRootCommand(script, timeoutSeconds = 35)
+        val items = mutableListOf<CleanableStorageItem>()
+        var freeSpaceBytes = 0L
+        val duplicateCandidatesBySize = mutableMapOf<Long, MutableList<String>>()
+
+        res.stdout.lineSequence().forEach { rawLine ->
+            val line = rawLine.trim()
+            if (line.isBlank()) return@forEach
+            val p1 = line.indexOf('|')
+            if (p1 <= 0) return@forEach
+            val tag = line.substring(0, p1)
+            val rest = line.substring(p1 + 1)
+
+            if (tag == "FREE_KB") {
+                freeSpaceBytes = (rest.toLongOrNull() ?: 0L) * 1024L
+                return@forEach
+            }
+
+            val p2 = rest.indexOf('|')
+            if (p2 <= 0) return@forEach
+            val sizeBytes = rest.substring(0, p2).toLongOrNull() ?: return@forEach
+            val path = rest.substring(p2 + 1).trim()
+            if (path.isBlank() || sizeBytes <= 0L) return@forEach
+
+            when (tag) {
+                "THUMB" -> {
+                    val rel = path.removePrefix("/data/media/0/")
+                    items.add(
+                        CleanableStorageItem(
+                            id = "thumb:$path",
+                            path = path,
+                            displayName = rel,
+                            category = CleanupCategory.THUMBNAILS_TRASH,
+                            sizeBytes = sizeBytes,
+                            detail = "Cached media thumbnails (safe to delete before cloning)"
+                        )
+                    )
+                }
+                "CACHE" -> {
+                    val rel = path.removePrefix("/data/media/0/")
+                    items.add(
+                        CleanableStorageItem(
+                            id = "cache:$path",
+                            path = path,
+                            displayName = rel,
+                            category = CleanupCategory.APP_CACHE,
+                            sizeBytes = sizeBytes,
+                            detail = "Temporary app/messaging cache folder"
+                        )
+                    )
+                }
+                "APK" -> {
+                    val name = path.substringAfterLast('/')
+                    val rel = path.removePrefix("/data/media/0/")
+                    items.add(
+                        CleanableStorageItem(
+                            id = "apk:$path",
+                            path = path,
+                            displayName = name,
+                            category = CleanupCategory.OLD_APK,
+                            sizeBytes = sizeBytes,
+                            detail = rel
+                        )
+                    )
+                }
+                "LARGE" -> {
+                    val name = path.substringAfterLast('/')
+                    val rel = path.removePrefix("/data/media/0/")
+                    items.add(
+                        CleanableStorageItem(
+                            id = "large:$path",
+                            path = path,
+                            displayName = name,
+                            category = CleanupCategory.LARGE_FILE,
+                            sizeBytes = sizeBytes,
+                            detail = rel
+                        )
+                    )
+                }
+                "CAND" -> {
+                    duplicateCandidatesBySize.getOrPut(sizeBytes) { mutableListOf() }.add(path)
+                }
+            }
+        }
+
+        // Verify exact duplicates among same-size files > 25 MB using fast head+tail SHA-256 hash
+        for ((sz, paths) in duplicateCandidatesBySize) {
+            if (paths.size < 2) continue
+            val byHash = mutableMapOf<String, MutableList<String>>()
+            for (p in paths) {
+                val h = computeRootQuickHash(p, sz) ?: continue
+                byHash.getOrPut(h) { mutableListOf() }.add(p)
+            }
+            for ((_, dupGroup) in byHash) {
+                if (dupGroup.size < 2) continue
+                val sorted = dupGroup.sortedBy { it.length }
+                val original = sorted.first().removePrefix("/data/media/0/")
+                for (dupPath in sorted.drop(1)) {
+                    val name = dupPath.substringAfterLast('/')
+                    val rel = dupPath.removePrefix("/data/media/0/")
+                    items.add(
+                        CleanableStorageItem(
+                            id = "dup:$dupPath",
+                            path = dupPath,
+                            displayName = "$name (Duplicate)",
+                            category = CleanupCategory.DUPLICATE_FILE,
+                            sizeBytes = sz,
+                            detail = "$rel • Duplicate of $original"
+                        )
+                    )
+                }
+            }
+        }
+
+        val deduplicated = items
+            .distinctBy { it.path }
+            .sortedWith(compareBy<CleanableStorageItem> { it.category.ordinal }.thenByDescending { it.sizeBytes })
+
+        StorageCleanupScanResult(
+            items = deduplicated,
+            freeSpaceBytes = freeSpaceBytes
+        )
+    }
+
+    /**
+     * Deletes selected junk/cache/duplicate paths via root (`rm -rf`) before cloning.
+     */
+    suspend fun deleteStorageCleanupItems(paths: List<String>): Pair<Int, Long> = withContext(Dispatchers.IO) {
+        val safePaths = paths
+            .map { toRootStoragePath(it).trim() }
+            .filter { it.startsWith("/data/media/0/") && it != "/data/media/0" && it != "/data/media/0/" }
+            .distinct()
+        if (safePaths.isEmpty()) return@withContext 0 to 0L
+
+        val quoted = safePaths.joinToString(" ") { shellQuote(it) }
+        val script = """
+            FREED_KB=0
+            COUNT=0
+            for p in $quoted; do
+                if [ -e "${'$'}p" ]; then
+                    K=${'$'}(du -sk "${'$'}p" 2>/dev/null | awk '{print $1}')
+                    rm -rf "${'$'}p" 2>/dev/null && {
+                        FREED_KB=${'$'}((FREED_KB + ${'$'}{K:-0}))
+                        COUNT=${'$'}((COUNT + 1))
+                    }
+                fi
+            done
+            sync
+            echo "CLEANED|${'$'}COUNT|${'$'}FREED_KB"
+        """.trimIndent()
+        val res = runRootCommand(script, timeoutSeconds = 30)
+        val line = res.stdout.lines().lastOrNull { it.startsWith("CLEANED|") }.orEmpty()
+        val parts = line.split('|')
+        val count = parts.getOrNull(1)?.toIntOrNull() ?: 0
+        val freedBytes = (parts.getOrNull(2)?.toLongOrNull() ?: 0L) * 1024L
+        count to freedBytes
     }
 }

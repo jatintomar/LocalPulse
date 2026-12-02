@@ -50,17 +50,17 @@ class NetworkReconnectMonitor(context: Context) {
         if (registered) return
         val cm = connectivityManager ?: return
         runCatching {
+            // Listen to all local non-VPN networks (Wi-Fi, USB Tethering NCM/RNDIS, Ethernet, Hotspot)
             val request = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .build()
             cm.registerNetworkCallback(request, callback)
             registered = true
         }.onFailure {
-            // Fallback: default network callback if multi-transport request isn't supported
             runCatching {
                 val fallback = NetworkRequest.Builder()
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
                     .build()
                 cm.registerNetworkCallback(fallback, callback)
                 registered = true

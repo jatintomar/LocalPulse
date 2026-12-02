@@ -114,6 +114,55 @@ object TlsCertManager {
             .hostnameVerifier { _, _ -> true }
     }
 
+    /**
+     * Resolves the local interface IPv4 address whose subnet matches [peerIp] (e.g., USB tethering
+     * `192.168.42.x` on `ncm0`/`rndis0`/`usb0` or Hotspot `192.168.43.x`), ensuring outbound
+     * TCP sockets bind directly to the USB/Hotspot interface instead of failing over `rmnet`
+     * or Android's `local_network` policy table when the tethered link lacks internet access.
+     */
+    fun resolveBestLocalAddressForPeer(peerIp: String?): InetAddress? {
+        if (peerIp.isNullOrBlank()) return null
+        val cleanPeer = peerIp.trim()
+        val interfaces = NetworkUtils.getActiveLanInterfaces()
+        if (interfaces.isEmpty()) return null
+
+        // 1) Exact CIDR prefix match (supports /24, /16, /30 USB point-to-point, etc.)
+        val peerInt = ipv4ToInt(cleanPeer)
+        if (peerInt != null) {
+            val matching = interfaces.firstOrNull { iface ->
+                val localInt = ipv4ToInt(iface.ipAddress) ?: return@firstOrNull false
+                val prefix = iface.prefixLength.coerceIn(8, 30)
+                val mask = -1 shl (32 - prefix)
+                (peerInt and mask) == (localInt and mask)
+            }
+            if (matching != null) {
+                return runCatching { InetAddress.getByName(matching.ipAddress) }.getOrNull()
+            }
+        }
+
+        // 2) Fallback /24 prefix match
+        val peerPrefix24 = cleanPeer.substringBeforeLast('.', "")
+        if (peerPrefix24.isNotEmpty()) {
+            val matching24 = interfaces.firstOrNull { it.ipAddress.startsWith("$peerPrefix24.") }
+            if (matching24 != null) {
+                return runCatching { InetAddress.getByName(matching24.ipAddress) }.getOrNull()
+            }
+        }
+
+        return null
+    }
+
+    private fun ipv4ToInt(ip: String): Int? {
+        val parts = ip.split('.')
+        if (parts.size != 4) return null
+        val o0 = parts[0].toIntOrNull() ?: return null
+        val o1 = parts[1].toIntOrNull() ?: return null
+        val o2 = parts[2].toIntOrNull() ?: return null
+        val o3 = parts[3].toIntOrNull() ?: return null
+        if (o0 !in 0..255 || o1 !in 0..255 || o2 !in 0..255 || o3 !in 0..255) return null
+        return (o0 shl 24) or (o1 shl 16) or (o2 shl 8) or o3
+    }
+
     class HighThroughputSocketFactory : SocketFactory() {
         private val delegate = getDefault()
 
@@ -125,11 +174,49 @@ object TlsCertManager {
             return socket
         }
 
-        override fun createSocket(): Socket = tune(delegate.createSocket())
-        override fun createSocket(host: String, port: Int): Socket = tune(delegate.createSocket(host, port))
+        /**
+         * Wraps an unconnected [Socket] so that when `OkHttp` calls `socket.connect(endpoint, timeout)`,
+         * we automatically bind to the local USB Tethering / Hotspot / Wi-Fi interface on the same
+         * subnet as the destination IP before connecting.
+         */
+        override fun createSocket(): Socket = tune(
+            object : Socket() {
+                override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                    val inetAddr = (endpoint as? java.net.InetSocketAddress)?.address
+                    val hostIp = inetAddr?.hostAddress
+                        ?: (endpoint as? java.net.InetSocketAddress)?.hostString
+                    if (!isBound && !hostIp.isNullOrBlank()) {
+                        val localBind = resolveBestLocalAddressForPeer(hostIp)
+                        if (localBind != null) {
+                            runCatching { bind(java.net.InetSocketAddress(localBind, 0)) }
+                        }
+                    }
+                    super.connect(endpoint, timeout)
+                }
+            }
+        )
+
+        override fun createSocket(host: String, port: Int): Socket {
+            val localBind = resolveBestLocalAddressForPeer(host)
+            return if (localBind != null) {
+                tune(delegate.createSocket(host, port, localBind, 0))
+            } else {
+                tune(delegate.createSocket(host, port))
+            }
+        }
+
         override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
             tune(delegate.createSocket(host, port, localHost, localPort))
-        override fun createSocket(host: InetAddress, port: Int): Socket = tune(delegate.createSocket(host, port))
+
+        override fun createSocket(host: InetAddress, port: Int): Socket {
+            val localBind = resolveBestLocalAddressForPeer(host.hostAddress)
+            return if (localBind != null) {
+                tune(delegate.createSocket(host, port, localBind, 0))
+            } else {
+                tune(delegate.createSocket(host, port))
+            }
+        }
+
         override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
             tune(delegate.createSocket(address, port, localAddress, localPort))
     }

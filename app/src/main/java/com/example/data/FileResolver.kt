@@ -2,6 +2,8 @@ package com.example.data
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -14,6 +16,17 @@ import com.example.network.NetworkUtils
 import com.example.root.RootTurboManager
 import java.io.File
 import java.util.Locale
+
+data class SendableApkAppItem(
+    val packageName: String,
+    val label: String,
+    val versionName: String,
+    val versionCode: Long,
+    val apkPath: String,
+    val apkSizeBytes: Long,
+    val isSystemApp: Boolean,
+    val lastUpdatedMs: Long
+)
 
 /**
  * Resolves URIs from Android Photo Picker, Share Sheet (`ACTION_SEND`/`ACTION_SEND_MULTIPLE`),
@@ -782,6 +795,142 @@ class FileResolver(
             textContent = text,
             lastModified = System.currentTimeMillis()
         )
+    }
+
+    /**
+     * Lists installed applications whose base `.apk` installer is readable via standard Android
+     * `PackageManager` (no root required). Uses `ACTION_MAIN` + `CATEGORY_LAUNCHER` queries
+     * alongside `getInstalledApplications` so all launchable user & system apps are visible.
+     */
+    @Suppress("DEPRECATION")
+    fun listSendableInstalledApks(): List<SendableApkAppItem> {
+        val pm = context.packageManager
+        val discoveredPackages = LinkedHashSet<String>()
+
+        runCatching {
+            val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val activities = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                pm.queryIntentActivities(launcherIntent, 0)
+            }
+            for (resolveInfo in activities) {
+                val pkg = resolveInfo.activityInfo?.packageName
+                if (!pkg.isNullOrBlank()) {
+                    discoveredPackages.add(pkg)
+                }
+            }
+        }
+
+        runCatching {
+            val apps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                pm.getInstalledApplications(0)
+            }
+            for (appInfo in apps) {
+                val pkg = appInfo.packageName
+                if (!pkg.isNullOrBlank()) {
+                    discoveredPackages.add(pkg)
+                }
+            }
+        }
+
+        val items = mutableListOf<SendableApkAppItem>()
+        for (pkg in discoveredPackages) {
+            runCatching {
+                val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L))
+                } else {
+                    pm.getPackageInfo(pkg, 0)
+                }
+                val appInfo = pkgInfo.applicationInfo ?: return@runCatching
+                val apkPath = (appInfo.publicSourceDir?.takeIf { it.isNotBlank() } ?: appInfo.sourceDir)
+                    ?.takeIf { it.isNotBlank() } ?: return@runCatching
+                val apkFile = File(apkPath)
+                if (!apkFile.exists() || !apkFile.isFile || !apkFile.canRead()) return@runCatching
+                val apkSize = apkFile.length().coerceAtLeast(0L)
+                if (apkSize <= 0L) return@runCatching
+
+                val rawLabel = runCatching { pm.getApplicationLabel(appInfo).toString().trim() }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: pkg.substringAfterLast('.')
+
+                val versionName = pkgInfo.versionName?.trim()?.takeIf { it.isNotBlank() } ?: "1.0"
+                val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    pkgInfo.longVersionCode
+                } else {
+                    pkgInfo.versionCode.toLong()
+                }
+                val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                    (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+
+                items.add(
+                    SendableApkAppItem(
+                        packageName = pkg,
+                        label = rawLabel,
+                        versionName = versionName,
+                        versionCode = versionCode,
+                        apkPath = apkFile.absolutePath,
+                        apkSizeBytes = apkSize,
+                        isSystemApp = isSystem,
+                        lastUpdatedMs = pkgInfo.lastUpdateTime.takeIf { it > 0L } ?: apkFile.lastModified()
+                    )
+                )
+            }
+        }
+
+        return items.sortedWith(
+            compareBy<SendableApkAppItem> { it.isSystemApp }
+                .thenBy { it.label.lowercase(Locale.US) }
+                .thenBy { it.packageName.lowercase(Locale.US) }
+        )
+    }
+
+    /**
+     * Converts selected installed apps into `SelectedTransferItem` entries with clean
+     * `<AppName>_v<Version>.apk` filenames and standard `file://` URIs pointing to the
+     * world-readable base APK installer.
+     */
+    fun resolveApkAppItems(apps: List<SendableApkAppItem>): List<SelectedTransferItem> {
+        if (apps.isEmpty()) return emptyList()
+        val out = mutableListOf<SelectedTransferItem>()
+        for (app in apps) {
+            val apkFile = File(app.apkPath)
+            if (!apkFile.exists() || !apkFile.isFile || !apkFile.canRead()) continue
+            val cleanLabel = app.label
+                .replace(Regex("[^A-Za-z0-9._\\- ]"), "")
+                .trim()
+                .replace(Regex("\\s+"), "_")
+                .ifBlank { app.packageName }
+            val cleanVer = app.versionName
+                .replace(Regex("[^A-Za-z0-9._\\-]"), "_")
+                .trim('_')
+                .ifBlank { app.versionCode.toString() }
+            val fileName = NetworkUtils.sanitizeFileName("${cleanLabel}_v${cleanVer}.apk")
+            val size = apkFile.length().coerceAtLeast(app.apkSizeBytes)
+            val lastMod = app.lastUpdatedMs.takeIf { it > 0L } ?: apkFile.lastModified()
+            val deterministicId = NetworkUtils.deterministicId(
+                "apk",
+                app.packageName,
+                app.versionCode.toString(),
+                size.toString(),
+                apkFile.absolutePath
+            )
+            out.add(
+                SelectedTransferItem(
+                    id = deterministicId,
+                    fileName = fileName,
+                    relativePath = null,
+                    size = size,
+                    mimeType = "application/vnd.android.package-archive",
+                    uriString = Uri.fromFile(apkFile).toString(),
+                    lastModified = lastMod
+                )
+            )
+        }
+        return out
     }
 
     private fun guessMimeType(fileName: String): String {

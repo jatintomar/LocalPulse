@@ -6,6 +6,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
 import com.example.network.NetworkUtils
+import com.example.network.TlsCertManager
 import com.squareup.moshi.JsonClass
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -102,6 +103,9 @@ data class RootTurboTransferState(
     val peerAddress: String? = null,
     val currentSectionLabel: String = "",
     val bytesTransferred: Long = 0L,
+    val totalBytesToTransfer: Long = 0L,
+    val totalFilesToTransfer: Int = 0,
+    val completedFilesCount: Int = 0,
     val bytesPerSecond: Long = 0L,
     val startedAtMs: Long = 0L,
     val completedAppsCount: Int = 0,
@@ -110,10 +114,22 @@ data class RootTurboTransferState(
     val skippedBytesSaved: Long = 0L,
     val compressionSavedBytes: Long = 0L,
     val activeStreamsCount: Int = 1,
+    val isMultipathActive: Boolean = false,
+    val multipathSummary: String = "",
     val boostActive: Boolean = false,
     val errorMessage: String? = null,
     val recentLogs: List<String> = emptyList()
-)
+) {
+    val progressFraction: Float
+        get() = if (totalBytesToTransfer > 0L) {
+            (bytesTransferred.toDouble() / totalBytesToTransfer.toDouble()).toFloat().coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+
+    val remainingBytes: Long
+        get() = (totalBytesToTransfer - bytesTransferred).coerceAtLeast(0L)
+}
 
 @JsonClass(generateAdapter = true)
 data class RootTurboHandshakeDto(
@@ -141,7 +157,8 @@ private sealed class CloneWorkTask {
         val phase: RootClonePhase,
         val label: String,
         val relativePaths: List<String>,
-        val allowCompression: Boolean
+        val allowCompression: Boolean,
+        val fileCount: Int = 0
     ) : CloneWorkTask()
 
     data class AppBundle(
@@ -170,6 +187,7 @@ class RootTurboStreamEngine(
         private const val PROTOCOL_MAGIC_V1 = 0x4C505431 // "LPT1"
         private const val PROTOCOL_MAGIC_V2 = 0x4C505432 // "LPT2" control
         private const val PROTOCOL_WORKER_V2 = 0x4C505732 // "LPW2" parallel worker
+        private const val PROTOCOL_PROBE_SPACE = 0x4C505350 // "LPSP" free space probe
 
         // Crash-safe buffer sizing prevents kernel skb/LMKD OOM and watchdog panics on sustained USB 3.2 runs
         private const val SOCKET_BUF_BYTES = 2 * 1024 * 1024 // 2 MB
@@ -185,6 +203,7 @@ class RootTurboStreamEngine(
         private const val SECTION_SELECTED_ENTRIES: Byte = 6
         private const val CMD_QUERY_INDEX: Byte = 10
         private const val CMD_FINALIZE_MEDIA: Byte = 11
+        private const val CMD_UPDATE_PLAN: Byte = 12
         private const val SECTION_END: Byte = 99
 
         private const val CHUNK_FLAG_RAW: Byte = 0
@@ -220,6 +239,8 @@ class RootTurboStreamEngine(
         val handshake: RootTurboHandshakeDto,
         val startedAtMs: Long,
         val totalReceivedBytes: AtomicLong = AtomicLong(0L),
+        val totalPlannedBytes: AtomicLong = AtomicLong(0L),
+        val totalPlannedFiles: AtomicInteger = AtomicInteger(0),
         val windowBytes: AtomicLong = AtomicLong(0L),
         val windowStartMs: AtomicLong = AtomicLong(System.currentTimeMillis()),
         val lastUiEmitMs: AtomicLong = AtomicLong(0L),
@@ -405,9 +426,10 @@ class RootTurboStreamEngine(
         if (!options.hasAnythingSelected) return
         cancelFlag.set(false)
 
-        val streamCount = options.parallelStreams.coerceIn(1, 3)
         val primaryIp = targetIp.trim()
         val secondaryIp = options.secondaryTargetIp.trim().takeIf { it.isNotEmpty() && it != primaryIp }
+        val maxStreams = if (secondaryIp != null) 6 else 4
+        val streamCount = options.parallelStreams.coerceIn(1, maxStreams)
 
         saveCheckpointToDisk(
             RootCloneCheckpoint(
@@ -435,9 +457,30 @@ class RootTurboStreamEngine(
             }.distinct()
 
             val linkLabel = if (secondaryIp != null) {
-                "$primaryIp + $secondaryIp (Dual-Link)"
+                "$primaryIp + $secondaryIp (Dual-Path Multipath)"
             } else {
                 "$primaryIp:$ROOT_TURBO_PORT"
+            }
+
+            // Build multipath worker allocation (e.g., 2:1 weighting favoring primary USB NCM/RNDIS link + secondary Wi-Fi link)
+            val workerEndpoints = buildList {
+                if (secondaryIp != null && streamCount >= 2) {
+                    for (i in 0 until streamCount) {
+                        // Every 3rd stream (or 2nd when streamCount==2) uses secondary Wi-Fi link, rest use primary USB link
+                        val useSecondary = if (streamCount == 2) (i == 1) else (i % 3 == 2)
+                        add(if (useSecondary) secondaryIp else primaryIp)
+                    }
+                } else {
+                    repeat(streamCount) { add(primaryIp) }
+                }
+            }
+            val primaryStreams = workerEndpoints.count { it == primaryIp }
+            val secondaryStreams = workerEndpoints.count { it == secondaryIp }
+            val multipathActive = secondaryIp != null && secondaryStreams > 0
+            val multipathDesc = if (multipathActive) {
+                "${primaryStreams}x USB/Primary + ${secondaryStreams}x Wi-Fi/Secondary"
+            } else {
+                "${streamCount}x Single-Path"
             }
 
             _state.value = RootTurboTransferState(
@@ -450,9 +493,11 @@ class RootTurboStreamEngine(
                 startedAtMs = startedAt,
                 totalAppsCount = allPackages.size,
                 activeStreamsCount = streamCount,
+                isMultipathActive = multipathActive,
+                multipathSummary = multipathDesc,
                 recentLogs = listOf(
-                    "Connecting $streamCount parallel stream(s) to $linkLabel" +
-                        if (options.skipExistingFiles) " • Incremental Sync ON" else ""
+                    "Connecting $streamCount stream(s) ($multipathDesc) to $linkLabel" +
+                        if (options.skipExistingFiles) " • Delta Sync ON" else " • Full Overwrite Mode"
                 )
             )
 
@@ -464,6 +509,9 @@ class RootTurboStreamEngine(
             }
 
             val totalSentBytes = AtomicLong(0L)
+            val totalPlannedBytes = AtomicLong(0L)
+            val totalPlannedFiles = AtomicInteger(0)
+            val completedFilesCount = AtomicInteger(0)
             val windowBytes = AtomicLong(0L)
             val windowStart = AtomicLong(System.currentTimeMillis())
             val lastUiEmit = AtomicLong(0L)
@@ -490,10 +538,14 @@ class RootTurboStreamEngine(
                         if (elapsed >= 1500L && windowStart.compareAndSet(winStartVal, now)) {
                             windowBytes.set(0L)
                         }
+                        val planned = totalPlannedBytes.get()
                         _state.value = _state.value.copy(
                             phase = phase,
                             currentSectionLabel = label,
                             bytesTransferred = totalNow,
+                            totalBytesToTransfer = if (planned > 0L) maxOf(planned, totalNow) else 0L,
+                            totalFilesToTransfer = totalPlannedFiles.get(),
+                            completedFilesCount = completedFilesCount.get(),
                             bytesPerSecond = speed,
                             skippedFilesCount = skippedFilesCount.get(),
                             skippedBytesSaved = skippedBytesSaved.get(),
@@ -535,16 +587,20 @@ class RootTurboStreamEngine(
                     throw IllegalStateException("Receiver declined Root Turbo V2 handshake")
                 }
 
-                // 2) Open worker connections (spread across primaryIp and optional secondaryIp)
+                // 2) Open worker connections (spread across primaryIp and optional secondaryIp with fallback if 2nd link is unreachable)
                 val sessionIdBytes = sessionId.toByteArray(Charsets.UTF_8)
-                val endpoints = if (secondaryIp != null) {
-                    listOf(primaryIp, secondaryIp)
-                } else {
-                    listOf(primaryIp)
-                }
                 for (i in 0 until streamCount) {
-                    val ep = endpoints[i % endpoints.size]
-                    val ws = openTurboSocket(ep).also { trackSocket(it) }
+                    val requestedEp = workerEndpoints[i]
+                    val ws = try {
+                        openTurboSocket(requestedEp)
+                    } catch (e: Exception) {
+                        if (requestedEp != primaryIp) {
+                            appendLog("2nd link ($requestedEp) unreachable for worker #${i + 1}, falling back to $primaryIp")
+                            openTurboSocket(primaryIp)
+                        } else {
+                            throw e
+                        }
+                    }.also { trackSocket(it) }
                     val wOut = DataOutputStream(BufferedOutputStream(ws.getOutputStream(), CHUNK_BUF_BYTES))
                     wOut.writeInt(PROTOCOL_WORKER_V2)
                     wOut.writeInt(sessionIdBytes.size)
@@ -552,7 +608,7 @@ class RootTurboStreamEngine(
                     wOut.flush()
                     workerSockets.add(ws)
                 }
-                appendLog("Established 1 control + $streamCount parallel data stream(s)")
+                appendLog("Established 1 control + $streamCount parallel data stream(s) ($multipathDesc)")
 
                 // 3) Plan work tasks (using incremental index comparison if enabled)
                 val taskQueue = Channel<CloneWorkTask>(Channel.UNLIMITED)
@@ -569,6 +625,8 @@ class RootTurboStreamEngine(
                         ctrlOut = ctrlOut,
                         ctrlInp = ctrlInp,
                         taskQueue = taskQueue,
+                        totalPlannedBytes = totalPlannedBytes,
+                        totalPlannedFiles = totalPlannedFiles,
                         skippedFilesCount = skippedFilesCount,
                         skippedBytesSaved = skippedBytesSaved,
                         reportProgress = ::reportProgress
@@ -587,6 +645,8 @@ class RootTurboStreamEngine(
                         ctrlOut = ctrlOut,
                         ctrlInp = ctrlInp,
                         taskQueue = taskQueue,
+                        totalPlannedBytes = totalPlannedBytes,
+                        totalPlannedFiles = totalPlannedFiles,
                         skippedFilesCount = skippedFilesCount,
                         skippedBytesSaved = skippedBytesSaved,
                         reportProgress = ::reportProgress
@@ -605,6 +665,8 @@ class RootTurboStreamEngine(
                         ctrlOut = ctrlOut,
                         ctrlInp = ctrlInp,
                         taskQueue = taskQueue,
+                        totalPlannedBytes = totalPlannedBytes,
+                        totalPlannedFiles = totalPlannedFiles,
                         skippedFilesCount = skippedFilesCount,
                         skippedBytesSaved = skippedBytesSaved,
                         reportProgress = ::reportProgress
@@ -619,10 +681,21 @@ class RootTurboStreamEngine(
                         ctrlOut = ctrlOut,
                         ctrlInp = ctrlInp,
                         taskQueue = taskQueue,
+                        totalPlannedBytes = totalPlannedBytes,
+                        totalPlannedFiles = totalPlannedFiles,
                         skippedFilesCount = skippedFilesCount,
                         skippedBytesSaved = skippedBytesSaved,
                         reportProgress = ::reportProgress
                     )
+                }
+
+                if (allPackages.isNotEmpty()) {
+                    reportProgress(0L, RootClonePhase.INDEXING, "Measuring ${allPackages.size} selected app(s)...", true)
+                    val appBytes = estimateSelectedPackagesBytes(allPackages)
+                    if (appBytes > 0L) {
+                        totalPlannedBytes.addAndGet(appBytes)
+                    }
+                    totalPlannedFiles.addAndGet(allPackages.size)
                 }
 
                 for (pkg in allPackages) {
@@ -634,6 +707,22 @@ class RootTurboStreamEngine(
                     )
                 }
                 taskQueue.close()
+
+                // Broadcast total planned data & file count to receiver over control channel
+                val finalPlannedBytes = totalPlannedBytes.get()
+                val finalPlannedFiles = totalPlannedFiles.get()
+                ctrlOut.writeByte(CMD_UPDATE_PLAN.toInt())
+                ctrlOut.writeLong(finalPlannedBytes)
+                ctrlOut.writeInt(finalPlannedFiles)
+                ctrlOut.flush()
+
+                _state.value = _state.value.copy(
+                    totalBytesToTransfer = finalPlannedBytes,
+                    totalFilesToTransfer = finalPlannedFiles
+                )
+                if (finalPlannedBytes > 0L) {
+                    appendLog("Total to transfer: ${NetworkUtils.formatBytes(finalPlannedBytes)} ($finalPlannedFiles items)")
+                }
 
                 // 4) Run parallel worker coroutines draining the task queue concurrently
                 coroutineScope {
@@ -654,6 +743,10 @@ class RootTurboStreamEngine(
                                                 compressionSavedBytes = compressionSavedBytes,
                                                 onBytes = { reportProgress(it, task.phase, task.label) }
                                             )
+                                            if (task.fileCount > 0) {
+                                                completedFilesCount.addAndGet(task.fileCount)
+                                                reportProgress(0L, task.phase, task.label, true)
+                                            }
                                         }
                                         is CloneWorkTask.AppBundle -> {
                                             streamAppBundleTask(
@@ -666,6 +759,7 @@ class RootTurboStreamEngine(
                                                 compressionSavedBytes = compressionSavedBytes,
                                                 reportProgress = ::reportProgress
                                             )
+                                            completedFilesCount.incrementAndGet()
                                         }
                                     }
                                 }
@@ -693,12 +787,16 @@ class RootTurboStreamEngine(
                 if (ackOk) {
                     clearCheckpoint()
                 }
+                val doneBytes = totalSentBytes.get()
                 _state.value = _state.value.copy(
                     isRunning = false,
                     isSending = false,
                     boostActive = false,
                     phase = if (ackOk) RootClonePhase.COMPLETED else RootClonePhase.FAILED,
-                    bytesTransferred = totalSentBytes.get(),
+                    bytesTransferred = doneBytes,
+                    totalBytesToTransfer = maxOf(totalPlannedBytes.get(), doneBytes),
+                    totalFilesToTransfer = totalPlannedFiles.get(),
+                    completedFilesCount = totalPlannedFiles.get(),
                     bytesPerSecond = 0L,
                     skippedFilesCount = skippedFilesCount.get(),
                     skippedBytesSaved = skippedBytesSaved.get(),
@@ -761,8 +859,67 @@ class RootTurboStreamEngine(
             runCatching { sendBufferSize = SOCKET_BUF_BYTES }
             runCatching { receiveBufferSize = SOCKET_BUF_BYTES }
             runCatching { tcpNoDelay = true }
+            // Bind to the matching local USB Tethering / Hotspot / Wi-Fi interface IP so Android
+            // routes traffic directly over USB NCM/RNDIS even when Wi-Fi or Mobile Data is active.
+            runCatching {
+                val localAddr = TlsCertManager.resolveBestLocalAddressForPeer(ip)
+                if (localAddr != null) {
+                    bind(InetSocketAddress(localAddr, 0))
+                }
+            }
             connect(InetSocketAddress(ip, ROOT_TURBO_PORT), 10_000)
         }
+    }
+
+    /**
+     * Queries the receiver's available free disk space in bytes on `/data/media/0` over TCP port 53318.
+     * Returns null if the receiver is not armed or unreachable.
+     */
+    suspend fun queryReceiverFreeSpaceBytes(targetIp: String): Long? = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val cleanIp = targetIp.trim()
+        if (cleanIp.isBlank()) return@withContext null
+        runCatching {
+            val sock = Socket().apply {
+                soTimeout = 4000
+                runCatching {
+                    val localAddr = TlsCertManager.resolveBestLocalAddressForPeer(cleanIp)
+                    if (localAddr != null) bind(InetSocketAddress(localAddr, 0))
+                }
+                connect(InetSocketAddress(cleanIp, ROOT_TURBO_PORT), 3500)
+            }
+            sock.use { s ->
+                val out = DataOutputStream(s.getOutputStream())
+                val inp = DataInputStream(s.getInputStream())
+                out.writeInt(PROTOCOL_PROBE_SPACE)
+                out.flush()
+                val ack = inp.readInt()
+                if (ack == PROTOCOL_PROBE_SPACE) inp.readLong().takeIf { it > 0L } else null
+            }
+        }.getOrNull()
+    }
+
+    private suspend fun estimateSelectedPackagesBytes(packages: List<String>): Long {
+        if (packages.isEmpty()) return 0L
+        val quoted = packages.joinToString(" ") { rootManager.shellQuote(it) }
+        val script = """
+            TOTAL_KB=0
+            for pkg in $quoted; do
+                FIRST=${'$'}(pm path "${'$'}pkg" 2>/dev/null | head -n 1 | sed 's/^package://')
+                if [ -n "${'$'}FIRST" ]; then
+                    DIR=${'$'}(dirname "${'$'}FIRST")
+                    KB=${'$'}(du -sk "${'$'}DIR" 2>/dev/null | awk '{print $1}')
+                    TOTAL_KB=${'$'}((TOTAL_KB + ${'$'}{KB:-0}))
+                fi
+                if [ -d "/data/data/${'$'}pkg" ]; then
+                    DKB=${'$'}(du -sk "/data/data/${'$'}pkg" 2>/dev/null | awk '{print $1}')
+                    TOTAL_KB=${'$'}((TOTAL_KB + ${'$'}{DKB:-0}))
+                fi
+            done
+            echo "${'$'}TOTAL_KB"
+        """.trimIndent()
+        val res = rootManager.runRootCommand(script, timeoutSeconds = 25)
+        val kb = res.stdout.lines().lastOrNull { it.trim().all(Char::isDigit) && it.trim().isNotEmpty() }?.trim()?.toLongOrNull() ?: 0L
+        return kb * 1024L
     }
 
     private suspend fun enqueueDirectoryWork(
@@ -776,12 +933,20 @@ class RootTurboStreamEngine(
         ctrlOut: DataOutputStream,
         ctrlInp: DataInputStream,
         taskQueue: Channel<CloneWorkTask>,
+        totalPlannedBytes: AtomicLong,
+        totalPlannedFiles: AtomicInteger,
         skippedFilesCount: AtomicInteger,
         skippedBytesSaved: AtomicLong,
         reportProgress: (Long, RootClonePhase, String, Boolean) -> Unit
     ) {
         ensureActiveTransfer()
         if (!skipExisting) {
+            reportProgress(0L, RootClonePhase.INDEXING, "Calculating total size of $displayName...", true)
+            val localEntries = scanLocalIndexForScope(scopeId)
+            val scopeBytes = localEntries.sumOf { it.size }
+            val scopeFiles = localEntries.size
+            totalPlannedBytes.addAndGet(scopeBytes)
+            totalPlannedFiles.addAndGet(scopeFiles)
             // Classic full stream as a single task
             val fullPaths = when (scopeId) {
                 SCOPE_INTERNAL_STORAGE -> listOf("__FULL_INTERNAL__")
@@ -795,7 +960,8 @@ class RootTurboStreamEngine(
                     phase = phase,
                     label = "Streaming $displayName...",
                     relativePaths = fullPaths,
-                    allowCompression = allowCompression
+                    allowCompression = allowCompression,
+                    fileCount = scopeFiles
                 )
             )
             return
@@ -829,18 +995,22 @@ class RootTurboStreamEngine(
             }
         }
 
+        val plannedScopeBytes = toTransfer.sumOf { it.size }
+        totalPlannedBytes.addAndGet(plannedScopeBytes)
+        totalPlannedFiles.addAndGet(toTransfer.size)
+
         if (localSkipped > 0) {
             skippedFilesCount.addAndGet(localSkipped)
             skippedBytesSaved.addAndGet(localSavedBytes)
             reportProgress(0L, RootClonePhase.INDEXING, "Skipped $localSkipped unchanged files in $displayName", true)
-            appendLog("$displayName: skipping $localSkipped unchanged (${NetworkUtils.formatBytes(localSavedBytes)}), sending ${toTransfer.size} file(s)")
+            appendLog("$displayName: skipping $localSkipped unchanged (${NetworkUtils.formatBytes(localSavedBytes)}), sending ${toTransfer.size} file(s) (${NetworkUtils.formatBytes(plannedScopeBytes)})")
         } else {
-            appendLog("$displayName: queuing ${toTransfer.size} file(s) across parallel streams")
+            appendLog("$displayName: queuing ${toTransfer.size} file(s) (${NetworkUtils.formatBytes(plannedScopeBytes)}) across parallel streams")
         }
 
         if (toTransfer.isEmpty()) return
 
-        // Slice changed/missing files into ~96 MB / 250-file micro-batches for resumable parallel streaming
+        // Slice changed/missing files into ~64 MB / 200-file micro-batches for resumable parallel streaming
         var currentBatch = mutableListOf<String>()
         var currentBytes = 0L
         var batchIdx = 1
@@ -856,7 +1026,8 @@ class RootTurboStreamEngine(
                         phase = phase,
                         label = "Streaming $displayName (batch #$batchIdx)...",
                         relativePaths = currentBatch,
-                        allowCompression = allowCompression
+                        allowCompression = allowCompression,
+                        fileCount = currentBatch.size
                     )
                 )
                 batchIdx++
@@ -872,7 +1043,8 @@ class RootTurboStreamEngine(
                     phase = phase,
                     label = "Streaming $displayName (batch #$batchIdx)...",
                     relativePaths = currentBatch,
-                    allowCompression = allowCompression
+                    allowCompression = allowCompression,
+                    fileCount = currentBatch.size
                 )
             )
         }
@@ -885,6 +1057,8 @@ class RootTurboStreamEngine(
         ctrlOut: DataOutputStream,
         ctrlInp: DataInputStream,
         taskQueue: Channel<CloneWorkTask>,
+        totalPlannedBytes: AtomicLong,
+        totalPlannedFiles: AtomicInteger,
         skippedFilesCount: AtomicInteger,
         skippedBytesSaved: AtomicLong,
         reportProgress: (Long, RootClonePhase, String, Boolean) -> Unit
@@ -911,8 +1085,17 @@ class RootTurboStreamEngine(
         }
 
         if (!skipExisting) {
+            reportProgress(0L, RootClonePhase.INDEXING, "Calculating size of selected files/folders...", true)
             var batchIdx = 1
             for ((baseDir, targets) in groupedByBase) {
+                val quotedTargets = targets.joinToString(" ") { rootManager.shellQuote(it) }
+                val scanCmd = """
+                    cd ${rootManager.shellQuote(baseDir)} 2>/dev/null || exit 0
+                    find $quotedTargets -type f ! -path '*/.trashed*' ! -path '*/.thumbnails*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
+                """.trimIndent()
+                val entries = parseRawIndexLines(rootManager.runRootCommand(scanCmd, timeoutSeconds = 60).stdout)
+                totalPlannedBytes.addAndGet(entries.sumOf { it.size })
+                totalPlannedFiles.addAndGet(entries.size)
                 taskQueue.trySend(
                     CloneWorkTask.TarBatch(
                         sectionType = SECTION_SELECTED_ENTRIES,
@@ -920,7 +1103,8 @@ class RootTurboStreamEngine(
                         phase = RootClonePhase.STREAMING_SELECTED,
                         label = "Streaming selected files/folders (group #$batchIdx)...",
                         relativePaths = targets,
-                        allowCompression = allowCompression
+                        allowCompression = allowCompression,
+                        fileCount = entries.size
                     )
                 )
                 batchIdx++
@@ -962,6 +1146,8 @@ class RootTurboStreamEngine(
                     toTransfer.add(entry)
                 }
             }
+            totalPlannedBytes.addAndGet(toTransfer.sumOf { it.size })
+            totalPlannedFiles.addAndGet(toTransfer.size)
             var currentBatch = mutableListOf<String>()
             var currentBytes = 0L
             for (entry in toTransfer) {
@@ -976,7 +1162,8 @@ class RootTurboStreamEngine(
                             phase = RootClonePhase.STREAMING_SELECTED,
                             label = "Streaming selected files/folders (batch #$batchIdx)...",
                             relativePaths = currentBatch,
-                            allowCompression = allowCompression
+                            allowCompression = allowCompression,
+                            fileCount = currentBatch.size
                         )
                     )
                     batchIdx++
@@ -992,7 +1179,8 @@ class RootTurboStreamEngine(
                         phase = RootClonePhase.STREAMING_SELECTED,
                         label = "Streaming selected files/folders (batch #$batchIdx)...",
                         relativePaths = currentBatch,
-                        allowCompression = allowCompression
+                        allowCompression = allowCompression,
+                        fileCount = currentBatch.size
                     )
                 )
                 batchIdx++
@@ -1231,6 +1419,13 @@ class RootTurboStreamEngine(
                 PROTOCOL_MAGIC_V2 -> handleControlV2(client, inp, out)
                 PROTOCOL_WORKER_V2 -> handleWorkerV2(inp)
                 PROTOCOL_MAGIC_V1 -> handleLegacyV1(client, inp, out)
+                PROTOCOL_PROBE_SPACE -> {
+                    val res = rootManager.runRootCommand("df -Pk /data/media/0 2>/dev/null | tail -n 1 | awk '{print \$4}'", timeoutSeconds = 6)
+                    val freeKb = res.stdout.lines().lastOrNull { it.trim().all(Char::isDigit) && it.trim().isNotEmpty() }?.trim()?.toLongOrNull() ?: 0L
+                    out.writeInt(PROTOCOL_PROBE_SPACE)
+                    out.writeLong(freeKb * 1024L)
+                    out.flush()
+                }
                 else -> throw IllegalStateException("Unsupported Root Turbo protocol magic")
             }
         } catch (e: Exception) {
@@ -1285,7 +1480,7 @@ class RootTurboStreamEngine(
             bytesPerSecond = 0L,
             completedAppsCount = 0,
             totalAppsCount = handshake.totalAppPackages,
-            activeStreamsCount = handshake.parallelStreams.coerceIn(1, 4),
+            activeStreamsCount = handshake.parallelStreams.coerceIn(1, 6),
             compressionSavedBytes = 0L,
             boostActive = boostSession?.applied == true,
             errorMessage = null,
@@ -1317,6 +1512,19 @@ class RootTurboStreamEngine(
                         if (compressed.isNotEmpty()) out.write(compressed)
                         out.flush()
                     }
+                    CMD_UPDATE_PLAN -> {
+                        val plannedBytes = inp.readLong().coerceAtLeast(0L)
+                        val plannedFiles = inp.readInt().coerceAtLeast(0)
+                        ctx.totalPlannedBytes.set(plannedBytes)
+                        ctx.totalPlannedFiles.set(plannedFiles)
+                        _state.value = _state.value.copy(
+                            totalBytesToTransfer = plannedBytes,
+                            totalFilesToTransfer = plannedFiles
+                        )
+                        if (plannedBytes > 0L) {
+                            appendLog("Incoming clone plan: ${NetworkUtils.formatBytes(plannedBytes)} ($plannedFiles items)")
+                        }
+                    }
                     CMD_FINALIZE_MEDIA -> {
                         if (ctx.touchedMediaRoot.get()) {
                             reportReceiveProgress(ctx, 0L, RootClonePhase.RESTORING_PERMISSIONS, "Restoring LocalPulse ownership, SELinux & syncing...", true)
@@ -1337,11 +1545,15 @@ class RootTurboStreamEngine(
                         out.writeInt(PROTOCOL_MAGIC_V2)
                         out.flush()
                         appendLog("Root Turbo V2 clone dumped to Internal Storage/LocalPulse!")
+                        val receivedNow = ctx.totalReceivedBytes.get()
                         _state.value = _state.value.copy(
                             isRunning = false,
                             boostActive = false,
                             phase = RootClonePhase.COMPLETED,
-                            bytesTransferred = ctx.totalReceivedBytes.get(),
+                            bytesTransferred = receivedNow,
+                            totalBytesToTransfer = maxOf(ctx.totalPlannedBytes.get(), receivedNow),
+                            totalFilesToTransfer = ctx.totalPlannedFiles.get(),
+                            completedFilesCount = ctx.totalPlannedFiles.get(),
                             bytesPerSecond = 0L,
                             compressionSavedBytes = ctx.compressionSavedBytes.get(),
                             completedAppsCount = ctx.completedApps.get(),
@@ -1660,11 +1872,14 @@ class RootTurboStreamEngine(
                 if (elapsed >= 1500L && ctx.windowStartMs.compareAndSet(winStart, now)) {
                     ctx.windowBytes.set(0L)
                 }
+                val planned = ctx.totalPlannedBytes.get()
                 _state.value = _state.value.copy(
                     isRunning = true,
                     phase = phase,
                     currentSectionLabel = label,
                     bytesTransferred = totalNow,
+                    totalBytesToTransfer = if (planned > 0L) maxOf(planned, totalNow) else 0L,
+                    totalFilesToTransfer = ctx.totalPlannedFiles.get(),
                     bytesPerSecond = speed,
                     compressionSavedBytes = ctx.compressionSavedBytes.get(),
                     completedAppsCount = ctx.completedApps.get()

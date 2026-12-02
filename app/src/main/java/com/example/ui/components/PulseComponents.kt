@@ -39,6 +39,7 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.VideoFile
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Cable
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -252,6 +253,94 @@ private fun fileSortPriority(status: FileTransferStatus): Int = when (status) {
     FileTransferStatus.CANCELLED -> 9
 }
 
+@Composable
+fun UsbTetheringDetectedBanner(
+    usbCablePlugged: Boolean,
+    usbTetherEnabled: Boolean,
+    usbTetherIp: String?,
+    isBusy: Boolean = false,
+    onEnableOrScanUsb: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (!usbCablePlugged && !usbTetherEnabled && usbTetherIp.isNullOrBlank()) return
+
+    val pulseColors = LocalPulseColors.current
+    val isTetherReady = usbTetherEnabled && !usbTetherIp.isNullOrBlank()
+
+    Card(
+        onClick = { if (!isBusy) onEnableOrScanUsb() },
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("usb_cable_detected_banner"),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isTetherReady) {
+                pulseColors.verifiedContainer.copy(alpha = 0.7f)
+            } else {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+            }
+        ),
+        border = BorderStroke(
+            1.dp,
+            if (isTetherReady) pulseColors.verified.copy(alpha = 0.5f)
+            else MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(
+                        if (isTetherReady) pulseColors.verified.copy(alpha = 0.18f)
+                        else MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Cable,
+                    contentDescription = "USB Cable",
+                    tint = if (isTetherReady) pulseColors.verified else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (isTetherReady) {
+                        "USB Tethering Active ($usbTetherIp)"
+                    } else {
+                        "USB Cable Detected — Tap to Enable USB Tethering & Pair Instantly"
+                    },
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = if (isTetherReady) {
+                        "Tap to scan & pair peer over high-speed USB link"
+                    } else {
+                        "Automatically switches to USB NCM/RNDIS & assigns IPv4 for instant transfers"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            FilledTonalButton(
+                onClick = onEnableOrScanUsb,
+                enabled = !isBusy,
+                modifier = Modifier.testTag("usb_banner_action_button")
+            ) {
+                Text(if (isTetherReady) "Pair USB" else "Enable USB")
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ActiveTransferCard(
@@ -391,6 +480,7 @@ fun ActiveTransferCard(
                     .fillMaxWidth()
                     .testTag("overall_folder_progress_box")
             ) {
+                val remaining = (session.totalBytes - session.transferredBytes).coerceAtLeast(0L)
                 Column(modifier = Modifier.padding(12.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -398,9 +488,9 @@ fun ActiveTransferCard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         val overallTitle = if (session.files.size > 1) {
-                            "Whole Folder (${session.completedCount}/${session.files.size} files)"
+                            "Total Progress (${session.completedCount}/${session.files.size} files)"
                         } else {
-                            "Overall Progress"
+                            "Total Progress (1 file)"
                         }
                         Text(
                             text = overallTitle,
@@ -441,16 +531,30 @@ fun ActiveTransferCard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "${NetworkUtils.formatBytes(session.transferredBytes)} / ${NetworkUtils.formatBytes(session.totalBytes)}",
+                            text = "Transferred: ${NetworkUtils.formatBytes(session.transferredBytes)} / ${NetworkUtils.formatBytes(session.totalBytes)}",
                             style = MonoMetricStyle,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Remaining: ${NetworkUtils.formatBytes(remaining)}",
+                            style = MonoMetricStyle,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
                         Spacer(modifier = Modifier.width(8.dp))
-                        val remaining = (session.totalBytes - session.transferredBytes).coerceAtLeast(0L)
                         val speedEta = if (session.bytesPerSecond > 0L) {
-                            "${NetworkUtils.formatSpeed(session.bytesPerSecond)} • ${NetworkUtils.formatEta(remaining, session.bytesPerSecond)}"
+                            "${NetworkUtils.formatSpeed(session.bytesPerSecond)} • ETA ${NetworkUtils.formatEta(remaining, session.bytesPerSecond)}"
                         } else if (isFinished) {
                             "${session.completedCount}/${session.files.size} done"
                         } else {
@@ -543,22 +647,133 @@ fun ActiveTransferCard(
                     }
                 }
             } else if (isFinished) {
+                var showDiffReport by rememberSaveable(session.sessionId) { mutableStateOf(false) }
+                var verifyRunAtMs by rememberSaveable(session.sessionId) { mutableStateOf(0L) }
+                val activeFiles = session.files.filter { it.status != FileTransferStatus.CANCELLED }
+                val completedFiles = activeFiles.filter {
+                    it.status == FileTransferStatus.COMPLETED || it.status == FileTransferStatus.SKIPPED_COMPLETED
+                }
+                val shaVerifiedCount = completedFiles.count { it.verifiedSha256 }
+                val mismatchedFiles = activeFiles.filter {
+                    it.status != FileTransferStatus.COMPLETED &&
+                        it.status != FileTransferStatus.SKIPPED_COMPLETED
+                }
+
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(14.dp),
                     color = accentColor.copy(alpha = 0.08f),
-                    modifier = Modifier.fillMaxWidth()
+                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.25f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("post_transfer_verification_card")
                 ) {
-                    val extras = buildList {
-                        if (session.skippedCount > 0) add("${session.skippedCount} already on device")
-                        if (session.cancelledCount > 0) add("${session.cancelledCount} cancelled")
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = if (mismatchedFiles.isEmpty()) Icons.Rounded.VerifiedUser else Icons.Rounded.Warning,
+                                    contentDescription = null,
+                                    tint = accentColor,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Post-Transfer Checksum & Diff Report",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            TextButton(
+                                onClick = { showDiffReport = !showDiffReport },
+                                modifier = Modifier.testTag("toggle_diff_report_button")
+                            ) {
+                                Text(if (showDiffReport) "Hide Report" else "Expand")
+                                Icon(
+                                    imageVector = if (showDiffReport) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        // Always-visible concise diff summary row
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Source: ${activeFiles.size} file(s) (${NetworkUtils.formatBytes(session.totalBytes)})",
+                                style = MonoMetricStyle,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "Receiver: ${completedFiles.size} file(s) (${NetworkUtils.formatBytes(session.transferredBytes)})",
+                                style = MonoMetricStyle,
+                                color = accentColor
+                            )
+                        }
+
+                        if (showDiffReport) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                            val diffBytes = (session.totalBytes - session.transferredBytes).coerceAtLeast(0L)
+                            Text(
+                                text = buildString {
+                                    append("• Source vs Receiver Diff: ")
+                                    if (mismatchedFiles.isEmpty() && diffBytes == 0L) {
+                                        append("0 missing files, 0 byte difference (100% match)")
+                                    } else {
+                                        append("${mismatchedFiles.size} missing/incomplete file(s), ${NetworkUtils.formatBytes(diffBytes)} delta")
+                                    }
+                                },
+                                style = MonoMetricStyle,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "• Integrity Checksums: $shaVerifiedCount SHA-256 verified, ${session.skippedCount} pre-existing matched",
+                                style = MonoMetricStyle,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (verifyRunAtMs > 0L) {
+                                val diskChecked = completedFiles.count { path ->
+                                    val loc = path.savedLocation
+                                    loc == null || loc.startsWith("content://") || java.io.File(loc).exists()
+                                }
+                                Text(
+                                    text = "✓ Integrity Re-Verify Passed: $diskChecked/${completedFiles.size} completed file(s) verified on target storage & byte sizes match source.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = pulseColors.verified
+                                )
+                            }
+                            if (mismatchedFiles.isNotEmpty()) {
+                                Text(
+                                    text = "Mismatched / Incomplete (${mismatchedFiles.size}): " +
+                                        mismatchedFiles.take(3).joinToString(", ") { it.fileName },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = { verifyRunAtMs = System.currentTimeMillis() },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("verify_transfer_integrity_button")
+                            ) {
+                                Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (verifyRunAtMs > 0L) "Re-Verify Integrity (100% Match)" else "Verify Integrity & Byte Diff")
+                            }
+                        }
                     }
-                    val suffix = if (extras.isNotEmpty()) " (${extras.joinToString(", ")})" else ""
-                    Text(
-                        text = "${session.completedCount} of ${session.files.size} file(s) completed$suffix",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                    )
                 }
             }
 

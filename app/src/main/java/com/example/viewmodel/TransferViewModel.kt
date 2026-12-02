@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.FileResolver
 import com.example.data.PartialStorageManager
+import com.example.data.SendableApkAppItem
 import com.example.data.SettingsStore
 import com.example.model.ActiveTransferSession
 import com.example.model.AppSettings
@@ -26,7 +27,10 @@ import com.example.network.NetworkReconnectMonitor
 import com.example.network.NetworkUtils
 import com.example.network.ResumableUploadClient
 import com.example.network.TlsCertManager
+import com.example.root.CloneSizeBreakdown
+import com.example.root.CloneVerificationReport
 import com.example.root.InstalledAppItem
+import com.example.root.LocalPulseFolderStatus
 import com.example.root.RootCloneCheckpoint
 import com.example.root.RootCloneOptions
 import com.example.root.RootDirEntry
@@ -34,6 +38,7 @@ import com.example.root.RootEnvironmentStatus
 import com.example.root.RootTurboManager
 import com.example.root.RootTurboStreamEngine
 import com.example.root.RootTurboTransferState
+import com.example.root.StorageCleanupScanResult
 import com.example.service.TransferForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -121,6 +126,42 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     private val _isLoadingInstalledApps = MutableStateFlow(false)
     val isLoadingInstalledApps: StateFlow<Boolean> = _isLoadingInstalledApps.asStateFlow()
+
+    private val _sendableApkApps = MutableStateFlow<List<SendableApkAppItem>>(emptyList())
+    val sendableApkApps: StateFlow<List<SendableApkAppItem>> = _sendableApkApps.asStateFlow()
+
+    private val _isLoadingSendableApks = MutableStateFlow(false)
+    val isLoadingSendableApks: StateFlow<Boolean> = _isLoadingSendableApks.asStateFlow()
+
+    private val _usbCablePlugged = MutableStateFlow(false)
+    val usbCablePlugged: StateFlow<Boolean> = _usbCablePlugged.asStateFlow()
+
+    private val _cloneSizeBreakdown = MutableStateFlow<CloneSizeBreakdown?>(null)
+    val cloneSizeBreakdown: StateFlow<CloneSizeBreakdown?> = _cloneSizeBreakdown.asStateFlow()
+
+    private val _isCalculatingCloneSize = MutableStateFlow(false)
+    val isCalculatingCloneSize: StateFlow<Boolean> = _isCalculatingCloneSize.asStateFlow()
+
+    private val _localPulseRestoreStatus = MutableStateFlow(LocalPulseFolderStatus())
+    val localPulseRestoreStatus: StateFlow<LocalPulseFolderStatus> = _localPulseRestoreStatus.asStateFlow()
+
+    private val _isRestoringLocalPulse = MutableStateFlow(false)
+    val isRestoringLocalPulse: StateFlow<Boolean> = _isRestoringLocalPulse.asStateFlow()
+
+    private val _cloneVerificationReport = MutableStateFlow<CloneVerificationReport?>(null)
+    val cloneVerificationReport: StateFlow<CloneVerificationReport?> = _cloneVerificationReport.asStateFlow()
+
+    private val _isVerifyingClone = MutableStateFlow(false)
+    val isVerifyingClone: StateFlow<Boolean> = _isVerifyingClone.asStateFlow()
+
+    private val _storageCleanupScanResult = MutableStateFlow<StorageCleanupScanResult?>(null)
+    val storageCleanupScanResult: StateFlow<StorageCleanupScanResult?> = _storageCleanupScanResult.asStateFlow()
+
+    private val _isScanningStorageCleanup = MutableStateFlow(false)
+    val isScanningStorageCleanup: StateFlow<Boolean> = _isScanningStorageCleanup.asStateFlow()
+
+    private val _isCleaningStorage = MutableStateFlow(false)
+    val isCleaningStorage: StateFlow<Boolean> = _isCleaningStorage.asStateFlow()
 
     val rootTurboTransferState: StateFlow<RootTurboTransferState> = rootTurboEngine.state
     val pendingRootCloneCheckpoint: StateFlow<RootCloneCheckpoint?> = rootTurboEngine.pendingCheckpoint
@@ -238,6 +279,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     fun refreshNetworkInterfaces() {
         viewModelScope.launch(Dispatchers.IO) {
             _localIps.value = NetworkUtils.getLocalIpv4Addresses()
+            val usbActive = NetworkUtils.getActiveLanInterfaces().any { it.isUsbTether }
+            _usbCablePlugged.value = usbActive || rootTurboManager.detectAndroidUsbPlugged() || _rootStatus.value.usbCablePlugged
         }
     }
 
@@ -430,6 +473,31 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         if (clean.isEmpty()) return
         val item = fileResolver.createTextItem(clean)
         appendSelection(listOf(item))
+    }
+
+    fun loadSendableInstalledApks(forceRefresh: Boolean = false) {
+        if (_isLoadingSendableApks.value) return
+        if (!forceRefresh && _sendableApkApps.value.isNotEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isLoadingSendableApks.value = true
+            _sendableApkApps.value = fileResolver.listSendableInstalledApks()
+            _isLoadingSendableApks.value = false
+        }
+    }
+
+    fun addSelectedApkApps(apps: List<SendableApkAppItem>) {
+        if (apps.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isResolvingSelection.value = true
+            val resolved = fileResolver.resolveApkAppItems(apps)
+            if (resolved.isNotEmpty()) {
+                appendSelection(resolved)
+                emitMessage("Added ${resolved.size} app APK(s) to selection tray")
+            } else {
+                emitMessage("Could not read selected APK installer(s)")
+            }
+            _isResolvingSelection.value = false
+        }
     }
 
     fun removeSelectedItem(id: String) {
@@ -757,7 +825,14 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             _isCheckingRoot.value = true
             _localIps.value = NetworkUtils.getLocalIpv4Addresses()
-            _rootStatus.value = rootTurboManager.inspectEnvironment()
+            val status = rootTurboManager.inspectEnvironment()
+            _rootStatus.value = status
+            _usbCablePlugged.value = status.usbCablePlugged || rootTurboManager.detectAndroidUsbPlugged()
+            if (status.isRootGranted) {
+                _localPulseRestoreStatus.value = rootTurboManager.inspectLocalPulseRestoreFolder(
+                    previousSummary = _localPulseRestoreStatus.value.lastRestoreSummary
+                )
+            }
             _isCheckingRoot.value = false
         }
     }
@@ -770,9 +845,108 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             if (ok) {
                 discoveryManager.triggerImmediateScan()
             }
-            _rootStatus.value = rootTurboManager.inspectEnvironment()
+            val status = rootTurboManager.inspectEnvironment()
+            _rootStatus.value = status
+            _usbCablePlugged.value = status.usbCablePlugged || rootTurboManager.detectAndroidUsbPlugged()
             _isCheckingRoot.value = false
             emitMessage(msg)
+        }
+    }
+
+    fun estimatePreCloneSizeAndSpace(targetIp: String, options: RootCloneOptions) {
+        viewModelScope.launch {
+            _isCalculatingCloneSize.value = true
+            val receiverFree = if (targetIp.isNotBlank()) {
+                rootTurboEngine.queryReceiverFreeSpaceBytes(targetIp)
+            } else null
+            val breakdown = rootTurboManager.estimateCloneSizeBreakdown(
+                options = options,
+                receiverFreeSpaceBytes = receiverFree,
+                receiverIpChecked = targetIp.trim().takeIf { it.isNotEmpty() }
+            )
+            _cloneSizeBreakdown.value = breakdown
+            _isCalculatingCloneSize.value = false
+            val totalStr = NetworkUtils.formatBytes(breakdown.totalSelectedBytes)
+            val spaceMsg = if (receiverFree != null) {
+                " • Receiver Free: ${NetworkUtils.formatBytes(receiverFree)}"
+            } else ""
+            emitMessage("Estimated Clone Size: $totalStr$spaceMsg")
+        }
+    }
+
+    fun refreshLocalPulseRestoreStatus() {
+        viewModelScope.launch {
+            if (_rootStatus.value.isRootGranted) {
+                _localPulseRestoreStatus.value = rootTurboManager.inspectLocalPulseRestoreFolder(
+                    previousSummary = _localPulseRestoreStatus.value.lastRestoreSummary
+                )
+            }
+        }
+    }
+
+    fun restoreFromLocalPulseFolder(
+        restoreAndroidDataAndObb: Boolean = true,
+        restoreWhatsAppMedia: Boolean = true,
+        restoreUserFoldersToRoot: Boolean = true,
+        installBackedUpApks: Boolean = true
+    ) {
+        viewModelScope.launch {
+            _isRestoringLocalPulse.value = true
+            val (ok, msg) = rootTurboManager.restoreFromLocalPulseFolder(
+                restoreAndroidDataAndObb = restoreAndroidDataAndObb,
+                restoreWhatsAppMedia = restoreWhatsAppMedia,
+                restoreUserFoldersToRoot = restoreUserFoldersToRoot,
+                installBackedUpApks = installBackedUpApks
+            )
+            _localPulseRestoreStatus.value = rootTurboManager.inspectLocalPulseRestoreFolder(
+                previousSummary = msg
+            )
+            _isRestoringLocalPulse.value = false
+            emitMessage(if (ok) msg else "Restore warning: $msg")
+        }
+    }
+
+    fun verifyCloneIntegrityReport() {
+        viewModelScope.launch {
+            _isVerifyingClone.value = true
+            val st = rootTurboEngine.state.value
+            val report = rootTurboManager.verifyLocalPulseCloneIntegrity(
+                expectedFiles = st.totalFilesToTransfer,
+                streamedBytes = st.bytesTransferred,
+                completedApps = st.completedAppsCount,
+                expectedApps = st.totalAppsCount
+            )
+            _cloneVerificationReport.value = report
+            _isVerifyingClone.value = false
+            emitMessage(report.statusSummary)
+        }
+    }
+
+    fun scanStorageCleanupBeforeClone() {
+        viewModelScope.launch {
+            _isScanningStorageCleanup.value = true
+            val res = rootTurboManager.scanStorageCleanupCandidates()
+            _storageCleanupScanResult.value = res
+            _isScanningStorageCleanup.value = false
+            emitMessage(
+                if (res.items.isEmpty()) {
+                    "Storage looks clean — no large junk, caches, or duplicate files found"
+                } else {
+                    "Found ${res.items.size} cleanable item(s) (${NetworkUtils.formatBytes(res.totalReclaimableBytes)})"
+                }
+            )
+        }
+    }
+
+    fun deleteSelectedCleanupItems(paths: List<String>) {
+        if (paths.isEmpty()) return
+        viewModelScope.launch {
+            _isCleaningStorage.value = true
+            val (deletedCount, freedBytes) = rootTurboManager.deleteStorageCleanupItems(paths)
+            val updated = rootTurboManager.scanStorageCleanupCandidates()
+            _storageCleanupScanResult.value = updated
+            _isCleaningStorage.value = false
+            emitMessage("Cleaned $deletedCount item(s) — freed ${NetworkUtils.formatBytes(freedBytes)}")
         }
     }
 

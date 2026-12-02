@@ -51,6 +51,7 @@ import com.example.network.NetworkUtils
 import com.example.ui.components.ActiveTransferCard
 import com.example.ui.components.RadarBeaconCanvas
 import com.example.ui.components.StatusPill
+import com.example.ui.components.UsbTetheringDetectedBanner
 import com.example.ui.theme.LocalPulseColors
 import com.example.ui.theme.MonoHeaderStyle
 import com.example.ui.theme.MonoMetricStyle
@@ -66,6 +67,11 @@ fun ReceiveScreen(
     activeReceiveSession: ActiveTransferSession?,
     stagedPartialsCount: Int,
     stagedBytesTotal: Long,
+    usbCablePlugged: Boolean = false,
+    usbTetherEnabled: Boolean = false,
+    usbTetherIp: String? = null,
+    isUsbActionBusy: Boolean = false,
+    onEnableOrScanUsb: () -> Unit = {},
     onToggleServer: () -> Unit,
     onToggleQuickSave: (Boolean) -> Unit,
     onRandomizeAlias: () -> Unit,
@@ -134,6 +140,19 @@ fun ReceiveScreen(
                             )
                         }
                     }
+                }
+            }
+
+            // Auto-Detect & One-Tap USB Tethering Banner (when USB cable is plugged in)
+            if (usbCablePlugged || usbTetherEnabled || !usbTetherIp.isNullOrBlank()) {
+                item {
+                    UsbTetheringDetectedBanner(
+                        usbCablePlugged = usbCablePlugged,
+                        usbTetherEnabled = usbTetherEnabled,
+                        usbTetherIp = usbTetherIp,
+                        isBusy = isUsbActionBusy,
+                        onEnableOrScanUsb = onEnableOrScanUsb
+                    )
                 }
             }
 
@@ -221,17 +240,38 @@ fun ReceiveScreen(
                                 }
                             }
 
-                            // Monospace LAN IP Address Pill
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+                            // Monospace LAN & USB Tethering IP Address Pills
+                            val displayIps = localIps.ifEmpty { listOf(primaryIp) }
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text(
-                                    text = "${if (isHttpsActive) "https" else "http"}://$primaryIp:$boundPort",
-                                    style = MonoHeaderStyle,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                                )
+                                displayIps.forEach { ip ->
+                                    val isUsbIp = ip.startsWith("192.168.42.") ||
+                                        ip.startsWith("192.168.47.") ||
+                                        ip.startsWith("192.168.48.") ||
+                                        ip.startsWith("192.168.50.")
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (isUsbIp) {
+                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+                                        }
+                                    ) {
+                                        Text(
+                                            text = (if (isUsbIp) "USB • " else "") +
+                                                "${if (isHttpsActive) "https" else "http"}://$ip:$boundPort",
+                                            style = MonoHeaderStyle,
+                                            color = if (isUsbIp) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.primary
+                                            },
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                }
                             }
 
                             if (!serverError.isNullOrBlank()) {

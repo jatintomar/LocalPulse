@@ -192,8 +192,20 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     val history by viewModel.history.collectAsStateWithLifecycle()
     val rootStatus by viewModel.rootStatus.collectAsStateWithLifecycle()
     val isCheckingRoot by viewModel.isCheckingRoot.collectAsStateWithLifecycle()
+    val usbCablePlugged by viewModel.usbCablePlugged.collectAsStateWithLifecycle()
+    val cloneSizeBreakdown by viewModel.cloneSizeBreakdown.collectAsStateWithLifecycle()
+    val isCalculatingCloneSize by viewModel.isCalculatingCloneSize.collectAsStateWithLifecycle()
+    val localPulseRestoreStatus by viewModel.localPulseRestoreStatus.collectAsStateWithLifecycle()
+    val isRestoringLocalPulse by viewModel.isRestoringLocalPulse.collectAsStateWithLifecycle()
+    val cloneVerificationReport by viewModel.cloneVerificationReport.collectAsStateWithLifecycle()
+    val isVerifyingClone by viewModel.isVerifyingClone.collectAsStateWithLifecycle()
+    val storageCleanupResult by viewModel.storageCleanupScanResult.collectAsStateWithLifecycle()
+    val isScanningCleanup by viewModel.isScanningStorageCleanup.collectAsStateWithLifecycle()
+    val isCleaningStorage by viewModel.isCleaningStorage.collectAsStateWithLifecycle()
     val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
     val isLoadingInstalledApps by viewModel.isLoadingInstalledApps.collectAsStateWithLifecycle()
+    val sendableApkApps by viewModel.sendableApkApps.collectAsStateWithLifecycle()
+    val isLoadingSendableApks by viewModel.isLoadingSendableApks.collectAsStateWithLifecycle()
     val rootTurboState by viewModel.rootTurboTransferState.collectAsStateWithLifecycle()
     val pendingRootCheckpoint by viewModel.pendingRootCloneCheckpoint.collectAsStateWithLifecycle()
 
@@ -350,6 +362,21 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
             installedApps = installedApps,
             isLoadingApps = isLoadingInstalledApps,
             pendingCheckpoint = pendingRootCheckpoint,
+            cloneSizeBreakdown = cloneSizeBreakdown,
+            isCalculatingCloneSize = isCalculatingCloneSize,
+            localPulseRestoreStatus = localPulseRestoreStatus,
+            isRestoringLocalPulse = isRestoringLocalPulse,
+            cloneVerificationReport = cloneVerificationReport,
+            isVerifyingClone = isVerifyingClone,
+            storageCleanupResult = storageCleanupResult,
+            isScanningCleanup = isScanningCleanup,
+            isCleaningStorage = isCleaningStorage,
+            onScanStorageCleanup = viewModel::scanStorageCleanupBeforeClone,
+            onDeleteCleanupItems = viewModel::deleteSelectedCleanupItems,
+            onEstimateCloneSize = viewModel::estimatePreCloneSizeAndSpace,
+            onRestoreFromLocalPulse = viewModel::restoreFromLocalPulseFolder,
+            onRefreshLocalPulseRestoreStatus = viewModel::refreshLocalPulseRestoreStatus,
+            onVerifyCloneIntegrity = viewModel::verifyCloneIntegrityReport,
             downloadsDir = downloadsDir,
             storageRootDir = storageRootDir,
             hasAllFilesAccess = viewModel.hasAllFilesAccess(),
@@ -441,6 +468,20 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             activeReceiveSession = activeReceiveSession,
                             stagedPartialsCount = stagedPartials.size,
                             stagedBytesTotal = stagedBytesTotal,
+                            usbCablePlugged = usbCablePlugged,
+                            usbTetherEnabled = rootStatus.usbTetherEnabled,
+                            usbTetherIp = rootStatus.usbTetherIp ?: localIps.firstOrNull {
+                                it.startsWith("192.168.42.") || it.startsWith("192.168.47.") ||
+                                    it.startsWith("192.168.48.") || it.startsWith("192.168.50.")
+                            },
+                            isUsbActionBusy = isCheckingRoot,
+                            onEnableOrScanUsb = {
+                                if (rootStatus.usbTetherEnabled) {
+                                    viewModel.scanForDevices()
+                                } else {
+                                    viewModel.toggleUsbTethering(true)
+                                }
+                            },
                             onToggleServer = viewModel::toggleServer,
                             onToggleQuickSave = viewModel::updateQuickSave,
                             onRandomizeAlias = viewModel::randomizeAlias,
@@ -457,6 +498,24 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             isResolvingSelection = isResolvingSelection,
                             discoveredDevices = discoveredDevices,
                             activeSendSession = activeSendSession,
+                            sendableApkApps = sendableApkApps,
+                            isLoadingSendableApks = isLoadingSendableApks,
+                            onLoadSendableApks = viewModel::loadSendableInstalledApks,
+                            onAddSelectedApks = viewModel::addSelectedApkApps,
+                            usbCablePlugged = usbCablePlugged,
+                            usbTetherEnabled = rootStatus.usbTetherEnabled,
+                            usbTetherIp = rootStatus.usbTetherIp ?: localIps.firstOrNull {
+                                it.startsWith("192.168.42.") || it.startsWith("192.168.47.") ||
+                                    it.startsWith("192.168.48.") || it.startsWith("192.168.50.")
+                            },
+                            isUsbActionBusy = isCheckingRoot,
+                            onEnableOrScanUsb = {
+                                if (rootStatus.usbTetherEnabled) {
+                                    viewModel.scanForDevices()
+                                } else {
+                                    viewModel.toggleUsbTethering(true)
+                                }
+                            },
                             onPickMedia = {
                                 mediaPickerLauncher.launch(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
