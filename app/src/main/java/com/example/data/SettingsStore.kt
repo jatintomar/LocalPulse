@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AppSettings
+import com.example.model.ConflictPolicy
 import com.example.model.SaveLocationMode
 import com.example.model.ThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -37,6 +38,11 @@ class SettingsStore(private val context: Context) {
         val ROOT_TURBO_ENABLED = booleanPreferencesKey("root_turbo_enabled")
         val USE_ROOT_IN_NORMAL_MODE = booleanPreferencesKey("use_root_in_normal_mode")
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val CONFLICT_POLICY = stringPreferencesKey("conflict_policy")
+        val CHUNKED_LARGE_FILES = booleanPreferencesKey("chunked_large_files")
+        val SMALL_FILE_BATCH = booleanPreferencesKey("small_file_batch")
+        val DUAL_PATH_MULTIPATH = booleanPreferencesKey("dual_path_multipath")
+        val ALLOW_REMOTE_BROWSE = booleanPreferencesKey("allow_remote_browse")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -68,12 +74,19 @@ class SettingsStore(private val context: Context) {
             verifySha256 = prefs[Keys.VERIFY_SHA256] ?: true,
             autoRetryBackoff = prefs[Keys.AUTO_RETRY] ?: true,
             httpsEnabled = prefs[Keys.HTTPS_ENABLED] ?: false,
-            maxParallelStreams = (prefs[Keys.MAX_PARALLEL_STREAMS] ?: 3).coerceIn(1, 3),
+            maxParallelStreams = (prefs[Keys.MAX_PARALLEL_STREAMS] ?: 3).coerceIn(1, 6),
             rootTurboEnabled = prefs[Keys.ROOT_TURBO_ENABLED] ?: false,
             useRootInNormalMode = prefs[Keys.USE_ROOT_IN_NORMAL_MODE] ?: false,
             themeMode = runCatching {
                 ThemeMode.valueOf(prefs[Keys.THEME_MODE] ?: ThemeMode.SYSTEM.name)
-            }.getOrDefault(ThemeMode.SYSTEM)
+            }.getOrDefault(ThemeMode.SYSTEM),
+            conflictPolicy = runCatching {
+                ConflictPolicy.valueOf(prefs[Keys.CONFLICT_POLICY] ?: ConflictPolicy.SKIP_IDENTICAL.name)
+            }.getOrDefault(ConflictPolicy.SKIP_IDENTICAL),
+            chunkedLargeFilesEnabled = prefs[Keys.CHUNKED_LARGE_FILES] ?: true,
+            smallFileBatchEnabled = prefs[Keys.SMALL_FILE_BATCH] ?: true,
+            dualPathMultipathEnabled = prefs[Keys.DUAL_PATH_MULTIPATH] ?: true,
+            allowRemoteBrowse = prefs[Keys.ALLOW_REMOTE_BROWSE] ?: true
         )
     }
 
@@ -161,7 +174,7 @@ class SettingsStore(private val context: Context) {
     }
 
     suspend fun updateMaxParallelStreams(streams: Int) {
-        context.settingsDataStore.edit { it[Keys.MAX_PARALLEL_STREAMS] = streams.coerceIn(1, 3) }
+        context.settingsDataStore.edit { it[Keys.MAX_PARALLEL_STREAMS] = streams.coerceIn(1, 6) }
     }
 
     suspend fun updateRootTurboEnabled(enabled: Boolean) {
@@ -174,6 +187,26 @@ class SettingsStore(private val context: Context) {
 
     suspend fun updateThemeMode(mode: ThemeMode) {
         context.settingsDataStore.edit { it[Keys.THEME_MODE] = mode.name }
+    }
+
+    suspend fun updateConflictPolicy(policy: ConflictPolicy) {
+        context.settingsDataStore.edit { it[Keys.CONFLICT_POLICY] = policy.name }
+    }
+
+    suspend fun updateChunkedLargeFiles(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.CHUNKED_LARGE_FILES] = enabled }
+    }
+
+    suspend fun updateSmallFileBatch(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.SMALL_FILE_BATCH] = enabled }
+    }
+
+    suspend fun updateDualPathMultipath(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.DUAL_PATH_MULTIPATH] = enabled }
+    }
+
+    suspend fun updateAllowRemoteBrowse(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.ALLOW_REMOTE_BROWSE] = enabled }
     }
 
     companion object {

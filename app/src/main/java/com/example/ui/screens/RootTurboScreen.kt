@@ -71,6 +71,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -91,13 +92,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.material.icons.rounded.Fingerprint
 import com.example.model.DiscoveredDevice
 import com.example.network.NetworkUtils
+import com.example.root.AppSsaidBackupOptions
+import com.example.root.AppSsaidBackupRecord
+import com.example.root.AppSsaidJobState
+import com.example.root.AppSsaidRestoreOptions
 import com.example.root.CleanableStorageItem
 import com.example.root.CleanupCategory
 import com.example.root.CloneSizeBreakdown
 import com.example.root.CloneVerificationReport
 import com.example.root.InstalledAppItem
+import com.example.root.InstalledAppSsaidInfo
 import com.example.root.LocalPulseFolderStatus
 import com.example.root.RootCloneCheckpoint
 import com.example.root.RootCloneOptions
@@ -154,12 +161,30 @@ fun RootTurboScreen(
     onLoadInstalledApps: () -> Unit,
     onStartCloneSend: (String, RootCloneOptions) -> Unit,
     onCancelTransfer: () -> Unit,
-    onBack: () -> Unit,
+    ssaidInstalledApps: List<InstalledAppSsaidInfo> = emptyList(),
+    ssaidBackups: List<AppSsaidBackupRecord> = emptyList(),
+    isLoadingSsaidApps: Boolean = false,
+    isLoadingSsaidBackups: Boolean = false,
+    appSsaidJobState: AppSsaidJobState = AppSsaidJobState(),
+    onRefreshSsaidApps: () -> Unit = {},
+    onRefreshSsaidBackups: () -> Unit = {},
+    onStartAppSsaidBackup: (List<InstalledAppSsaidInfo>, AppSsaidBackupOptions) -> Unit = { _, _ -> },
+    onStartAppSsaidRestore: (List<AppSsaidBackupRecord>, AppSsaidRestoreOptions) -> Unit = { _, _ -> },
+    onCancelAppSsaidJob: () -> Unit = {},
+    onDeleteAppSsaidBackup: (String) -> Unit = {},
+    onQueueSsaidBackupsToSend: () -> Unit = {},
+    onRebootDeviceForSsaid: () -> Unit = {},
+    embeddedInTab: Boolean = true,
+    rootTurboBuffersEnabled: Boolean = false,
+    useRootInNormalMode: Boolean = false,
+    onUpdateRootTurboEnabled: (Boolean) -> Unit = {},
+    onUpdateUseRootInNormalMode: (Boolean) -> Unit = {},
+    onBack: () -> Unit = {},
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() }
 ) {
-    BackHandler { onBack() }
+    BackHandler(enabled = !embeddedInTab) { onBack() }
 
-    var activeTab by rememberSaveable { mutableIntStateOf(initialTab.coerceIn(0, 1)) }
+    var activeTab by rememberSaveable { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
     var targetIp by rememberSaveable { mutableStateOf("") }
     var secondaryTargetIp by rememberSaveable { mutableStateOf("") }
     var includeInternalStorage by rememberSaveable { mutableStateOf(true) }
@@ -203,54 +228,9 @@ fun RootTurboScreen(
         }
     }
 
-    Scaffold(
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = "Root Turbo & Device Clone",
-                            style = MaterialTheme.typography.titleLarge,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "Optional • USB 3.2 Gen 1 & Wi-Fi 6 Zero-FUSE Engine",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                },
-                navigationIcon = {
-                    IconButton(
-                        onClick = onBack,
-                        modifier = Modifier.testTag("root_turbo_back_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Navigate back"
-                        )
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = onRefreshDiagnostics,
-                        modifier = Modifier.testTag("root_turbo_refresh_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Refresh root and network status"
-                        )
-                    }
-                }
-            )
-        }
-    ) { innerPadding ->
+    val contentBody: @Composable (Modifier) -> Unit = { containerModifier ->
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
+            modifier = containerModifier.fillMaxSize(),
             contentAlignment = Alignment.TopCenter
         ) {
             LazyColumn(
@@ -260,37 +240,102 @@ fun RootTurboScreen(
                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                if (embeddedInTab) {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Root Hub",
+                                    style = MaterialTheme.typography.headlineMedium,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Optional • Clone, SSAID Backup & Kernel Tuning",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            IconButton(
+                                onClick = onRefreshDiagnostics,
+                                modifier = Modifier.testTag("root_turbo_refresh_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Refresh root and network status"
+                                )
+                            }
+                        }
+                    }
+                }
+
                 item {
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                         SegmentedButton(
                             selected = activeTab == 0,
                             onClick = { activeTab = 0 },
-                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 3),
                             icon = {
                                 Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
                             },
                             modifier = Modifier.testTag("root_tab_engine")
                         ) {
-                            Text("Turbo & Clone")
+                            Text("Clone", maxLines = 1)
                         }
                         SegmentedButton(
                             selected = activeTab == 1,
                             onClick = { activeTab = 1 },
-                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 3),
+                            icon = {
+                                Icon(Icons.Rounded.Fingerprint, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            modifier = Modifier.testTag("root_tab_app_ssaid_backup")
+                        ) {
+                            Text("App Backup", maxLines = 1)
+                        }
+                        SegmentedButton(
+                            selected = activeTab == 2,
+                            onClick = { activeTab = 2 },
+                            shape = SegmentedButtonDefaults.itemShape(index = 2, count = 3),
                             icon = {
                                 Icon(Icons.Rounded.MenuBook, contentDescription = null, modifier = Modifier.size(16.dp))
                             },
                             modifier = Modifier.testTag("root_tab_guide")
                         ) {
-                            Text("Setup Guide")
+                            Text("Guide", maxLines = 1)
                         }
                     }
                 }
 
-                if (activeTab == 1) {
+                if (activeTab == 2) {
                     item {
                         RootTurboGuideSections()
                     }
+                } else if (activeTab == 1) {
+                    item {
+                        AppSsaidBackupTabSection(
+                            rootGranted = rootStatus.isRootGranted,
+                            installedApps = ssaidInstalledApps,
+                            backups = ssaidBackups,
+                            isLoadingApps = isLoadingSsaidApps,
+                            isLoadingBackups = isLoadingSsaidBackups,
+                            jobState = appSsaidJobState,
+                            onRefreshApps = onRefreshSsaidApps,
+                            onRefreshBackups = onRefreshSsaidBackups,
+                            onStartBackup = onStartAppSsaidBackup,
+                            onStartRestore = onStartAppSsaidRestore,
+                            onCancelJob = onCancelAppSsaidJob,
+                            onDeleteBackup = onDeleteAppSsaidBackup,
+                            onQueueBackupsToSend = onQueueSsaidBackupsToSend,
+                            onRebootDevice = onRebootDeviceForSsaid
+                        )
+                    }
+                    item { Spacer(Modifier.height(16.dp)) }
                 } else {
                     // 0) Interrupted Clone Resume Card (if phone restarted mid-transfer)
                     if (pendingCheckpoint != null && !transferState.isRunning) {
@@ -312,7 +357,17 @@ fun RootTurboScreen(
                             onRefresh = onRefreshDiagnostics,
                             onApplyKernelTurbo = onApplyKernelTurbo,
                             onToggleUsbTethering = onToggleUsbTethering,
-                            onOpenGuide = { activeTab = 1 }
+                            onOpenGuide = { activeTab = 2 }
+                        )
+                    }
+
+                    // 1b) Root Transfer Options (moved out of everyday Settings)
+                    item {
+                        RootTransferOptionsCard(
+                            rootTurboBuffersEnabled = rootTurboBuffersEnabled,
+                            useRootInNormalMode = useRootInNormalMode,
+                            onUpdateRootTurboEnabled = onUpdateRootTurboEnabled,
+                            onUpdateUseRootInNormalMode = onUpdateUseRootInNormalMode
                         )
                     }
 
@@ -450,6 +505,57 @@ fun RootTurboScreen(
         }
     }
 
+    if (embeddedInTab) {
+        contentBody(Modifier)
+    } else {
+        Scaffold(
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text(
+                                text = "Root Hub",
+                                style = MaterialTheme.typography.titleLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Optional • Clone, SSAID Backup & Kernel Tuning",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    },
+                    navigationIcon = {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier.testTag("root_turbo_back_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Navigate back"
+                            )
+                        }
+                    },
+                    actions = {
+                        IconButton(
+                            onClick = onRefreshDiagnostics,
+                            modifier = Modifier.testTag("root_turbo_refresh_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Refresh root and network status"
+                            )
+                        }
+                    }
+                )
+            }
+        ) { innerPadding ->
+            contentBody(Modifier.padding(innerPadding))
+        }
+    }
+
     if (showAppPickerDialog) {
         InstalledAppsPickerDialog(
             apps = installedApps,
@@ -512,6 +618,94 @@ fun RootTurboScreen(
             dialogTitle = "Select Files & Folders to Clone",
             confirmActionPrefix = "Queue"
         )
+    }
+}
+
+@Composable
+private fun RootTransferOptionsCard(
+    rootTurboBuffersEnabled: Boolean,
+    useRootInNormalMode: Boolean,
+    onUpdateRootTurboEnabled: (Boolean) -> Unit,
+    onUpdateUseRootInNormalMode: (Boolean) -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Speed,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "Root Transfer Options",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        text = "4 MB Root Turbo Socket Buffers",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Expands TCP buffers for high-speed USB 3.2 and Wi-Fi 6 transfers",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = rootTurboBuffersEnabled,
+                    onCheckedChange = onUpdateRootTurboEnabled,
+                    modifier = Modifier.testTag("root_hub_buffers_switch")
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        text = "Use Root Method in Normal Mode",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Allows reading restricted folders and direct zero-FUSE I/O in Send",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = useRootInNormalMode,
+                    onCheckedChange = onUpdateUseRootInNormalMode,
+                    modifier = Modifier.testTag("root_hub_normal_mode_switch")
+                )
+            }
+        }
     }
 }
 

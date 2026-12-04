@@ -2,9 +2,12 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,7 +22,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Cable
 import androidx.compose.material.icons.rounded.Casino
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PowerSettingsNew
@@ -27,6 +32,7 @@ import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -42,8 +48,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.ActiveTransferSession
 import com.example.model.AppSettings
@@ -53,9 +61,9 @@ import com.example.ui.components.RadarBeaconCanvas
 import com.example.ui.components.StatusPill
 import com.example.ui.components.UsbTetheringDetectedBanner
 import com.example.ui.theme.LocalPulseColors
-import com.example.ui.theme.MonoHeaderStyle
 import com.example.ui.theme.MonoMetricStyle
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ReceiveScreen(
     settings: AppSettings,
@@ -71,21 +79,25 @@ fun ReceiveScreen(
     usbTetherEnabled: Boolean = false,
     usbTetherIp: String? = null,
     isUsbActionBusy: Boolean = false,
-    onEnableOrScanUsb: () -> Unit = {},
+    isWifiDirectConnected: Boolean = false,
+    onOpenWifiDirect: () -> Unit = {},
+    onOpenUsbWizard: () -> Unit = {},
     onToggleServer: () -> Unit,
     onToggleQuickSave: (Boolean) -> Unit,
     onRandomizeAlias: () -> Unit,
     onRefreshNetwork: () -> Unit,
     onShowQrPair: () -> Unit,
+    onCopiedMessage: (String) -> Unit = {},
     onCancelReceive: (String) -> Unit,
     onCancelReceiveFile: (String, String) -> Unit = { _, _ -> },
     onDismissReceive: () -> Unit,
     onOpenTransfersTab: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val clipboardManager = LocalClipboardManager.current
     val pulseColors = LocalPulseColors.current
     val primaryIp = localIps.firstOrNull() ?: "127.0.0.1"
-    val protoLabel = if (isHttpsActive) "HTTPS TLS" else "HTTP LAN"
+    val protoLabel = if (isHttpsActive) "HTTPS" else "HTTP"
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -96,9 +108,9 @@ fun ReceiveScreen(
                 .fillMaxSize()
                 .widthIn(max = 640.dp),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Header row
+            // Minimal Header with Quick USB, QR & Refresh Actions
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -112,13 +124,33 @@ fun ReceiveScreen(
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         Text(
-                            text = "LocalSend v2 • Resumable LAN Receiver",
+                            text = "Offline LAN & USB Receiver",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        IconButton(
+                            onClick = onOpenWifiDirect,
+                            modifier = Modifier.testTag("receive_wifi_direct_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WifiTethering,
+                                contentDescription = "Wi-Fi Direct P2P Mode",
+                                tint = if (isWifiDirectConnected) pulseColors.verified else MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        IconButton(
+                            onClick = onOpenUsbWizard,
+                            modifier = Modifier.testTag("receive_usb_wizard_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Cable,
+                                contentDescription = "USB Cable Transfer Setup",
+                                tint = if (!usbTetherIp.isNullOrBlank()) pulseColors.verified else MaterialTheme.colorScheme.primary
+                            )
+                        }
                         IconButton(
                             onClick = onShowQrPair,
                             modifier = Modifier.testTag("qr_pair_icon_button")
@@ -143,7 +175,7 @@ fun ReceiveScreen(
                 }
             }
 
-            // Auto-Detect & One-Tap USB Tethering Banner (when USB cable is plugged in)
+            // Auto-Detect USB Banner (opens Guided Non-Root USB Wizard)
             if (usbCablePlugged || usbTetherEnabled || !usbTetherIp.isNullOrBlank()) {
                 item {
                     UsbTetheringDetectedBanner(
@@ -151,16 +183,16 @@ fun ReceiveScreen(
                         usbTetherEnabled = usbTetherEnabled,
                         usbTetherIp = usbTetherIp,
                         isBusy = isUsbActionBusy,
-                        onEnableOrScanUsb = onEnableOrScanUsb
+                        onEnableOrScanUsb = onOpenUsbWizard
                     )
                 }
             }
 
-            // Hero Radar Beacon Card
+            // Slimmer Receive Hero Card
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(26.dp),
+                    shape = RoundedCornerShape(24.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     border = BorderStroke(
                         1.dp,
@@ -173,77 +205,86 @@ fun ReceiveScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(
-                                Brush.verticalGradient(
+                                Brush.horizontalGradient(
                                     colors = listOf(
                                         MaterialTheme.colorScheme.primary.copy(alpha = if (isServerRunning) 0.08f else 0.02f),
                                         MaterialTheme.colorScheme.surface
                                     )
                                 )
                             )
-                            .padding(20.dp)
+                            .padding(16.dp)
                     ) {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
+                            // Compact horizontal beacon + identity row
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                StatusPill(
-                                    text = if (isServerRunning) "$protoLabel • $boundPort" else "RECEIVER PAUSED",
-                                    containerColor = if (isServerRunning) pulseColors.verifiedContainer else MaterialTheme.colorScheme.surfaceVariant,
-                                    contentColor = if (isServerRunning) pulseColors.verified else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    icon = if (isHttpsActive) Icons.Rounded.Lock else Icons.Rounded.Wifi
-                                )
-                                if (settings.pin.isNotBlank()) {
-                                    StatusPill(
-                                        text = "PIN LOCKED",
-                                        containerColor = pulseColors.checkpointContainer,
-                                        contentColor = pulseColors.checkpoint,
-                                        icon = Icons.Rounded.Lock
-                                    )
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.height(12.dp))
-
-                            RadarBeaconCanvas(
-                                isActive = isServerRunning,
-                                modifier = Modifier.size(164.dp)
-                            )
-
-                            Spacer(modifier = Modifier.height(10.dp))
-
-                            Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
+                                horizontalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
-                                Text(
-                                    text = settings.alias,
-                                    style = MaterialTheme.typography.headlineSmall,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    textAlign = TextAlign.Center
+                                RadarBeaconCanvas(
+                                    isActive = isServerRunning,
+                                    modifier = Modifier.size(84.dp)
                                 )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                IconButton(
-                                    onClick = onRandomizeAlias,
-                                    modifier = Modifier.testTag("randomize_alias_button")
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Casino,
-                                        contentDescription = "Generate random device alias",
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        StatusPill(
+                                            text = if (isServerRunning) "$protoLabel • $boundPort" else "PAUSED",
+                                            containerColor = if (isServerRunning) pulseColors.verifiedContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                            contentColor = if (isServerRunning) pulseColors.verified else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            icon = if (isHttpsActive) Icons.Rounded.Lock else Icons.Rounded.Wifi
+                                        )
+                                        if (settings.pin.isNotBlank()) {
+                                            StatusPill(
+                                                text = "PIN",
+                                                containerColor = pulseColors.checkpointContainer,
+                                                contentColor = pulseColors.checkpoint,
+                                                icon = Icons.Rounded.Lock
+                                            )
+                                        }
+                                    }
+
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = settings.alias,
+                                            style = MaterialTheme.typography.titleLarge,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        IconButton(
+                                            onClick = onRandomizeAlias,
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .testTag("randomize_alias_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Casino,
+                                                contentDescription = "Generate random device alias",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
 
-                            // Monospace LAN & USB Tethering IP Address Pills
+                            // Tap-to-copy IP Pills (Wi-Fi & USB)
                             val displayIps = localIps.ifEmpty { listOf(primaryIp) }
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 displayIps.forEach { ip ->
@@ -251,56 +292,66 @@ fun ReceiveScreen(
                                         ip.startsWith("192.168.47.") ||
                                         ip.startsWith("192.168.48.") ||
                                         ip.startsWith("192.168.50.")
+                                    val copyValue = "$ip:$boundPort"
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
                                         color = if (isUsbIp) {
-                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+                                            pulseColors.verifiedContainer.copy(alpha = 0.85f)
                                         } else {
                                             MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
-                                        }
+                                        },
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable {
+                                                clipboardManager.setText(AnnotatedString(copyValue))
+                                                onCopiedMessage("Copied $copyValue")
+                                            }
+                                            .testTag("copy_ip_pill_$ip")
                                     ) {
-                                        Text(
-                                            text = (if (isUsbIp) "USB • " else "") +
-                                                "${if (isHttpsActive) "https" else "http"}://$ip:$boundPort",
-                                            style = MonoHeaderStyle,
-                                            color = if (isUsbIp) {
-                                                MaterialTheme.colorScheme.onPrimaryContainer
-                                            } else {
-                                                MaterialTheme.colorScheme.primary
-                                            },
-                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                                        )
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = (if (isUsbIp) "USB " else "") + copyValue,
+                                                style = MonoMetricStyle,
+                                                color = if (isUsbIp) pulseColors.verified else MaterialTheme.colorScheme.primary
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Rounded.ContentCopy,
+                                                contentDescription = "Copy $copyValue",
+                                                tint = if (isUsbIp) pulseColors.verified else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
 
                             if (!serverError.isNullOrBlank()) {
-                                Spacer(modifier = Modifier.height(8.dp))
                                 Text(
                                     text = serverError,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error,
-                                    textAlign = TextAlign.Center
+                                    color = MaterialTheme.colorScheme.error
                                 )
                             }
 
-                            Spacer(modifier = Modifier.height(16.dp))
-
-                            // Quick Save, QR Pair & Receiver Power Controls
+                            // Single compact control row: Quick Save + Power + QR Pair
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 FilterChip(
                                     selected = settings.quickSave,
                                     onClick = { onToggleQuickSave(!settings.quickSave) },
-                                    label = { Text(if (settings.quickSave) "Quick Save ON" else "Quick Save") },
+                                    label = { Text(if (settings.quickSave) "Quick Save" else "Confirm", maxLines = 1) },
                                     leadingIcon = {
                                         Icon(
                                             imageVector = Icons.Rounded.Bolt,
                                             contentDescription = null,
-                                            modifier = Modifier.size(18.dp)
+                                            modifier = Modifier.size(16.dp)
                                         )
                                     },
                                     modifier = Modifier
@@ -310,35 +361,31 @@ fun ReceiveScreen(
 
                                 FilledTonalButton(
                                     onClick = onToggleServer,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("toggle_server_button")
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    modifier = Modifier.testTag("toggle_server_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.PowerSettingsNew,
                                         contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(16.dp)
                                     )
-                                    Spacer(Modifier.width(6.dp))
+                                    Spacer(Modifier.width(4.dp))
                                     Text(if (isServerRunning) "Stop" else "Start")
                                 }
-                            }
 
-                            Spacer(modifier = Modifier.height(8.dp))
-
-                            OutlinedButton(
-                                onClick = onShowQrPair,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("show_qr_pair_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.QrCode2,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text("QR Code Quick Pair")
+                                OutlinedButton(
+                                    onClick = onShowQrPair,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    modifier = Modifier.testTag("show_qr_pair_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.QrCode2,
+                                        contentDescription = "Show QR Pair",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("QR")
+                                }
                             }
                         }
                     }
@@ -383,7 +430,7 @@ fun ReceiveScreen(
                                     color = pulseColors.checkpoint
                                 )
                                 Text(
-                                    text = "${NetworkUtils.formatBytes(stagedBytesTotal)} staged safely in app-private storage",
+                                    text = "${NetworkUtils.formatBytes(stagedBytesTotal)} staged safely",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
@@ -398,21 +445,21 @@ fun ReceiveScreen(
                 }
             }
 
-            // Receiver Capability Summary Tiles
+            // Compact Destination & Integrity Summary Row
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     CapabilityTile(
-                        title = "Destination",
+                        title = "Saves To",
                         value = settings.saveFolderDisplayName,
                         icon = Icons.Rounded.FolderOpen,
                         modifier = Modifier.weight(1f)
                     )
                     CapabilityTile(
                         title = "Integrity",
-                        value = if (settings.verifySha256) "SHA-256 Strict" else "Fast Stream",
+                        value = if (settings.verifySha256) "SHA-256" else "Fast Stream",
                         icon = Icons.Rounded.VerifiedUser,
                         modifier = Modifier.weight(1f)
                     )
@@ -435,13 +482,14 @@ private fun CapabilityTile(
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(32.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(MaterialTheme.colorScheme.primaryContainer),
                 contentAlignment = Alignment.Center
@@ -450,20 +498,23 @@ private fun CapabilityTile(
                     imageVector = icon,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(16.dp)
                 )
             }
-            Text(
-                text = title,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = value,
-                style = MonoMetricStyle,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = value,
+                    style = MonoMetricStyle,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }

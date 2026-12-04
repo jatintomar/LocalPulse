@@ -82,7 +82,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -313,18 +315,18 @@ fun UsbTetheringDetectedBanner(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = if (isTetherReady) {
-                        "USB Tethering Active ($usbTetherIp)"
+                        "USB Cable Link Active ($usbTetherIp)"
                     } else {
-                        "USB Cable Detected — Tap to Enable USB Tethering & Pair Instantly"
+                        "USB Cable Detected — Fast Offline Transfer"
                     },
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
                     text = if (isTetherReady) {
-                        "Tap to scan & pair peer over high-speed USB link"
+                        "Tap to view USB status or scan peers over cable"
                     } else {
-                        "Automatically switches to USB NCM/RNDIS & assigns IPv4 for instant transfers"
+                        "Open 3-step USB Tethering guide (works without root)"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -335,9 +337,163 @@ fun UsbTetheringDetectedBanner(
                 enabled = !isBusy,
                 modifier = Modifier.testTag("usb_banner_action_button")
             ) {
-                Text(if (isTetherReady) "Pair USB" else "Enable USB")
+                Text(if (isTetherReady) "USB Peer" else "USB Setup")
             }
         }
+    }
+}
+
+@Composable
+fun ThroughputSparklineCanvas(
+    samples: List<Long>,
+    peakBytesPerSecond: Long,
+    currentBytesPerSecond: Long,
+    accentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    if (samples.size < 2) return
+    val maxVal = maxOf(peakBytesPerSecond, samples.maxOrNull() ?: 1L).coerceAtLeast(1L)
+
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (currentBytesPerSecond > 0L) {
+                    "Live ${NetworkUtils.formatSpeed(currentBytesPerSecond)}"
+                } else {
+                    "Throughput History"
+                },
+                style = MonoMetricStyle,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+            Text(
+                text = "Peak ${NetworkUtils.formatSpeed(maxVal)}",
+                style = MonoMetricStyle,
+                color = accentColor,
+                maxLines = 1
+            )
+        }
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+        ) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 6.dp, vertical = 5.dp)
+            ) {
+                val w = size.width
+                val h = size.height
+                if (w <= 0f || h <= 0f || samples.size < 2) return@Canvas
+
+                val stepX = w / (samples.size - 1).coerceAtLeast(1)
+                val linePath = Path()
+                val fillPath = Path()
+
+                samples.forEachIndexed { idx, value ->
+                    val x = idx * stepX
+                    val norm = (value.toDouble() / maxVal.toDouble()).toFloat().coerceIn(0f, 1f)
+                    val y = h - (norm * (h * 0.88f)) - (h * 0.06f)
+                    if (idx == 0) {
+                        linePath.moveTo(x, y)
+                        fillPath.moveTo(x, h)
+                        fillPath.lineTo(x, y)
+                    } else {
+                        linePath.lineTo(x, y)
+                        fillPath.lineTo(x, y)
+                    }
+                }
+                fillPath.lineTo(w, h)
+                fillPath.close()
+
+                drawPath(
+                    path = fillPath,
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            accentColor.copy(alpha = 0.28f),
+                            accentColor.copy(alpha = 0.02f)
+                        )
+                    )
+                )
+                drawPath(
+                    path = linePath,
+                    color = accentColor,
+                    style = Stroke(
+                        width = 2.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TransferCompletedSummaryBanner(
+    session: ActiveTransferSession,
+    modifier: Modifier = Modifier
+) {
+    val pulseColors = LocalPulseColors.current
+    val elapsedSec = (session.elapsedMs / 1000L).coerceAtLeast(1L)
+    val elapsedText = when {
+        elapsedSec < 60L -> "${elapsedSec}s"
+        elapsedSec < 3600L -> "${elapsedSec / 60L}m ${elapsedSec % 60L}s"
+        else -> "${elapsedSec / 3600L}h ${(elapsedSec % 3600L) / 60L}m"
+    }
+    val verifiedText = if (session.verifiedCount > 0) {
+        "${session.verifiedCount} SHA-256"
+    } else {
+        "${session.completedCount} done"
+    }
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = pulseColors.verifiedContainer.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, pulseColors.verified.copy(alpha = 0.4f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SummaryStatItem("Total", NetworkUtils.formatBytes(session.transferredBytes))
+            SummaryStatItem("Time", elapsedText)
+            SummaryStatItem("Avg Speed", NetworkUtils.formatSpeed(session.averageBytesPerSecond))
+            SummaryStatItem("Integrity", verifiedText, highlightColor = pulseColors.verified)
+        }
+    }
+}
+
+@Composable
+private fun SummaryStatItem(
+    label: String,
+    value: String,
+    highlightColor: Color? = null
+) {
+    Column(horizontalAlignment = Alignment.Start) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1
+        )
+        Text(
+            text = value,
+            style = MonoMetricStyle,
+            color = highlightColor ?: MaterialTheme.colorScheme.onSurface,
+            maxLines = 1
+        )
     }
 }
 
@@ -567,16 +723,47 @@ fun ActiveTransferCard(
                             maxLines = 1
                         )
                     }
+
+                    if (session.speedHistory.size >= 2) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        ThroughputSparklineCanvas(
+                            samples = session.speedHistory,
+                            peakBytesPerSecond = session.peakBytesPerSecond,
+                            currentBytesPerSecond = session.bytesPerSecond,
+                            accentColor = accentColor,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("live_throughput_sparkline")
+                        )
+                    }
                 }
             }
 
-            // Summary pills (Screen On, Parallel streams, Resumed, Skipped, TLS)
-            if (isActive || isRetrying || session.activeStreamCount > 1 || session.resumedFilesCount > 0 || session.skippedCount > 0 || session.peerProtocol == "https") {
+            if (session.status == SessionStatus.COMPLETED) {
+                Spacer(modifier = Modifier.height(10.dp))
+                TransferCompletedSummaryBanner(
+                    session = session,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("transfer_completed_summary_banner")
+                )
+            }
+
+            // Summary pills (Transport mode, Screen On, Parallel streams, Resumed, Skipped, TLS)
+            if (isActive || isRetrying || !session.transportSummary.isNullOrBlank() || session.activeStreamCount > 1 || session.resumedFilesCount > 0 || session.skippedCount > 0 || session.peerProtocol == "https") {
                 Spacer(modifier = Modifier.height(8.dp))
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    if (!session.transportSummary.isNullOrBlank()) {
+                        StatusPill(
+                            text = session.transportSummary,
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            icon = Icons.Rounded.Bolt
+                        )
+                    }
                     if (isActive || isRetrying) {
                         StatusPill(
                             text = "Screen On",

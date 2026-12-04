@@ -13,24 +13,39 @@ import com.example.data.SettingsStore
 import com.example.model.ActiveTransferSession
 import com.example.model.AppSettings
 import com.example.model.CompletedTransferRecord
+import com.example.model.ConflictPolicy
 import com.example.model.DiscoveredDevice
 import com.example.model.PartialStagingMeta
 import com.example.model.PendingIncomingRequest
 import com.example.model.PersistedSessionRecord
+import com.example.model.RemoteBrowseResponseDto
+import com.example.model.RemoteFileEntryDto
 import com.example.model.SaveLocationMode
 import com.example.model.SelectedTransferItem
 import com.example.model.SessionStatus
 import com.example.model.ThemeMode
 import com.example.network.LanDiscoveryManager
+import com.example.network.LinkBenchmarkEngine
+import com.example.network.LinkBenchmarkProgress
+import com.example.network.LinkBenchmarkResult
 import com.example.network.LocalSendServer
 import com.example.network.NetworkReconnectMonitor
 import com.example.network.NetworkUtils
+import com.example.network.RemoteBrowseClient
 import com.example.network.ResumableUploadClient
 import com.example.network.TlsCertManager
+import com.example.network.WifiDirectManager
+import com.example.network.WifiDirectState
+import com.example.root.AppSsaidBackupOptions
+import com.example.root.AppSsaidBackupRecord
+import com.example.root.AppSsaidJobState
+import com.example.root.AppSsaidRestoreOptions
 import com.example.root.CloneSizeBreakdown
 import com.example.root.CloneVerificationReport
 import com.example.root.InstalledAppItem
+import com.example.root.InstalledAppSsaidInfo
 import com.example.root.LocalPulseFolderStatus
+import com.example.root.RootAppSsaidBackupManager
 import com.example.root.RootCloneCheckpoint
 import com.example.root.RootCloneOptions
 import com.example.root.RootDirEntry
@@ -66,6 +81,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private val fileResolver = FileResolver(appContext, rootTurboManager)
     private val reconnectMonitor = NetworkReconnectMonitor(appContext)
     private val rootTurboEngine = RootTurboStreamEngine(appContext, viewModelScope, rootTurboManager)
+    private val appSsaidBackupManager = RootAppSsaidBackupManager(appContext, viewModelScope, rootTurboManager)
 
     private val uploadClient = ResumableUploadClient(
         context = appContext,
@@ -74,6 +90,33 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         reconnectEvents = reconnectMonitor.reconnectEvents,
         rootManager = rootTurboManager
     )
+    private val linkBenchmarkEngine = LinkBenchmarkEngine(appContext)
+    private val remoteBrowseClient = RemoteBrowseClient(
+        storage = storage,
+        settingsProvider = { _settings.value }
+    )
+    private val wifiDirectManager = WifiDirectManager(appContext) { groupOwnerIp, isGroupOwner ->
+        viewModelScope.launch {
+            refreshNetworkInterfaces()
+            discoveryManager.triggerImmediateScan()
+            if (!isGroupOwner && !groupOwnerIp.isNullOrBlank()) {
+                delay(500)
+                connectManualPeer(groupOwnerIp, _settings.value.port) { ok, msg ->
+                    if (ok) emitMessage("Wi-Fi Direct linked: $msg")
+                }
+            } else if (isGroupOwner) {
+                emitMessage("Wi-Fi Direct Group ready — peer can connect directly")
+            }
+        }
+    }
+
+    val wifiDirectState: StateFlow<WifiDirectState> = wifiDirectManager.state
+
+    private val _benchmarkProgress = MutableStateFlow(LinkBenchmarkProgress())
+    val benchmarkProgress: StateFlow<LinkBenchmarkProgress> = _benchmarkProgress.asStateFlow()
+
+    private val _benchmarkResult = MutableStateFlow<LinkBenchmarkResult?>(null)
+    val benchmarkResult: StateFlow<LinkBenchmarkResult?> = _benchmarkResult.asStateFlow()
 
     private val _settings = MutableStateFlow(AppSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
@@ -163,6 +206,20 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private val _isCleaningStorage = MutableStateFlow(false)
     val isCleaningStorage: StateFlow<Boolean> = _isCleaningStorage.asStateFlow()
 
+    private val _ssaidInstalledApps = MutableStateFlow<List<InstalledAppSsaidInfo>>(emptyList())
+    val ssaidInstalledApps: StateFlow<List<InstalledAppSsaidInfo>> = _ssaidInstalledApps.asStateFlow()
+
+    private val _isLoadingSsaidApps = MutableStateFlow(false)
+    val isLoadingSsaidApps: StateFlow<Boolean> = _isLoadingSsaidApps.asStateFlow()
+
+    private val _ssaidBackups = MutableStateFlow<List<AppSsaidBackupRecord>>(emptyList())
+    val ssaidBackups: StateFlow<List<AppSsaidBackupRecord>> = _ssaidBackups.asStateFlow()
+
+    private val _isLoadingSsaidBackups = MutableStateFlow(false)
+    val isLoadingSsaidBackups: StateFlow<Boolean> = _isLoadingSsaidBackups.asStateFlow()
+
+    val appSsaidJobState: StateFlow<AppSsaidJobState> = appSsaidBackupManager.state
+
     val rootTurboTransferState: StateFlow<RootTurboTransferState> = rootTurboEngine.state
     val pendingRootCloneCheckpoint: StateFlow<RootCloneCheckpoint?> = rootTurboEngine.pendingCheckpoint
 
@@ -203,6 +260,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     val foregroundServiceState = TransferForegroundService.serviceState
 
     private var activeSendJob: Job? = null
+    private var benchmarkJob: Job? = null
+    private var remotePullJob: Job? = null
     private var lastBoundPort: Int = -1
     private var lastHttpsMode: Boolean? = null
     private var lastForegroundStatus: SessionStatus? = null
@@ -569,13 +628,35 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         pin: String?,
         existingSessionId: String?
     ) {
+        val isUsbIp: (String) -> Boolean = { ip ->
+            ip.startsWith("192.168.42.") || ip.startsWith("192.168.47.") ||
+                ip.startsWith("192.168.48.") || ip.startsWith("192.168.50.")
+        }
+        val samePeerEntries = if (device.fingerprint.isNotBlank()) {
+            discoveredDevices.value.filter { it.fingerprint == device.fingerprint }
+        } else {
+            listOf(device)
+        }
+        val dualPathEnabled = _settings.value.dualPathMultipathEnabled
+        val preferredPrimary = if (dualPathEnabled && samePeerEntries.size >= 2) {
+            samePeerEntries.firstOrNull { isUsbIp(it.ip) } ?: device
+        } else {
+            device
+        }
+        val secondaryIp = if (dualPathEnabled && samePeerEntries.size >= 2) {
+            samePeerEntries.firstOrNull { it.ip != preferredPrimary.ip }?.ip
+        } else {
+            null
+        }
+
         activeSendJob?.cancel()
         activeSendJob = viewModelScope.launch {
             uploadClient.sendItems(
-                target = device,
+                target = preferredPrimary,
                 items = items,
                 pin = pin,
                 existingSessionId = existingSessionId,
+                secondaryTargetIp = secondaryIp,
                 onSessionUpdate = { session ->
                     _activeSendSession.value = session
                     syncForegroundService()
@@ -659,6 +740,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     fun cancelActiveReceive(sessionId: String) {
         server.cancelActiveReceive(sessionId)
+        remoteBrowseClient.cancelActivePull()
+        remotePullJob?.cancel()
+        remotePullJob = null
         syncForegroundService()
     }
 
@@ -805,9 +889,165 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun updateMaxParallelStreams(streams: Int) = viewModelScope.launch {
-        val clamped = streams.coerceIn(1, 3)
+        val clamped = streams.coerceIn(1, 6)
         settingsStore.updateMaxParallelStreams(clamped)
-        emitMessage("Parallel streams set to $clamped")
+        emitMessage("Parallel streams set to $clamped×")
+    }
+
+    fun updateConflictPolicy(policy: ConflictPolicy) = viewModelScope.launch {
+        settingsStore.updateConflictPolicy(policy)
+        val label = when (policy) {
+            ConflictPolicy.SKIP_IDENTICAL -> "Skip identical"
+            ConflictPolicy.OVERWRITE_IF_NEWER -> "Overwrite if newer"
+            ConflictPolicy.KEEP_BOTH -> "Keep both"
+        }
+        emitMessage("Folder sync policy: $label")
+    }
+
+    fun updateChunkedLargeFiles(enabled: Boolean) = viewModelScope.launch {
+        settingsStore.updateChunkedLargeFiles(enabled)
+        emitMessage(
+            if (enabled) "Multi-stream chunking (>50 MB) enabled"
+            else "Single-stream large file uploads active"
+        )
+    }
+
+    fun updateSmallFileBatch(enabled: Boolean) = viewModelScope.launch {
+        settingsStore.updateSmallFileBatch(enabled)
+        emitMessage(
+            if (enabled) "Small-file turbo batch streaming (<2 MB) enabled"
+            else "Individual HTTP small-file uploads active"
+        )
+    }
+
+    fun updateDualPathMultipath(enabled: Boolean) = viewModelScope.launch {
+        settingsStore.updateDualPathMultipath(enabled)
+        emitMessage(
+            if (enabled) "Dual-Path Multipath (USB + Wi-Fi) enabled"
+            else "Single-link transfer mode active"
+        )
+    }
+
+    fun updateAllowRemoteBrowse(enabled: Boolean) = viewModelScope.launch {
+        settingsStore.updateAllowRemoteBrowse(enabled)
+        emitMessage(
+            if (enabled) "Two-Way Remote Browse enabled for LAN peers"
+            else "Remote file browsing disabled"
+        )
+    }
+
+    // --- True Wi-Fi Direct (P2P) ---
+
+    fun discoverWifiDirectPeers() {
+        wifiDirectManager.discoverPeers()
+    }
+
+    fun createWifiDirectGroup() {
+        wifiDirectManager.createDirectGroup()
+    }
+
+    fun connectWifiDirectPeer(deviceAddress: String, deviceName: String) {
+        wifiDirectManager.connectToPeer(deviceAddress, deviceName)
+    }
+
+    fun disconnectWifiDirect() {
+        wifiDirectManager.disconnect()
+        refreshNetworkInterfaces()
+    }
+
+    // --- 5-Second Link Benchmark & Bottleneck Detector ---
+
+    fun runLinkBenchmark(target: DiscoveredDevice) {
+        benchmarkJob?.cancel()
+        _benchmarkResult.value = null
+        benchmarkJob = viewModelScope.launch {
+            val res = linkBenchmarkEngine.runBenchmark(target) { progress ->
+                _benchmarkProgress.value = progress
+            }
+            res.fold(
+                onSuccess = { result ->
+                    _benchmarkResult.value = result
+                    _benchmarkProgress.value = LinkBenchmarkProgress(
+                        isRunning = false,
+                        stageTitle = "Completed",
+                        fraction = 1f,
+                        liveBytesPerSecond = maxOf(result.uploadBytesPerSec, result.downloadBytesPerSec)
+                    )
+                },
+                onFailure = { err ->
+                    _benchmarkProgress.value = LinkBenchmarkProgress(
+                        isRunning = false,
+                        stageTitle = "Failed",
+                        fraction = 0f,
+                        error = err.message ?: "Benchmark failed — make sure both phones run the latest LocalPulse"
+                    )
+                }
+            )
+        }
+    }
+
+    fun applyBenchmarkRecommendation(result: LinkBenchmarkResult) = viewModelScope.launch {
+        settingsStore.updateMaxParallelStreams(result.recommendedStreams)
+        settingsStore.updateHttpsEnabled(result.recommendedHttps)
+        settingsStore.updateChunkedLargeFiles(result.recommendedChunking)
+        val proto = if (result.recommendedHttps) "HTTPS" else "HTTP"
+        emitMessage("Auto-tuned: ${result.recommendedStreams}× streams, $proto, chunking ${if (result.recommendedChunking) "ON" else "OFF"}")
+    }
+
+    // --- Two-Way Remote File Browser (Pull & Stream) ---
+
+    suspend fun listRemoteDirectory(
+        device: DiscoveredDevice,
+        relativePath: String,
+        pin: String?
+    ): Result<RemoteBrowseResponseDto> = remoteBrowseClient.listDirectory(device, relativePath, pin)
+
+    fun pullRemoteEntries(
+        device: DiscoveredDevice,
+        entries: List<RemoteFileEntryDto>,
+        pin: String?
+    ) {
+        if (entries.isEmpty()) return
+        remotePullJob?.cancel()
+        remotePullJob = viewModelScope.launch {
+            remoteBrowseClient.pullEntries(
+                device = device,
+                selectedEntries = entries,
+                pin = pin,
+                onSessionUpdate = { session ->
+                    _activeReceiveSession.value = session
+                    syncForegroundService()
+                    if (session.status == SessionStatus.COMPLETED ||
+                        session.status == SessionStatus.FAILED ||
+                        session.status == SessionStatus.CANCELLED
+                    ) {
+                        refreshPersistedState()
+                    }
+                },
+                onFileCompleted = { record ->
+                    storage.appendHistory(record)
+                    refreshPersistedState()
+                }
+            )
+        }
+        emitMessage("Pulling ${entries.size} item(s) from ${device.alias}...")
+    }
+
+    fun streamRemoteEntry(
+        device: DiscoveredDevice,
+        entry: RemoteFileEntryDto,
+        pin: String?
+    ) {
+        val url = remoteBrowseClient.buildStreamUrl(device, entry.relativePath, pin)
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(Uri.parse(url), entry.mimeType.ifBlank { "*/*" })
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            appContext.startActivity(intent)
+        }.onFailure {
+            emitMessage("No media player found to stream ${entry.name}")
+        }
     }
 
     fun updateRootTurboEnabled(enabled: Boolean) = viewModelScope.launch {
@@ -1048,6 +1288,78 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         emitMessage("Root Turbo transfer cancelled")
     }
 
+    // --- Separate Root App Backup & Restore (Same SSAID) ---
+
+    fun loadSsaidInstalledApps() {
+        viewModelScope.launch {
+            _isLoadingSsaidApps.value = true
+            _ssaidInstalledApps.value = appSsaidBackupManager.listInstalledAppsWithSsaid()
+            _isLoadingSsaidApps.value = false
+        }
+    }
+
+    fun loadSsaidBackups() {
+        viewModelScope.launch {
+            _isLoadingSsaidBackups.value = true
+            _ssaidBackups.value = appSsaidBackupManager.listAvailableBackups()
+            _isLoadingSsaidBackups.value = false
+        }
+    }
+
+    fun startAppSsaidBackup(
+        apps: List<InstalledAppSsaidInfo>,
+        options: AppSsaidBackupOptions
+    ) {
+        if (apps.isEmpty()) return
+        appSsaidBackupManager.startBackup(apps, options) { _, summary ->
+            emitMessage(summary)
+            loadSsaidBackups()
+            loadSsaidInstalledApps()
+        }
+    }
+
+    fun startAppSsaidRestore(
+        backups: List<AppSsaidBackupRecord>,
+        options: AppSsaidRestoreOptions
+    ) {
+        if (backups.isEmpty()) return
+        appSsaidBackupManager.startRestore(backups, options) { _, summary ->
+            emitMessage(summary)
+            loadSsaidInstalledApps()
+        }
+    }
+
+    fun cancelAppSsaidJob() {
+        appSsaidBackupManager.cancelActiveJob()
+        emitMessage("App backup/restore cancelled")
+    }
+
+    fun deleteAppSsaidBackup(packageName: String) {
+        viewModelScope.launch {
+            val ok = appSsaidBackupManager.deleteBackup(packageName)
+            if (ok) {
+                loadSsaidBackups()
+                loadSsaidInstalledApps()
+                emitMessage("Deleted backup for $packageName")
+            } else {
+                emitMessage("Could not delete backup for $packageName")
+            }
+        }
+    }
+
+    fun queueSsaidBackupsToSend() {
+        val dir = appSsaidBackupManager.getAppBackupsDirectory()
+        addLocalEntries(listOf(dir))
+        _navigateToSendTab.value = true
+    }
+
+    fun rebootDeviceForSsaid() {
+        viewModelScope.launch {
+            emitMessage("Rebooting device to apply restored SSAIDs...")
+            appSsaidBackupManager.rebootDevice()
+        }
+    }
+
     fun updateThemeMode(mode: ThemeMode) = viewModelScope.launch {
         settingsStore.updateThemeMode(mode)
     }
@@ -1111,6 +1423,10 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
+        benchmarkJob?.cancel()
+        remoteBrowseClient.cancelActivePull()
+        remotePullJob?.cancel()
+        wifiDirectManager.release()
         rootTurboEngine.stopReceiver()
         reconnectMonitor.stop()
         TransferForegroundService.onPauseRequested = null

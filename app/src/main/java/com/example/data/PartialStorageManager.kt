@@ -12,6 +12,7 @@ import android.provider.MediaStore
 import android.system.Os
 import com.example.model.CompletedManifestEntry
 import com.example.model.CompletedTransferRecord
+import com.example.model.ConflictPolicy
 import com.example.model.FileMetaDto
 import com.example.model.PartialStagingMeta
 import com.example.model.PersistedSessionRecord
@@ -231,6 +232,102 @@ class PartialStorageManager(
         return true
     }
 
+    /**
+     * Evaluates Smart Delta Sync & Conflict Rules against both the completed manifest and actual destination files.
+     * Returns `true` when the incoming file should be skipped without transferring.
+     */
+    @Suppress("DEPRECATION")
+    fun shouldSkipByConflictPolicy(
+        fileMeta: FileMetaDto,
+        policy: ConflictPolicy,
+        saveLocationMode: SaveLocationMode,
+        manifestSnapshot: Map<ManifestKey, CompletedManifestEntry>,
+        isFolderOrMulti: Boolean
+    ): Boolean {
+        if (policy == ConflictPolicy.KEEP_BOTH) return false
+
+        // 1. Check completed manifest first
+        if (isAlreadyCompletedForSender(fileMeta, manifestSnapshot)) {
+            if (policy == ConflictPolicy.SKIP_IDENTICAL) return true
+            if (policy == ConflictPolicy.OVERWRITE_IF_NEWER) return true
+        }
+
+        // 2. Direct destination check (Downloads / Downloads/LocalPulse when readable)
+        if (saveLocationMode != SaveLocationMode.CUSTOM_SAF) {
+            val safeName = NetworkUtils.sanitizeFileName(fileMeta.fileName)
+            val cleanRel = NetworkUtils.sanitizeRelativePath(fileMeta.relativePath)
+            val subDirs = cleanRel?.substringBeforeLast('/', "")
+                ?.split('/')
+                ?.filter { it.isNotBlank() }
+                ?: emptyList()
+            val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            var dir = if (saveLocationMode == SaveLocationMode.DOWNLOADS_LOCALPULSE) {
+                File(publicDownloads, "LocalPulse")
+            } else {
+                publicDownloads
+            }
+            for (sub in subDirs) {
+                dir = File(dir, sub)
+            }
+            val destFile = File(dir, safeName)
+            if (destFile.exists() && destFile.isFile) {
+                val destSize = destFile.length()
+                val destMtime = destFile.lastModified()
+                val incomingMtime = fileMeta.lastModified
+                when (policy) {
+                    ConflictPolicy.SKIP_IDENTICAL -> {
+                        val sizeMatch = destSize == fileMeta.size
+                        val timeMatch = incomingMtime == null || incomingMtime <= 0L ||
+                            destMtime <= 0L || abs(destMtime - incomingMtime) <= 2_000L
+                        if (sizeMatch && timeMatch) return true
+                    }
+                    ConflictPolicy.OVERWRITE_IF_NEWER -> {
+                        if (incomingMtime != null && incomingMtime > 0L && destMtime > 0L) {
+                            if (destMtime >= incomingMtime - 2_000L && destSize == fileMeta.size) {
+                                return true
+                            }
+                            if (destMtime > incomingMtime + 2_000L) {
+                                return true
+                            }
+                        } else if (destSize == fileMeta.size) {
+                            return true
+                        }
+                    }
+                    ConflictPolicy.KEEP_BOTH -> return false
+                }
+            }
+        }
+        return false
+    }
+
+    fun getCompletedChunks(stagingKey: String): Pair<Long?, List<Int>> = lock.withLock {
+        val metaFile = metaFileForKey(stagingKey)
+        if (!metaFile.exists()) return null to emptyList()
+        val meta = runCatching { metaAdapter.fromJson(metaFile.readText()) }.getOrNull() ?: return null to emptyList()
+        meta.chunkSizeBytes to (meta.completedChunks ?: emptyList())
+    }
+
+    fun recordCompletedChunk(
+        stagingKey: String,
+        chunkIndex: Int,
+        chunkSizeBytes: Long,
+        receivedBytesTotal: Long
+    ) = lock.withLock {
+        val metaFile = metaFileForKey(stagingKey)
+        if (!metaFile.exists()) return
+        val existing = runCatching { metaAdapter.fromJson(metaFile.readText()) }.getOrNull() ?: return
+        val merged = LinkedHashSet(existing.completedChunks.orEmpty()).apply { add(chunkIndex) }.toList().sorted()
+        writeMetaAtomically(
+            metaFile,
+            existing.copy(
+                receivedBytes = receivedBytesTotal.coerceAtMost(existing.totalSize),
+                chunkSizeBytes = chunkSizeBytes,
+                completedChunks = merged,
+                updatedAtEpochMs = System.currentTimeMillis()
+            )
+        )
+    }
+
     private fun ensureManifestLoadedLocked(): MutableMap<ManifestKey, CompletedManifestEntry> {
         cachedManifest?.let { return it }
         val map = LinkedHashMap<ManifestKey, CompletedManifestEntry>()
@@ -359,7 +456,8 @@ class PartialStorageManager(
         customSafTreeUri: String?,
         expectedSha256: String?,
         alreadyVerified: Boolean,
-        lastModified: Long? = null
+        lastModified: Long? = null,
+        overwriteExisting: Boolean = false
     ): FinalizationResult {
         val partFile = partFileForKey(stagingKey)
         require(partFile.exists()) { "Staging part file missing for $stagingKey" }
@@ -444,7 +542,8 @@ class PartialStorageManager(
                     mimeType = mimeType,
                     includeLocalPulseFolder = false,
                     digest = digest,
-                    lastModified = lastModified
+                    lastModified = lastModified,
+                    overwriteExisting = overwriteExisting
                 )
                 cleanupDestOnMismatch = cleaner
                 loc
@@ -457,7 +556,8 @@ class PartialStorageManager(
                 mimeType = mimeType,
                 includeLocalPulseFolder = useLocalPulseSubfolder,
                 digest = digest,
-                lastModified = lastModified
+                lastModified = lastModified,
+                overwriteExisting = overwriteExisting
             )
             cleanupDestOnMismatch = cleaner
             loc
@@ -585,7 +685,8 @@ class PartialStorageManager(
         mimeType: String,
         includeLocalPulseFolder: Boolean,
         digest: MessageDigest?,
-        lastModified: Long?
+        lastModified: Long?,
+        overwriteExisting: Boolean = false
     ): Pair<String, () -> Unit> {
         val safeMime = mimeType.ifBlank { "application/octet-stream" }
         val hasAllFilesAccess = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
@@ -600,7 +701,7 @@ class PartialStorageManager(
                 baseTarget.mkdirs()
                 createdSubDirs.add(baseTarget)
             }
-            val destFile = resolveUniqueFile(baseTarget, fileName)
+            val destFile = if (overwriteExisting) File(baseTarget, fileName) else resolveUniqueFile(baseTarget, fileName)
             try {
                 FileOutputStream(destFile).use { output ->
                     copyStreamWithOptionalDigest(partFile, output, digest)
@@ -685,7 +786,7 @@ class PartialStorageManager(
                 createdSubDirs.add(targetDir)
             }
             targetDir.mkdirs()
-            val destFile = resolveUniqueFile(targetDir, fileName)
+            val destFile = if (overwriteExisting) File(targetDir, fileName) else resolveUniqueFile(targetDir, fileName)
             try {
                 FileOutputStream(destFile).use { output ->
                     copyStreamWithOptionalDigest(partFile, output, digest)

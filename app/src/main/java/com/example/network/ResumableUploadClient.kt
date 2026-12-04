@@ -75,7 +75,7 @@ class ResumableUploadClient(
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(120, TimeUnit.SECONDS)
             .writeTimeout(120, TimeUnit.SECONDS)
-            .connectionPool(ConnectionPool(6, 60, TimeUnit.SECONDS))
+            .connectionPool(ConnectionPool(10, 60, TimeUnit.SECONDS))
             .retryOnConnectionFailure(false)
     ).build()
 
@@ -109,6 +109,7 @@ class ResumableUploadClient(
         items: List<SelectedTransferItem>,
         pin: String? = null,
         existingSessionId: String? = null,
+        secondaryTargetIp: String? = null,
         onSessionUpdate: (ActiveTransferSession) -> Unit,
         onFileCompleted: (CompletedTransferRecord) -> Unit
     ) = withContext(Dispatchers.IO) {
@@ -121,6 +122,9 @@ class ResumableUploadClient(
         val sessionId = existingSessionId ?: UUID.randomUUID().toString()
         val startedAt = System.currentTimeMillis()
         val scheme = if (target.protocol.equals("https", ignoreCase = true)) "https" else "http"
+        val cleanSecondaryIp = secondaryTargetIp
+            ?.trim()
+            ?.takeIf { it.isNotBlank() && it != target.ip && settings.dualPathMultipathEnabled }
 
         val orderedIds = items.map { it.id }
         val progressMap = ConcurrentHashMap<String, FileProgressItem>()
@@ -130,6 +134,15 @@ class ResumableUploadClient(
         val lastUiEmitMs = AtomicLong(0L)
         val fatalErrorRef = AtomicReference<String?>(null)
         val networkPausedRef = AtomicBoolean(false)
+        val transportLabelRef = AtomicReference<String?>(
+            if (cleanSecondaryIp != null) "Dual-Path: USB + Wi-Fi" else null
+        )
+
+        val speedHistoryLock = Any()
+        val speedHistory = ArrayDeque<Long>(42)
+        var peakBytesPerSecond = 0L
+        var lastSpeedSampleMs = 0L
+        var completedAtMs: Long? = null
 
         for (item in items) {
             progressMap[item.id] = FileProgressItem(
@@ -148,22 +161,47 @@ class ResumableUploadClient(
             retryAttempt: Int = 0,
             retryDelay: Int = 0,
             banner: String? = null
-        ): ActiveTransferSession = ActiveTransferSession(
-            sessionId = sessionId,
-            direction = TransferDirection.SEND,
-            peerAlias = target.alias,
-            peerIp = target.ip,
-            peerPort = target.port,
-            peerFingerprint = target.fingerprint,
-            peerProtocol = scheme,
-            status = status,
-            files = snapshotFiles(),
-            bytesPerSecond = fileSpeeds.values.sum(),
-            retryAttempt = retryAttempt,
-            retryDelaySeconds = retryDelay,
-            statusBanner = banner,
-            startedAtMs = startedAt
-        )
+        ): ActiveTransferSession {
+            val currentSpeed = fileSpeeds.values.sum()
+            val historySnapshot: List<Long>
+            val peakSnapshot: Long
+            synchronized(speedHistoryLock) {
+                if (currentSpeed > peakBytesPerSecond) peakBytesPerSecond = currentSpeed
+                val now = System.currentTimeMillis()
+                if (currentSpeed > 0L && now - lastSpeedSampleMs >= 300L) {
+                    if (speedHistory.size >= 40) speedHistory.removeFirst()
+                    speedHistory.addLast(currentSpeed)
+                    lastSpeedSampleMs = now
+                }
+                if ((status == SessionStatus.COMPLETED || status == SessionStatus.FAILED || status == SessionStatus.CANCELLED) &&
+                    completedAtMs == null
+                ) {
+                    completedAtMs = now
+                }
+                historySnapshot = speedHistory.toList()
+                peakSnapshot = peakBytesPerSecond
+            }
+            return ActiveTransferSession(
+                sessionId = sessionId,
+                direction = TransferDirection.SEND,
+                peerAlias = target.alias,
+                peerIp = target.ip,
+                peerPort = target.port,
+                peerFingerprint = target.fingerprint,
+                peerProtocol = scheme,
+                status = status,
+                files = snapshotFiles(),
+                bytesPerSecond = currentSpeed,
+                retryAttempt = retryAttempt,
+                retryDelaySeconds = retryDelay,
+                statusBanner = banner,
+                startedAtMs = startedAt,
+                completedAtMs = completedAtMs,
+                speedHistory = historySnapshot,
+                peakBytesPerSecond = peakSnapshot,
+                transportSummary = transportLabelRef.get()
+            )
+        }
 
         fun emitThrottled(status: SessionStatus, banner: String? = null, force: Boolean = false) {
             val now = System.currentTimeMillis()
@@ -289,7 +327,8 @@ class ResumableUploadClient(
                     resumableV1 = true
                 ),
                 files = fileDtos,
-                sessionId = existingSessionId
+                sessionId = existingSessionId,
+                conflictPolicy = settings.conflictPolicy.name
             )
 
             val pinQuery = if (!pin.isNullOrBlank()) "?pin=${urlEncode(pin)}" else ""
@@ -309,8 +348,11 @@ class ResumableUploadClient(
             val negotiatedSessionId = prepareResponse.sessionId.ifBlank { sessionId }
             val completedSet = prepareResponse.completedFiles?.toSet().orEmpty()
             val resumeOffsets = prepareResponse.resumeOffsets.orEmpty()
+            val completedChunksMap = prepareResponse.completedChunks.orEmpty()
+            val negotiatedChunkSize = prepareResponse.chunkSizeBytes ?: CHUNK_SIZE_DEFAULT_BYTES
 
             for (item in items) {
+                val existingChunks = completedChunksMap[item.id].orEmpty()
                 when {
                     completedSet.contains(item.id) -> {
                         progressMap[item.id] = progressMap[item.id]!!.copy(
@@ -319,6 +361,15 @@ class ResumableUploadClient(
                             status = FileTransferStatus.SKIPPED_COMPLETED,
                             stageLabel = "Skipped",
                             verifiedSha256 = true
+                        )
+                    }
+                    existingChunks.isNotEmpty() -> {
+                        val resumedBytes = (existingChunks.size.toLong() * negotiatedChunkSize).coerceAtMost(item.size)
+                        progressMap[item.id] = progressMap[item.id]!!.copy(
+                            bytesTransferred = resumedBytes,
+                            resumedFromBytes = resumedBytes,
+                            status = FileTransferStatus.QUEUED,
+                            stageLabel = "Chunk resume ready"
                         )
                     }
                     (resumeOffsets[item.id] ?: 0L) > 0L -> {
@@ -336,11 +387,6 @@ class ResumableUploadClient(
             persistCheckpoint(SessionStatus.ACTIVE)
             emitThrottled(SessionStatus.ACTIVE, force = true)
 
-            // 3. Parallel File Upload Pool (2–3 concurrent streams; heavy >=50 MB files capped to max 2 streams)
-            val maxParallel = settings.maxParallelStreams.coerceIn(1, 3)
-            val streamSemaphore = Semaphore(maxParallel)
-            val heavyFileSemaphore = Semaphore(minOf(2, maxParallel))
-
             val pendingItems = items.filter { item ->
                 val st = progressMap[item.id]?.status
                 st != FileTransferStatus.SKIPPED_COMPLETED &&
@@ -348,8 +394,69 @@ class ResumableUploadClient(
                     st != FileTransferStatus.CANCELLED
             }
 
+            // 3A. On-the-Fly Small-File Turbo Batching (<2 MB, >= 4 files)
+            val eligibleForBatch = if (settings.smallFileBatchEnabled && prepareResponse.supportsBatchStream) {
+                pendingItems.filter { item ->
+                    item.size in 1L..SMALL_FILE_BATCH_THRESHOLD_BYTES &&
+                        (resumeOffsets[item.id] ?: 0L) == 0L &&
+                        completedChunksMap[item.id].isNullOrEmpty() &&
+                        prepareResponse.files.containsKey(item.id)
+                }
+            } else {
+                emptyList()
+            }
+
+            val batchSetIds = if (eligibleForBatch.size >= SMALL_FILE_BATCH_MIN_COUNT) {
+                eligibleForBatch.map { it.id }.toSet()
+            } else {
+                emptySet()
+            }
+
+            if (batchSetIds.isNotEmpty()) {
+                val baseLabel = if (cleanSecondaryIp != null) "Dual-Path + Turbo Batch" else "Small-File Turbo Stream"
+                transportLabelRef.set(baseLabel)
+                val batchedChunks = eligibleForBatch.chunked(350)
+                val pathIps = if (cleanSecondaryIp != null) listOf(target.ip, cleanSecondaryIp) else listOf(target.ip)
+                coroutineScope {
+                    batchedChunks.mapIndexed { idx, batch ->
+                        async(Dispatchers.IO) {
+                            val chosenIp = pathIps[idx % pathIps.size]
+                            val ok = uploadSmallFileBatch(
+                                targetIp = chosenIp,
+                                targetPort = target.port,
+                                targetAlias = target.alias,
+                                scheme = scheme,
+                                sessionId = negotiatedSessionId,
+                                batch = batch,
+                                tokens = prepareResponse.files,
+                                progressMap = progressMap,
+                                fileSpeeds = fileSpeeds,
+                                speedKey = "__batch_$idx",
+                                onEmit = { st, banner, force -> emitThrottled(st, banner, force) },
+                                onFileCompleted = onFileCompleted
+                            )
+                            if (ok) {
+                                persistCheckpoint(SessionStatus.ACTIVE)
+                            }
+                        }
+                    }.awaitAll()
+                }
+            }
+
+            // 3B. Parallel Upload Pool (Multi-Stream Chunked for >50 MB + Dual-Path Multipath across Wi-Fi & USB)
+            val remainingAfterBatch = pendingItems.filter { item ->
+                val st = progressMap[item.id]?.status
+                st != FileTransferStatus.COMPLETED &&
+                    st != FileTransferStatus.SKIPPED_COMPLETED &&
+                    st != FileTransferStatus.CANCELLED
+            }
+
+            val maxParallel = settings.maxParallelStreams.coerceIn(1, 6)
+            val streamSemaphore = Semaphore(if (cleanSecondaryIp != null) maxOf(4, maxParallel) else maxParallel)
+            val heavyFileSemaphore = Semaphore(if (cleanSecondaryIp != null) 2 else minOf(2, maxParallel))
+
             coroutineScope {
-                pendingItems.map { item ->
+                remainingAfterBatch.mapIndexed { itemIdx, item ->
                     async(Dispatchers.IO) {
                         if (cancelledFileIds.contains(item.id)) {
                             fileSpeeds.remove(item.id)
@@ -367,31 +474,93 @@ class ResumableUploadClient(
 
                         val token = prepareResponse.files[item.id] ?: return@async
                         val isHeavy = item.size >= HEAVY_FILE_THRESHOLD_BYTES
+                        val canUseChunked = settings.chunkedLargeFilesEnabled &&
+                            prepareResponse.supportsChunkedUpload &&
+                            isHeavy &&
+                            item.textContent == null &&
+                            (resumeOffsets[item.id] ?: 0L) == 0L
+
+                        // Dual-Path weighted routing: 2 out of 3 files on primary IP (USB), 1 out of 3 on secondary (Wi-Fi)
+                        val routeIp = if (cleanSecondaryIp != null && itemIdx % 3 == 2) {
+                            cleanSecondaryIp
+                        } else {
+                            target.ip
+                        }
 
                         val runUpload: suspend () -> Unit = {
                             if (fatalErrorRef.get() == null && !networkPausedRef.get()) {
-                                uploadFileWithResumeLoop(
-                                    target = target,
-                                    scheme = scheme,
-                                    negotiatedSessionId = negotiatedSessionId,
-                                    item = item,
-                                    token = token,
-                                    initialOffset = resumeOffsets[item.id] ?: 0L,
-                                    maxRetries = if (settings.autoRetryBackoff) 8 else 1,
-                                    progressMap = progressMap,
-                                    fileSpeeds = fileSpeeds,
-                                    fatalErrorRef = fatalErrorRef,
-                                    networkPausedRef = networkPausedRef,
-                                    onEmit = { st, attempt, delaySec, banner, force ->
-                                        if (attempt > 0) {
-                                            onSessionUpdate(buildSession(st, attempt, delaySec, banner))
-                                        } else {
-                                            emitThrottled(st, banner, force)
-                                        }
-                                    },
-                                    onPersist = { st -> persistCheckpoint(st) },
-                                    onFileCompleted = onFileCompleted
-                                )
+                                if (canUseChunked) {
+                                    val chunkWorkers = if (cleanSecondaryIp != null) 6 else maxOf(4, minOf(6, maxParallel + 1))
+                                    transportLabelRef.set(
+                                        if (cleanSecondaryIp != null) "Dual-Path USB + Wi-Fi (${chunkWorkers}x Chunked)"
+                                        else "Multi-Stream Chunked (${chunkWorkers}x)"
+                                    )
+                                    val chunkedSuccess = uploadLargeFileChunked(
+                                        target = target,
+                                        secondaryIp = cleanSecondaryIp,
+                                        scheme = scheme,
+                                        sessionId = negotiatedSessionId,
+                                        item = item,
+                                        token = token,
+                                        baseChunkSize = negotiatedChunkSize,
+                                        alreadyDoneChunks = completedChunksMap[item.id].orEmpty().toSet(),
+                                        workerCount = chunkWorkers,
+                                        maxRetries = if (settings.autoRetryBackoff) 5 else 1,
+                                        progressMap = progressMap,
+                                        fileSpeeds = fileSpeeds,
+                                        onEmit = { st, banner, force -> emitThrottled(st, banner, force) },
+                                        onPersist = { st -> persistCheckpoint(st) },
+                                        onFileCompleted = onFileCompleted
+                                    )
+                                    if (!chunkedSuccess && fatalErrorRef.get() == null && !networkPausedRef.get() && !cancelledFileIds.contains(item.id)) {
+                                        // Graceful fallback to standard sequential resume upload
+                                        uploadFileWithResumeLoop(
+                                            target = target.copy(ip = routeIp),
+                                            scheme = scheme,
+                                            negotiatedSessionId = negotiatedSessionId,
+                                            item = item,
+                                            token = token,
+                                            initialOffset = resumeOffsets[item.id] ?: 0L,
+                                            maxRetries = if (settings.autoRetryBackoff) 8 else 1,
+                                            progressMap = progressMap,
+                                            fileSpeeds = fileSpeeds,
+                                            fatalErrorRef = fatalErrorRef,
+                                            networkPausedRef = networkPausedRef,
+                                            onEmit = { st, attempt, delaySec, banner, force ->
+                                                if (attempt > 0) {
+                                                    onSessionUpdate(buildSession(st, attempt, delaySec, banner))
+                                                } else {
+                                                    emitThrottled(st, banner, force)
+                                                }
+                                            },
+                                            onPersist = { st -> persistCheckpoint(st) },
+                                            onFileCompleted = onFileCompleted
+                                        )
+                                    }
+                                } else {
+                                    uploadFileWithResumeLoop(
+                                        target = target.copy(ip = routeIp),
+                                        scheme = scheme,
+                                        negotiatedSessionId = negotiatedSessionId,
+                                        item = item,
+                                        token = token,
+                                        initialOffset = resumeOffsets[item.id] ?: 0L,
+                                        maxRetries = if (settings.autoRetryBackoff) 8 else 1,
+                                        progressMap = progressMap,
+                                        fileSpeeds = fileSpeeds,
+                                        fatalErrorRef = fatalErrorRef,
+                                        networkPausedRef = networkPausedRef,
+                                        onEmit = { st, attempt, delaySec, banner, force ->
+                                            if (attempt > 0) {
+                                                onSessionUpdate(buildSession(st, attempt, delaySec, banner))
+                                            } else {
+                                                emitThrottled(st, banner, force)
+                                            }
+                                        },
+                                        onPersist = { st -> persistCheckpoint(st) },
+                                        onFileCompleted = onFileCompleted
+                                    )
+                                }
                             }
                         }
 
@@ -1013,6 +1182,513 @@ class ResumableUploadClient(
         if (!coroutineContext.isActive) throw CancellationException()
     }
 
+    /**
+     * Multi-Stream Parallel Chunk Upload for Single Large Files (>50 MB):
+     * Splits the file into byte ranges and streams across 4–6 parallel TCP sockets
+     * (and across both USB + Wi-Fi when Dual-Path Multipath is active!).
+     */
+    private suspend fun uploadLargeFileChunked(
+        target: DiscoveredDevice,
+        secondaryIp: String?,
+        scheme: String,
+        sessionId: String,
+        item: SelectedTransferItem,
+        token: String,
+        baseChunkSize: Long,
+        alreadyDoneChunks: Set<Int>,
+        workerCount: Int,
+        maxRetries: Int,
+        progressMap: ConcurrentHashMap<String, FileProgressItem>,
+        fileSpeeds: ConcurrentHashMap<String, Long>,
+        onEmit: (SessionStatus, String?, Boolean) -> Unit,
+        onPersist: (SessionStatus) -> Unit,
+        onFileCompleted: (CompletedTransferRecord) -> Unit
+    ): Boolean {
+        val adaptiveChunkSize = maxOf(baseChunkSize, (item.size + 255L) / 256L)
+        val totalChunks = ((item.size + adaptiveChunkSize - 1L) / adaptiveChunkSize).toInt().coerceAtLeast(1)
+        if (totalChunks <= 1) return false
+
+        val initialBytesDone = alreadyDoneChunks.sumOf { idx ->
+            val off = idx.toLong() * adaptiveChunkSize
+            minOf(adaptiveChunkSize, (item.size - off).coerceAtLeast(0L))
+        }.coerceAtMost(item.size)
+
+        val totalSentAtomic = AtomicLong(initialBytesDone)
+        val chunkSpeeds = ConcurrentHashMap<Int, Long>()
+        val failedFlag = AtomicBoolean(false)
+        val workerSem = Semaphore(workerCount.coerceIn(2, 6))
+
+        progressMap[item.id] = progressMap[item.id]!!.copy(
+            bytesTransferred = initialBytesDone,
+            resumedFromBytes = maxOf(progressMap[item.id]!!.resumedFromBytes, initialBytesDone),
+            status = FileTransferStatus.TRANSFERRING,
+            stageLabel = if (secondaryIp != null) "Dual-Path (${workerCount}x)" else "Multi-Stream (${workerCount}x)",
+            errorMessage = null
+        )
+        onEmit(SessionStatus.ACTIVE, null, true)
+
+        val pendingChunkIndices = (0 until totalChunks).filter { !alreadyDoneChunks.contains(it) }
+
+        try {
+            coroutineScope {
+                pendingChunkIndices.map { chunkIdx ->
+                    async(Dispatchers.IO) {
+                        workerSem.withPermit {
+                            if (failedFlag.get()) return@withPermit
+                            ensureNotStopped(item.id)
+                            val chunkOffset = chunkIdx.toLong() * adaptiveChunkSize
+                            val chunkLen = minOf(adaptiveChunkSize, (item.size - chunkOffset).coerceAtLeast(0L))
+                            // Weighted dual-path: 2/3 chunks over USB primary IP, 1/3 over Wi-Fi secondary IP
+                            val routeIp = if (secondaryIp != null && chunkIdx % 3 == 2) secondaryIp else target.ip
+
+                            var attempt = 0
+                            var chunkOk = false
+                            while (attempt <= maxRetries && !chunkOk && !failedFlag.get()) {
+                                ensureNotStopped(item.id)
+                                val uploaded = uploadSingleChunkAttempt(
+                                    targetIp = routeIp,
+                                    targetPort = target.port,
+                                    scheme = scheme,
+                                    sessionId = sessionId,
+                                    item = item,
+                                    token = token,
+                                    chunkIndex = chunkIdx,
+                                    chunkOffset = chunkOffset,
+                                    chunkLength = chunkLen,
+                                    chunkSize = adaptiveChunkSize,
+                                    totalChunks = totalChunks,
+                                    onDeltaBytes = { delta, chunkBps ->
+                                        val sentNow = totalSentAtomic.addAndGet(delta).coerceAtMost(item.size)
+                                        chunkSpeeds[chunkIdx] = chunkBps
+                                        val aggregateSpeed = chunkSpeeds.values.sum()
+                                        fileSpeeds[item.id] = aggregateSpeed
+                                        progressMap[item.id] = progressMap[item.id]!!.copy(
+                                            bytesTransferred = sentNow,
+                                            bytesPerSecond = aggregateSpeed,
+                                            stageLabel = if (secondaryIp != null) {
+                                                "Dual-Path (${chunkSpeeds.size}x)"
+                                            } else {
+                                                "Multi-Stream (${chunkSpeeds.size}x)"
+                                            },
+                                            status = FileTransferStatus.TRANSFERRING
+                                        )
+                                        onEmit(SessionStatus.ACTIVE, null, false)
+                                    }
+                                )
+                                chunkSpeeds.remove(chunkIdx)
+                                fileSpeeds[item.id] = chunkSpeeds.values.sum()
+                                if (uploaded) {
+                                    chunkOk = true
+                                } else {
+                                    attempt++
+                                    if (attempt <= maxRetries) {
+                                        delay(backoffSeconds(attempt) * 1000L)
+                                    }
+                                }
+                            }
+                            if (!chunkOk) {
+                                failedFlag.set(true)
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            fileSpeeds.remove(item.id)
+            if (failedFlag.get()) return false
+
+            // Finalize chunks on receiver
+            val completeUrl = buildString {
+                append(scheme).append("://").append(target.ip).append(':').append(target.port)
+                append("/api/localsend/v2/complete-chunks")
+                append("?sessionId=").append(urlEncode(sessionId))
+                append("&fileId=").append(urlEncode(item.id))
+                append("&token=").append(urlEncode(token))
+            }
+            val completeReq = Request.Builder()
+                .url(completeUrl)
+                .header("Connection", "keep-alive")
+                .post("".toRequestBody(null))
+                .build()
+            val completeCall = client.newCall(completeReq)
+            activeCalls.add(completeCall)
+            val verifiedSha = try {
+                completeCall.execute().use { resp ->
+                    if (!resp.isSuccessful) return false
+                    resp.body?.string().orEmpty().contains("\"verifiedSha256\":true")
+                }
+            } finally {
+                activeCalls.remove(completeCall)
+            }
+
+            progressMap[item.id] = progressMap[item.id]!!.copy(
+                bytesTransferred = item.size,
+                bytesPerSecond = 0L,
+                status = FileTransferStatus.COMPLETED,
+                stageLabel = if (verifiedSha) "Verified" else "Sent",
+                verifiedSha256 = verifiedSha
+            )
+            onPersist(SessionStatus.ACTIVE)
+            onFileCompleted(
+                CompletedTransferRecord(
+                    id = UUID.randomUUID().toString(),
+                    direction = TransferDirection.SEND.name,
+                    fileName = item.fileName,
+                    relativePath = item.relativePath,
+                    size = item.size,
+                    mimeType = item.mimeType,
+                    peerAlias = target.alias,
+                    savedUriOrPath = item.uriString,
+                    verifiedSha256 = verifiedSha,
+                    resumedFromBytes = progressMap[item.id]!!.resumedFromBytes,
+                    completedAtEpochMs = System.currentTimeMillis()
+                )
+            )
+            onEmit(SessionStatus.ACTIVE, null, true)
+            return true
+        } catch (e: PausedException) {
+            throw e
+        } catch (e: CancelledException) {
+            throw e
+        } catch (e: FileCancelledException) {
+            throw e
+        } catch (_: Exception) {
+            fileSpeeds.remove(item.id)
+            return false
+        }
+    }
+
+    private fun uploadSingleChunkAttempt(
+        targetIp: String,
+        targetPort: Int,
+        scheme: String,
+        sessionId: String,
+        item: SelectedTransferItem,
+        token: String,
+        chunkIndex: Int,
+        chunkOffset: Long,
+        chunkLength: Long,
+        chunkSize: Long,
+        totalChunks: Int,
+        onDeltaBytes: (Long, Long) -> Unit
+    ): Boolean {
+        val body = object : RequestBody() {
+            override fun contentType(): MediaType = "application/octet-stream".toMediaType()
+            override fun contentLength(): Long = chunkLength
+
+            override fun writeTo(sink: BufferedSink) {
+                val uriStr = item.uriString ?: throw IOException("Missing URI for chunk upload")
+                val uri = Uri.parse(uriStr)
+                val buf = ByteArray(TlsCertManager.STREAM_BUFFER_BYTES)
+                var remaining = chunkLength
+                var windowBytes = 0L
+                var windowStart = System.currentTimeMillis()
+                var lastEmit = windowStart
+                var pendingDelta = 0L
+
+                fun emitChunkProgress(bytesJustSent: Int) {
+                    windowBytes += bytesJustSent
+                    pendingDelta += bytesJustSent
+                    val now = System.currentTimeMillis()
+                    if (now - lastEmit >= 160L) {
+                        val elapsed = (now - windowStart).coerceAtLeast(1L)
+                        val bps = (windowBytes * 1000L) / elapsed
+                        if (elapsed >= 1_000L) {
+                            windowBytes = 0L
+                            windowStart = now
+                        }
+                        onDeltaBytes(pendingDelta, bps)
+                        pendingDelta = 0L
+                        lastEmit = now
+                    }
+                }
+
+                // Fast positional read for file:// and seekable content:// descriptors (no wasted sequential skip!)
+                val usedFastChannel = when (uri.scheme) {
+                    "file" -> {
+                        val f = uri.path?.let { java.io.File(it) }
+                        if (f != null && f.canRead()) {
+                            java.io.RandomAccessFile(f, "r").use { raf ->
+                                raf.seek(chunkOffset)
+                                while (remaining > 0L) {
+                                    if (pauseRequested.get()) throw PausedException()
+                                    if (cancelRequested.get()) throw CancelledException()
+                                    if (cancelledFileIds.contains(item.id)) throw FileCancelledException(item.id)
+                                    val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                                    val n = raf.read(buf, 0, toRead)
+                                    if (n <= 0) break
+                                    sink.write(buf, 0, n)
+                                    remaining -= n
+                                    emitChunkProgress(n)
+                                }
+                            }
+                            true
+                        } else false
+                    }
+                    "content" -> {
+                        runCatching {
+                            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                                java.io.FileInputStream(pfd.fileDescriptor).use { fis ->
+                                    val ch = fis.channel
+                                    val bb = java.nio.ByteBuffer.wrap(buf)
+                                    var pos = chunkOffset
+                                    while (remaining > 0L) {
+                                        if (pauseRequested.get()) throw PausedException()
+                                        if (cancelRequested.get()) throw CancelledException()
+                                        if (cancelledFileIds.contains(item.id)) throw FileCancelledException(item.id)
+                                        bb.clear()
+                                        val limit = minOf(buf.size.toLong(), remaining).toInt()
+                                        bb.limit(limit)
+                                        val n = ch.read(bb, pos)
+                                        if (n <= 0) break
+                                        sink.write(buf, 0, n)
+                                        pos += n
+                                        remaining -= n
+                                        emitChunkProgress(n)
+                                    }
+                                }
+                                true
+                            } ?: false
+                        }.getOrDefault(false)
+                    }
+                    else -> false
+                }
+
+                if (!usedFastChannel) {
+                    val isRootUri = uri.scheme == "root"
+                    openItemStream(item, if (isRootUri) chunkOffset else 0L).use { stream ->
+                        if (!isRootUri) skipFully(stream, chunkOffset)
+                        while (remaining > 0L) {
+                            if (pauseRequested.get()) throw PausedException()
+                            if (cancelRequested.get()) throw CancelledException()
+                            if (cancelledFileIds.contains(item.id)) throw FileCancelledException(item.id)
+                            val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                            val n = stream.read(buf, 0, toRead)
+                            if (n <= 0) break
+                            sink.write(buf, 0, n)
+                            remaining -= n
+                            emitChunkProgress(n)
+                        }
+                    }
+                }
+                sink.flush()
+                if (pendingDelta > 0L) {
+                    onDeltaBytes(pendingDelta, 0L)
+                }
+            }
+        }
+
+        val url = buildString {
+            append(scheme).append("://").append(targetIp).append(':').append(targetPort)
+            append("/api/localsend/v2/upload-chunk")
+            append("?sessionId=").append(urlEncode(sessionId))
+            append("&fileId=").append(urlEncode(item.id))
+            append("&token=").append(urlEncode(token))
+            append("&chunkIndex=").append(chunkIndex)
+            append("&offset=").append(chunkOffset)
+            append("&chunkLength=").append(chunkLength)
+            append("&chunkSize=").append(chunkSize)
+            append("&totalChunks=").append(totalChunks)
+        }
+
+        val req = Request.Builder()
+            .url(url)
+            .header("Connection", "keep-alive")
+            .post(body)
+            .build()
+
+        val call = client.newCall(req)
+        activeCalls.add(call)
+        return try {
+            call.execute().use { resp -> resp.isSuccessful }
+        } catch (e: PausedException) {
+            throw e
+        } catch (e: CancelledException) {
+            throw e
+        } catch (e: FileCancelledException) {
+            throw e
+        } catch (_: Exception) {
+            if (pauseRequested.get()) throw PausedException()
+            if (cancelRequested.get()) throw CancelledException()
+            if (cancelledFileIds.contains(item.id)) throw FileCancelledException(item.id)
+            false
+        } finally {
+            activeCalls.remove(call)
+        }
+    }
+
+    /**
+     * On-the-Fly Small-File Turbo Batching (<2 MB):
+     * Streams dozens or hundreds of small files back-to-back over ONE persistent HTTP connection
+     * without creating any temporary zip archive on disk.
+     */
+    private fun uploadSmallFileBatch(
+        targetIp: String,
+        targetPort: Int,
+        targetAlias: String,
+        scheme: String,
+        sessionId: String,
+        batch: List<SelectedTransferItem>,
+        tokens: Map<String, String>,
+        progressMap: ConcurrentHashMap<String, FileProgressItem>,
+        fileSpeeds: ConcurrentHashMap<String, Long>,
+        speedKey: String,
+        onEmit: (SessionStatus, String?, Boolean) -> Unit,
+        onFileCompleted: (CompletedTransferRecord) -> Unit
+    ): Boolean {
+        val streamedItems = mutableListOf<SelectedTransferItem>()
+
+        val body = object : RequestBody() {
+            override fun contentType(): MediaType = "application/octet-stream".toMediaType()
+            override fun writeTo(sink: BufferedSink) {
+                val buf = ByteArray(TlsCertManager.STREAM_BUFFER_BYTES)
+                var windowBytes = 0L
+                var windowStart = System.currentTimeMillis()
+                var lastEmit = windowStart
+
+                for (item in batch) {
+                    if (pauseRequested.get()) throw PausedException()
+                    if (cancelRequested.get()) throw CancelledException()
+                    if (cancelledFileIds.contains(item.id)) continue
+                    val token = tokens[item.id] ?: continue
+
+                    val fileIdBytes = item.id.toByteArray(Charsets.UTF_8)
+                    val tokenBytes = token.toByteArray(Charsets.UTF_8)
+
+                    progressMap[item.id] = progressMap[item.id]!!.copy(
+                        status = FileTransferStatus.TRANSFERRING,
+                        stageLabel = "Turbo Stream"
+                    )
+
+                    sink.writeInt(fileIdBytes.size)
+                    sink.write(fileIdBytes)
+                    sink.writeInt(tokenBytes.size)
+                    sink.write(tokenBytes)
+                    sink.writeLong(item.size)
+
+                    var written = 0L
+                    openItemStream(item, 0L).use { stream ->
+                        while (written < item.size) {
+                            if (pauseRequested.get()) throw PausedException()
+                            if (cancelRequested.get()) throw CancelledException()
+                            val toRead = minOf(buf.size.toLong(), item.size - written).toInt()
+                            val n = stream.read(buf, 0, toRead)
+                            if (n <= 0) break
+                            sink.write(buf, 0, n)
+                            written += n
+                            windowBytes += n
+                        }
+                        // Pad any shortfall if source shrank so framing stays 100% aligned
+                        while (written < item.size) {
+                            val pad = minOf(buf.size.toLong(), item.size - written).toInt()
+                            java.util.Arrays.fill(buf, 0, pad, 0.toByte())
+                            sink.write(buf, 0, pad)
+                            written += pad
+                        }
+                    }
+
+                    streamedItems.add(item)
+                    progressMap[item.id] = progressMap[item.id]!!.copy(
+                        bytesTransferred = item.size,
+                        status = FileTransferStatus.FINALIZING,
+                        stageLabel = "Turbo Stream"
+                    )
+
+                    val now = System.currentTimeMillis()
+                    if (now - lastEmit >= 160L) {
+                        val elapsed = (now - windowStart).coerceAtLeast(1L)
+                        val speed = (windowBytes * 1000L) / elapsed
+                        if (elapsed >= 1_000L) {
+                            windowBytes = 0L
+                            windowStart = now
+                        }
+                        fileSpeeds[speedKey] = speed
+                        onEmit(SessionStatus.ACTIVE, null, false)
+                        lastEmit = now
+                    }
+                }
+                // Sentinel 0 = end of batch stream
+                sink.writeInt(0)
+                sink.flush()
+            }
+        }
+
+        val url = "$scheme://$targetIp:$targetPort/api/localsend/v2/upload-batch?sessionId=${urlEncode(sessionId)}"
+        val req = Request.Builder()
+            .url(url)
+            .header("Connection", "keep-alive")
+            .post(body)
+            .build()
+
+        val call = client.newCall(req)
+        activeCalls.add(call)
+        return try {
+            call.execute().use { resp ->
+                fileSpeeds.remove(speedKey)
+                if (!resp.isSuccessful) {
+                    // Reset items to QUEUED so regular per-file upload seamlessly finishes them
+                    for (item in batch) {
+                        if (progressMap[item.id]?.status != FileTransferStatus.COMPLETED) {
+                            progressMap[item.id] = progressMap[item.id]!!.copy(
+                                bytesTransferred = 0L,
+                                status = FileTransferStatus.QUEUED,
+                                stageLabel = null
+                            )
+                        }
+                    }
+                    return false
+                }
+                val now = System.currentTimeMillis()
+                for (item in streamedItems) {
+                    progressMap[item.id] = progressMap[item.id]!!.copy(
+                        bytesTransferred = item.size,
+                        bytesPerSecond = 0L,
+                        status = FileTransferStatus.COMPLETED,
+                        stageLabel = "Turbo Sent",
+                        verifiedSha256 = true
+                    )
+                    onFileCompleted(
+                        CompletedTransferRecord(
+                            id = UUID.randomUUID().toString(),
+                            direction = TransferDirection.SEND.name,
+                            fileName = item.fileName,
+                            relativePath = item.relativePath,
+                            size = item.size,
+                            mimeType = item.mimeType,
+                            peerAlias = targetAlias,
+                            savedUriOrPath = item.uriString,
+                            verifiedSha256 = true,
+                            resumedFromBytes = 0L,
+                            completedAtEpochMs = now
+                        )
+                    )
+                }
+                onEmit(SessionStatus.ACTIVE, null, true)
+                true
+            }
+        } catch (e: PausedException) {
+            fileSpeeds.remove(speedKey)
+            throw e
+        } catch (e: CancelledException) {
+            fileSpeeds.remove(speedKey)
+            throw e
+        } catch (_: Exception) {
+            fileSpeeds.remove(speedKey)
+            for (item in batch) {
+                if (progressMap[item.id]?.status != FileTransferStatus.COMPLETED) {
+                    progressMap[item.id] = progressMap[item.id]!!.copy(
+                        bytesTransferred = 0L,
+                        status = FileTransferStatus.QUEUED,
+                        stageLabel = null
+                    )
+                }
+            }
+            false
+        } finally {
+            activeCalls.remove(call)
+        }
+    }
+
     private fun backoffSeconds(attempt: Int): Int = when (attempt) {
         1 -> 1
         2 -> 2
@@ -1030,5 +1706,8 @@ class ResumableUploadClient(
     companion object {
         private const val FAST_FULL_HASH_THRESHOLD_BYTES = 16L * 1024 * 1024 // 16 MB
         private const val HEAVY_FILE_THRESHOLD_BYTES = 50L * 1024 * 1024     // 50 MB
+        private const val CHUNK_SIZE_DEFAULT_BYTES = 16L * 1024 * 1024       // 16 MB
+        private const val SMALL_FILE_BATCH_THRESHOLD_BYTES = 2L * 1024 * 1024 // 2 MB
+        private const val SMALL_FILE_BATCH_MIN_COUNT = 4
     }
 }

@@ -12,6 +12,12 @@ enum class SaveLocationMode {
     CUSTOM_SAF
 }
 
+enum class ConflictPolicy(val label: String, val shortLabel: String) {
+    SKIP_IDENTICAL("Skip identical files (Delta Sync)", "Skip identical"),
+    OVERWRITE_IF_NEWER("Overwrite only if newer", "Overwrite newer"),
+    KEEP_BOTH("Keep both (rename duplicates)", "Keep both")
+}
+
 enum class TransferDirection {
     SEND, RECEIVE
 }
@@ -54,7 +60,11 @@ data class DeviceInfoDto(
     val protocol: String = "http",
     val download: Boolean = false,
     val announce: Boolean? = null,
-    val resumableV1: Boolean = true
+    val resumableV1: Boolean = true,
+    val supportsChunkedUpload: Boolean = true,
+    val supportsBatchStream: Boolean = true,
+    val supportsRemoteBrowse: Boolean = true,
+    val supportsBenchmark: Boolean = true
 )
 
 /**
@@ -77,11 +87,12 @@ data class FileMetaDto(
 data class PrepareUploadRequestDto(
     val info: DeviceInfoDto,
     val files: Map<String, FileMetaDto>,
-    val sessionId: String? = null
+    val sessionId: String? = null,
+    val conflictPolicy: String? = null
 )
 
 /**
- * LocalSend v2 response extended with optional byte-level & folder-level resume maps.
+ * LocalSend v2 response extended with optional byte-level, chunk-level & folder-level resume maps.
  * Fully backward-compatible with standard LocalSend v2 peers (unknown fields are ignored).
  */
 @JsonClass(generateAdapter = true)
@@ -89,7 +100,11 @@ data class PrepareUploadResponseDto(
     val sessionId: String,
     val files: Map<String, String>,
     val resumeOffsets: Map<String, Long>? = null,
-    val completedFiles: List<String>? = null
+    val completedFiles: List<String>? = null,
+    val supportsChunkedUpload: Boolean = false,
+    val supportsBatchStream: Boolean = false,
+    val completedChunks: Map<String, List<Int>>? = null,
+    val chunkSizeBytes: Long? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -129,7 +144,34 @@ data class PartialStagingMeta(
     val sha256: String?,
     val quickHash: String? = null,
     val lastModified: Long?,
-    val updatedAtEpochMs: Long
+    val updatedAtEpochMs: Long,
+    val chunkSizeBytes: Long? = null,
+    val completedChunks: List<Int>? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class RemoteFileEntryDto(
+    val name: String,
+    val relativePath: String,
+    val isDirectory: Boolean,
+    val size: Long = 0L,
+    val lastModified: Long = 0L,
+    val mimeType: String = "application/octet-stream",
+    val childCount: Int? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class RemoteBrowseResponseDto(
+    val deviceAlias: String,
+    val currentPath: String,
+    val parentPath: String?,
+    val entries: List<RemoteFileEntryDto>
+)
+
+@JsonClass(generateAdapter = true)
+data class BenchmarkSinkResponseDto(
+    val bytesReceived: Long,
+    val elapsedMs: Long
 )
 
 /**
@@ -262,7 +304,11 @@ data class ActiveTransferSession(
     val retryAttempt: Int = 0,
     val retryDelaySeconds: Int = 0,
     val statusBanner: String? = null,
-    val startedAtMs: Long = System.currentTimeMillis()
+    val startedAtMs: Long = System.currentTimeMillis(),
+    val completedAtMs: Long? = null,
+    val speedHistory: List<Long> = emptyList(),
+    val peakBytesPerSecond: Long = 0L,
+    val transportSummary: String? = null
 ) {
     private val nonCancelledFiles: List<FileProgressItem>
         get() {
@@ -288,6 +334,10 @@ data class ActiveTransferSession(
     val completedCount: Int get() = files.count {
         it.status == FileTransferStatus.COMPLETED || it.status == FileTransferStatus.SKIPPED_COMPLETED
     }
+    val verifiedCount: Int get() = files.count {
+        (it.status == FileTransferStatus.COMPLETED || it.status == FileTransferStatus.SKIPPED_COMPLETED) &&
+            it.verifiedSha256
+    }
     val cancelledCount: Int get() = files.count { it.status == FileTransferStatus.CANCELLED }
     val activeStreamCount: Int get() = files.count {
         it.status == FileTransferStatus.TRANSFERRING
@@ -296,6 +346,8 @@ data class ActiveTransferSession(
     val resumedFilesCount: Int get() = files.count {
         it.resumedFromBytes > 0L && it.status != FileTransferStatus.SKIPPED_COMPLETED
     }
+    val elapsedMs: Long get() = ((completedAtMs ?: System.currentTimeMillis()) - startedAtMs).coerceAtLeast(1L)
+    val averageBytesPerSecond: Long get() = if (transferredBytes <= 0L) 0L else (transferredBytes * 1000L) / elapsedMs
 }
 
 data class PendingIncomingRequest(
@@ -329,5 +381,10 @@ data class AppSettings(
     val maxParallelStreams: Int = 3,
     val rootTurboEnabled: Boolean = false,
     val useRootInNormalMode: Boolean = false,
-    val themeMode: ThemeMode = ThemeMode.SYSTEM
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val conflictPolicy: ConflictPolicy = ConflictPolicy.SKIP_IDENTICAL,
+    val chunkedLargeFilesEnabled: Boolean = true,
+    val smallFileBatchEnabled: Boolean = true,
+    val dualPathMultipathEnabled: Boolean = true,
+    val allowRemoteBrowse: Boolean = true
 )

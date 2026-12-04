@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,17 +36,22 @@ import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material.icons.rounded.AddLink
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Cable
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.TabletAndroid
+import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -54,11 +60,15 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -81,6 +91,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.SendableApkAppItem
 import com.example.model.ActiveTransferSession
+import com.example.model.ConflictPolicy
 import com.example.model.DiscoveredDevice
 import com.example.model.SelectedTransferItem
 import com.example.network.NetworkUtils
@@ -106,7 +117,14 @@ fun SendScreen(
     usbTetherEnabled: Boolean = false,
     usbTetherIp: String? = null,
     isUsbActionBusy: Boolean = false,
-    onEnableOrScanUsb: () -> Unit = {},
+    conflictPolicy: ConflictPolicy = ConflictPolicy.SKIP_IDENTICAL,
+    onUpdateConflictPolicy: (ConflictPolicy) -> Unit = {},
+    isWifiDirectConnected: Boolean = false,
+    onOpenWifiDirect: () -> Unit = {},
+    onBrowseDevice: (DiscoveredDevice) -> Unit = {},
+    onBenchmarkDevice: (DiscoveredDevice) -> Unit = {},
+    onOpenUsbWizard: () -> Unit = {},
+    onOpenQrScanner: () -> Unit = {},
     onPickMedia: () -> Unit,
     onPickFiles: () -> Unit,
     onPickFolder: () -> Unit,
@@ -121,9 +139,9 @@ fun SendScreen(
     onCancelSend: () -> Unit,
     onCancelSendFile: (String) -> Unit = {},
     onDismissSend: () -> Unit,
-    onOpenRootTurbo: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val pulseColors = LocalPulseColors.current
     var pinPromptDevice by remember { mutableStateOf<DiscoveredDevice?>(null) }
     var pinInput by remember { mutableStateOf("") }
     var showApkPickerDialog by remember { mutableStateOf(false) }
@@ -137,24 +155,63 @@ fun SendScreen(
                 .fillMaxSize()
                 .widthIn(max = 640.dp),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            // Minimal Header with USB Wizard, Scan QR & Add IP shortcuts
             item {
-                Column {
-                    Text(
-                        text = "Send",
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Text(
-                        text = "Pick photos, files, or entire folders with resumable checkpoints",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = "Send",
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        Text(
+                            text = "Pick files, folders, or apps and tap a device",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        IconButton(
+                            onClick = onOpenWifiDirect,
+                            modifier = Modifier.testTag("send_wifi_direct_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WifiTethering,
+                                contentDescription = "Wi-Fi Direct P2P Mode",
+                                tint = if (isWifiDirectConnected) pulseColors.verified else MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        IconButton(
+                            onClick = onOpenUsbWizard,
+                            modifier = Modifier.testTag("send_usb_wizard_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Cable,
+                                contentDescription = "USB Cable Transfer Setup",
+                                tint = if (!usbTetherIp.isNullOrBlank()) pulseColors.verified else MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        IconButton(
+                            onClick = onOpenQrScanner,
+                            modifier = Modifier.testTag("send_scan_qr_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.QrCodeScanner,
+                                contentDescription = "Scan device QR code",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
                 }
             }
 
-            // Auto-Detect & One-Tap USB Tethering Banner (when USB cable is plugged in)
+            // Auto-Detect USB Banner (opens Guided Non-Root USB Wizard)
             if (usbCablePlugged || usbTetherEnabled || !usbTetherIp.isNullOrBlank()) {
                 item {
                     UsbTetheringDetectedBanner(
@@ -162,150 +219,71 @@ fun SendScreen(
                         usbTetherEnabled = usbTetherEnabled,
                         usbTetherIp = usbTetherIp,
                         isBusy = isUsbActionBusy,
-                        onEnableOrScanUsb = onEnableOrScanUsb
+                        onEnableOrScanUsb = onOpenUsbWizard
                     )
                 }
             }
 
-            // Selection Picker Grid (Zero-permission Photo Picker + SAF Documents + SAF Folder Tree + Apps APK + Text)
+            // Clean 5-Chip Quick-Pick Row (Zero Root Cards!)
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        PickerActionTile(
-                            label = "Media",
-                            sublabel = "Photo Picker",
-                            icon = Icons.Outlined.PermMedia,
-                            onClick = onPickMedia,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("pick_media_button")
-                        )
-                        PickerActionTile(
-                            label = "Files",
-                            sublabel = "Any type",
-                            icon = Icons.Outlined.Description,
-                            onClick = onPickFiles,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("pick_files_button")
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        PickerActionTile(
-                            label = "Folder",
-                            sublabel = "Folder resume",
-                            icon = Icons.Outlined.Folder,
-                            onClick = onPickFolder,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("pick_folder_button")
-                        )
-                        PickerActionTile(
-                            label = "Apps (APK)",
-                            sublabel = "Installed APKs",
-                            icon = Icons.Outlined.Android,
-                            onClick = {
-                                onLoadSendableApks(false)
-                                showApkPickerDialog = true
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("pick_apps_apk_button")
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        PickerActionTile(
-                            label = "Text",
-                            sublabel = "Snippet / Note",
-                            icon = Icons.Outlined.TextFields,
-                            onClick = onOpenTextNoteDialog,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("pick_text_button")
-                        )
-                    }
-                }
-            }
-
-            // Optional Root Turbo Clone & USB 3.2 / Wi-Fi 6 Guide shortcut
-            item {
-                Card(
-                    onClick = { onOpenRootTurbo(0) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("send_root_turbo_card"),
-                    shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    ),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(
+                    QuickPickChip(
+                        label = "Media",
+                        icon = Icons.Outlined.PermMedia,
+                        onClick = onPickMedia,
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(MaterialTheme.colorScheme.primaryContainer),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Bolt,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Root Turbo & Phone Clone",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "USB 3.2 / Wi-Fi 6 • Android/data, Apps & WhatsApp",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        TextButton(
-                            onClick = { onOpenRootTurbo(1) },
-                            modifier = Modifier.testTag("send_root_guide_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.MenuBook,
-                                contentDescription = "Open Guide",
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text("Guide")
-                        }
-                    }
+                            .weight(1f)
+                            .testTag("pick_media_button")
+                    )
+                    QuickPickChip(
+                        label = "Files",
+                        icon = Icons.Outlined.Description,
+                        onClick = onPickFiles,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("pick_files_button")
+                    )
+                    QuickPickChip(
+                        label = "Folder",
+                        icon = Icons.Outlined.Folder,
+                        onClick = onPickFolder,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("pick_folder_button")
+                    )
+                    QuickPickChip(
+                        label = "Apps",
+                        icon = Icons.Outlined.Android,
+                        onClick = {
+                            onLoadSendableApks(false)
+                            showApkPickerDialog = true
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("pick_apps_apk_button")
+                    )
+                    QuickPickChip(
+                        label = "Text",
+                        icon = Icons.Outlined.TextFields,
+                        onClick = onOpenTextNoteDialog,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("pick_text_button")
+                    )
                 }
             }
 
-            // Selection Tray Summary
+            // Selection Tray Summary with Quick Category Filters & Conflict Policy
             if (isResolvingSelection || selectedItems.isNotEmpty()) {
                 item {
                     SelectionTrayCard(
                         items = selectedItems,
                         isResolving = isResolvingSelection,
+                        conflictPolicy = conflictPolicy,
+                        onUpdateConflictPolicy = onUpdateConflictPolicy,
                         onRemove = onRemoveSelectedItem,
                         onClear = onClearSelection
                     )
@@ -326,27 +304,36 @@ fun SendScreen(
                 }
             }
 
-            // Nearby Devices Header
+            // Prominent Nearby Devices Header
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "Nearby Devices",
                             style = MaterialTheme.typography.titleLarge,
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         Text(
-                            text = "${discoveredDevices.size} peer(s) ready on local Wi-Fi / USB Tethering",
+                            text = "${discoveredDevices.size} peer(s) ready on Wi-Fi or USB",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilledTonalIconButton(
+                            onClick = onOpenQrScanner,
+                            modifier = Modifier.testTag("nearby_scan_qr_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.QrCodeScanner,
+                                contentDescription = "Scan peer QR code"
+                            )
+                        }
                         FilledTonalIconButton(
                             onClick = onOpenManualConnect,
                             modifier = Modifier.testTag("manual_connect_button")
@@ -380,7 +367,7 @@ fun SendScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(24.dp),
+                                .padding(22.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
@@ -388,39 +375,61 @@ fun SendScreen(
                                 imageVector = Icons.Rounded.Radar,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(36.dp)
+                                modifier = Modifier.size(34.dp)
                             )
                             Text(
-                                text = "Listening on UDP 224.0.0.167:53317",
-                                style = MonoHeaderStyle,
+                                text = "Looking for nearby devices...",
+                                style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Open LocalPulse or LocalSend on another device on the same Wi-Fi, or add a peer manually by IP.",
+                                text = "Open LocalPulse on the other phone over the same Wi-Fi, connect via USB Cable, or scan its QR code.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            OutlinedButton(
-                                onClick = onOpenManualConnect,
-                                modifier = Modifier.testTag("empty_manual_connect_button")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(Icons.Rounded.AddLink, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Add Peer by IP")
+                                Button(
+                                    onClick = onOpenQrScanner,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("empty_scan_qr_button")
+                                ) {
+                                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Scan QR")
+                                }
+                                OutlinedButton(
+                                    onClick = onOpenManualConnect,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("empty_manual_connect_button")
+                                ) {
+                                    Icon(Icons.Rounded.AddLink, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Add IP")
+                                }
                             }
                         }
                     }
                 }
             } else {
                 items(discoveredDevices, key = { "${it.fingerprint}_${it.ip}_${it.port}" }) { device ->
+                    val hasDualPath = device.fingerprint.isNotBlank() &&
+                        discoveredDevices.count { it.fingerprint == device.fingerprint } >= 2
                     PeerDeviceCard(
                         device = device,
                         canSend = selectedItems.isNotEmpty(),
+                        hasDualPath = hasDualPath,
                         onSendClick = { onSendToDevice(device, null) },
                         onSendWithPinClick = {
                             pinInput = ""
                             pinPromptDevice = device
-                        }
+                        },
+                        onBrowseClick = { onBrowseDevice(device) },
+                        onBenchmarkClick = { onBenchmarkDevice(device) }
                     )
                 }
             }
@@ -473,30 +482,29 @@ fun SendScreen(
 }
 
 @Composable
-private fun PickerActionTile(
+private fun QuickPickChip(
     label: String,
-    sublabel: String,
     icon: ImageVector,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
         modifier = modifier
-            .clip(RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        Column(
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
                     .background(MaterialTheme.colorScheme.primaryContainer),
                 contentAlignment = Alignment.Center
             ) {
@@ -504,23 +512,45 @@ private fun PickerActionTile(
                     imageVector = icon,
                     contentDescription = label,
                     tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(18.dp)
                 )
             }
-            Column {
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = sublabel,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1
-                )
-            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
+    }
+}
+
+private enum class SelectionCategory(val label: String) {
+    ALL("All"),
+    PHOTOS("Photos"),
+    VIDEOS("Videos"),
+    APKS("APKs"),
+    DOCS("Docs"),
+    OTHER("Other")
+}
+
+private fun classifyTransferItem(item: SelectedTransferItem): SelectionCategory {
+    val mime = item.mimeType.lowercase()
+    val name = item.fileName.lowercase()
+    return when {
+        mime.startsWith("image/") || name.endsWith(".jpg") || name.endsWith(".jpeg") ||
+            name.endsWith(".png") || name.endsWith(".webp") || name.endsWith(".heic") -> SelectionCategory.PHOTOS
+        mime.startsWith("video/") || name.endsWith(".mp4") || name.endsWith(".mkv") ||
+            name.endsWith(".mov") || name.endsWith(".webm") -> SelectionCategory.VIDEOS
+        mime == "application/vnd.android.package-archive" || name.endsWith(".apk") ||
+            name.endsWith(".apks") || name.endsWith(".xapk") -> SelectionCategory.APKS
+        mime.startsWith("text/") || mime.contains("pdf") || mime.contains("document") ||
+            mime.contains("spreadsheet") || mime.contains("presentation") ||
+            name.endsWith(".pdf") || name.endsWith(".doc") || name.endsWith(".docx") ||
+            name.endsWith(".txt") || name.endsWith(".csv") || name.endsWith(".xls") ||
+            name.endsWith(".xlsx") || name.endsWith(".ppt") || name.endsWith(".pptx") -> SelectionCategory.DOCS
+        else -> SelectionCategory.OTHER
     }
 }
 
@@ -528,11 +558,39 @@ private fun PickerActionTile(
 private fun SelectionTrayCard(
     items: List<SelectedTransferItem>,
     isResolving: Boolean,
+    conflictPolicy: ConflictPolicy,
+    onUpdateConflictPolicy: (ConflictPolicy) -> Unit,
     onRemove: (String) -> Unit,
     onClear: () -> Unit
 ) {
-    val totalBytes = items.sumOf { it.size }
-    val folderCount = items.count { !it.relativePath.isNullOrBlank() }
+    val totalBytes = remember(items) { items.sumOf { it.size } }
+    val folderCount = remember(items) { items.count { !it.relativePath.isNullOrBlank() } }
+    var activeCategory by remember { mutableStateOf(SelectionCategory.ALL) }
+
+    val categoryCounts = remember(items) {
+        val map = mutableMapOf<SelectionCategory, Int>()
+        map[SelectionCategory.ALL] = items.size
+        items.forEach { item ->
+            val cat = classifyTransferItem(item)
+            map[cat] = (map[cat] ?: 0) + 1
+        }
+        map
+    }
+
+    val effectiveCategory = if ((categoryCounts[activeCategory] ?: 0) == 0) {
+        SelectionCategory.ALL
+    } else {
+        activeCategory
+    }
+
+    val filteredItems = remember(items, effectiveCategory) {
+        if (effectiveCategory == SelectionCategory.ALL) items
+        else items.filter { classifyTransferItem(it) == effectiveCategory }
+    }
+
+    val availableCategories = remember(categoryCounts) {
+        SelectionCategory.entries.filter { (categoryCounts[it] ?: 0) > 0 }
+    }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -540,22 +598,22 @@ private fun SelectionTrayCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f))
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Selection Tray (${items.size} file${if (items.size == 1) "" else "s"})",
+                        text = "Ready to Send (${items.size} file${if (items.size == 1) "" else "s"})",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
                         text = buildString {
-                            append("Total to Transfer: ${NetworkUtils.formatBytes(totalBytes)}")
-                            if (folderCount > 0) append(" • $folderCount folder item(s)")
+                            append(NetworkUtils.formatBytes(totalBytes))
+                            if (folderCount > 0) append(" • $folderCount in folders")
                         },
                         style = MonoMetricStyle,
                         color = MaterialTheme.colorScheme.primary
@@ -578,10 +636,29 @@ private fun SelectionTrayCard(
                 }
             }
 
-            if (items.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(10.dp))
+            // Quick File Category Filter Chips (shown whenever more than 1 category exists)
+            if (availableCategories.size > 2) {
+                Spacer(modifier = Modifier.height(8.dp))
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    items(availableCategories, key = { it.name }) { cat ->
+                        val count = categoryCounts[cat] ?: 0
+                        FilterChip(
+                            selected = effectiveCategory == cat,
+                            onClick = { activeCategory = cat },
+                            label = { Text("${cat.label} ($count)", maxLines = 1) },
+                            modifier = Modifier.testTag("tray_filter_${cat.name.lowercase()}")
+                        )
+                    }
+                }
+            }
+
+            if (filteredItems.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items.take(5).forEach { item ->
+                    filteredItems.take(4).forEach { item ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -623,7 +700,7 @@ private fun SelectionTrayCard(
                             }
                         }
                     }
-                    if (items.size > 5) {
+                    if (filteredItems.size > 4) {
                         var showAllSelected by remember { mutableStateOf(false) }
                         TextButton(
                             onClick = { showAllSelected = true },
@@ -631,12 +708,12 @@ private fun SelectionTrayCard(
                                 .fillMaxWidth()
                                 .testTag("view_all_selected_files_button")
                         ) {
-                            Text("View all ${items.size} selected files (+${items.size - 5} more)")
+                            Text("View all ${filteredItems.size} ${if (effectiveCategory == SelectionCategory.ALL) "selected files" else effectiveCategory.label.lowercase()} (+${filteredItems.size - 4} more)")
                         }
                         if (showAllSelected) {
                             AlertDialog(
                                 onDismissRequest = { showAllSelected = false },
-                                title = { Text("Selected Files (${items.size})") },
+                                title = { Text("${effectiveCategory.label} (${filteredItems.size})") },
                                 text = {
                                     LazyColumn(
                                         modifier = Modifier
@@ -644,7 +721,7 @@ private fun SelectionTrayCard(
                                             .height(360.dp),
                                         verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        items(items, key = { it.id }) { item ->
+                                        items(filteredItems, key = { it.id }) { item ->
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -698,6 +775,32 @@ private fun SelectionTrayCard(
                     }
                 }
             }
+            if (items.isNotEmpty()) {
+                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+                Text(
+                    text = "Delta Sync & Duplicate Rule",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                val policyOptions = listOf(
+                    ConflictPolicy.SKIP_IDENTICAL to "Skip Same",
+                    ConflictPolicy.OVERWRITE_IF_NEWER to "Newer Only",
+                    ConflictPolicy.KEEP_BOTH to "Keep Both"
+                )
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    policyOptions.forEachIndexed { idx, (policy, label) ->
+                        SegmentedButton(
+                            selected = conflictPolicy == policy,
+                            onClick = { onUpdateConflictPolicy(policy) },
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = policyOptions.size),
+                            modifier = Modifier.testTag("tray_conflict_${policy.name.lowercase()}")
+                        ) {
+                            Text(label, maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -706,8 +809,11 @@ private fun SelectionTrayCard(
 private fun PeerDeviceCard(
     device: DiscoveredDevice,
     canSend: Boolean,
+    hasDualPath: Boolean,
     onSendClick: () -> Unit,
-    onSendWithPinClick: () -> Unit
+    onSendWithPinClick: () -> Unit,
+    onBrowseClick: () -> Unit,
+    onBenchmarkClick: () -> Unit
 ) {
     val pulseColors = LocalPulseColors.current
     val deviceIcon = when (device.deviceType.lowercase()) {
@@ -724,79 +830,98 @@ private fun PeerDeviceCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(46.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.primaryContainer),
-                contentAlignment = Alignment.Center
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Icon(
-                    imageVector = deviceIcon,
-                    contentDescription = device.deviceType,
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.size(24.dp)
-                )
-            }
-
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center
                 ) {
+                    Icon(
+                        imageVector = deviceIcon,
+                        contentDescription = device.deviceType,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = device.alias,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        val isUsbPeer = device.ip.startsWith("192.168.42.") ||
+                            device.ip.startsWith("192.168.47.") ||
+                            device.ip.startsWith("192.168.48.") ||
+                            device.ip.startsWith("192.168.50.")
+                        val isWifiDirectPeer = device.ip.startsWith("192.168.49.")
+                        if (hasDualPath) {
+                            StatusPill(
+                                text = "Dual-Path",
+                                containerColor = pulseColors.verifiedContainer,
+                                contentColor = pulseColors.verified,
+                                icon = Icons.Rounded.Hub
+                            )
+                        } else if (isUsbPeer) {
+                            StatusPill(
+                                text = "USB",
+                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                                icon = Icons.Rounded.Bolt
+                            )
+                        } else if (isWifiDirectPeer) {
+                            StatusPill(
+                                text = "P2P",
+                                containerColor = pulseColors.verifiedContainer,
+                                contentColor = pulseColors.verified,
+                                icon = Icons.Rounded.WifiTethering
+                            )
+                        }
+                        if (device.protocol.equals("https", ignoreCase = true)) {
+                            StatusPill(
+                                text = "TLS",
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                icon = Icons.Rounded.Lock
+                            )
+                        }
+                        if (device.supportsResume && !hasDualPath) {
+                            StatusPill(
+                                text = "Resume",
+                                containerColor = pulseColors.verifiedContainer,
+                                contentColor = pulseColors.verified,
+                                icon = Icons.Rounded.Replay
+                            )
+                        }
+                    }
                     Text(
-                        text = device.alias,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        text = "${device.ip}:${device.port}" + (device.deviceModel?.let { " • $it" } ?: ""),
+                        style = MonoMetricStyle,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    val isUsbPeer = device.ip.startsWith("192.168.42.") ||
-                        device.ip.startsWith("192.168.47.") ||
-                        device.ip.startsWith("192.168.48.") ||
-                        device.ip.startsWith("192.168.50.")
-                    if (isUsbPeer) {
-                        StatusPill(
-                            text = "USB",
-                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                            icon = Icons.Rounded.Bolt
-                        )
-                    }
-                    if (device.protocol.equals("https", ignoreCase = true)) {
-                        StatusPill(
-                            text = "TLS",
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                            icon = Icons.Rounded.Lock
-                        )
-                    }
-                    if (device.supportsResume) {
-                        StatusPill(
-                            text = "Resume",
-                            containerColor = pulseColors.verifiedContainer,
-                            contentColor = pulseColors.verified,
-                            icon = Icons.Rounded.Replay
-                        )
-                    }
                 }
-                Text(
-                    text = "${device.ip}:${device.port}" + (device.deviceModel?.let { " • $it" } ?: ""),
-                    style = MonoMetricStyle,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
 
-            Column(horizontalAlignment = Alignment.End) {
                 Button(
                     enabled = canSend,
                     onClick = onSendClick,
@@ -811,12 +936,53 @@ private fun PeerDeviceCard(
                     Spacer(Modifier.width(6.dp))
                     Text("Send")
                 }
+            }
+
+            // Peer utility bar: Two-Way Remote Browse, 5s Speed Benchmark, and Send with PIN
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = onBrowseClick,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("peer_browse_button_${device.ip}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FolderOpen,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text("Browse & Pull", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                }
+
+                OutlinedButton(
+                    onClick = onBenchmarkClick,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("peer_benchmark_button_${device.ip}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Speed,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text("5s Speed Test", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                }
+
                 if (canSend) {
                     TextButton(
                         onClick = onSendWithPinClick,
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.testTag("peer_pin_send_button_${device.ip}")
                     ) {
-                        Text("Use PIN", style = MaterialTheme.typography.labelSmall)
+                        Text("PIN", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }

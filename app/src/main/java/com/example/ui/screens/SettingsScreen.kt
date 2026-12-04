@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,10 +22,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.MenuBook
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -39,13 +46,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.AppSettings
+import com.example.model.ConflictPolicy
 import com.example.model.SaveLocationMode
 import com.example.model.ThemeMode
 import com.example.network.NetworkUtils
@@ -66,9 +77,11 @@ fun SettingsScreen(
     onUpdateAutoRetry: (Boolean) -> Unit,
     onUpdateHttpsEnabled: (Boolean) -> Unit,
     onUpdateMaxParallelStreams: (Int) -> Unit,
-    onUpdateRootTurboEnabled: (Boolean) -> Unit,
-    onUpdateUseRootInNormalMode: (Boolean) -> Unit,
-    onOpenRootTurbo: (Int) -> Unit,
+    onUpdateConflictPolicy: (ConflictPolicy) -> Unit = {},
+    onUpdateChunkedLargeFiles: (Boolean) -> Unit = {},
+    onUpdateSmallFileBatch: (Boolean) -> Unit = {},
+    onUpdateDualPathMultipath: (Boolean) -> Unit = {},
+    onUpdateAllowRemoteBrowse: (Boolean) -> Unit = {},
     onUpdateThemeMode: (ThemeMode) -> Unit,
     onClearAllPartials: () -> Unit,
     modifier: Modifier = Modifier
@@ -76,6 +89,11 @@ fun SettingsScreen(
     var aliasInput by remember(settings.alias) { mutableStateOf(settings.alias) }
     var portInput by remember(settings.port) { mutableStateOf(settings.port.toString()) }
     var pinInput by remember(settings.pin) { mutableStateOf(settings.pin) }
+
+    var networkExpanded by rememberSaveable { mutableStateOf(true) }
+    var speedExpanded by rememberSaveable { mutableStateOf(false) }
+    var storageExpanded by rememberSaveable { mutableStateOf(false) }
+    var appearanceExpanded by rememberSaveable { mutableStateOf(false) }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -86,7 +104,7 @@ fun SettingsScreen(
                 .fillMaxSize()
                 .widthIn(max = 640.dp),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item {
                 Column {
@@ -96,16 +114,24 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = "Speed engine, TLS encryption, save destination, and resume policies",
+                        text = "Device identity, speed, save folder, and theme",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
-            // Network & Identity
+            // 1) Network & Identity (Collapsible)
             item {
-                SettingsSectionCard(title = "Network & Device Identity") {
+                val pinSummary = if (settings.pin.isNotBlank()) "PIN Set" else "No PIN"
+                CollapsibleSettingsCard(
+                    title = "Network & Identity",
+                    summary = "${settings.alias} • Port ${settings.port} • $pinSummary",
+                    icon = Icons.Rounded.Wifi,
+                    expanded = networkExpanded,
+                    onToggle = { networkExpanded = !networkExpanded },
+                    testTag = "settings_section_network"
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -183,24 +209,46 @@ fun SettingsScreen(
                             Text("Set")
                         }
                     }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+                    SettingsToggleRow(
+                        title = "Allow Two-Way Remote Browse & Pull",
+                        subtitle = "Let nearby LAN peers browse shared folders (DCIM, Download, Documents) and stream or pull files (protected by Receive PIN if set)",
+                        checked = settings.allowRemoteBrowse,
+                        onCheckedChange = onUpdateAllowRemoteBrowse,
+                        testTag = "settings_remote_browse_switch"
+                    )
                 }
             }
 
-            // Speed Engine, Encryption & Resume
+            // 2) Speed & Security (Collapsible)
             item {
-                SettingsSectionCard(title = "Speed Engine & Security") {
+                val speedSummary = buildString {
+                    append("${settings.maxParallelStreams}× Streams")
+                    append(if (settings.httpsEnabled) " • HTTPS" else " • HTTP")
+                    if (settings.quickSave) append(" • Quick Save")
+                }
+                CollapsibleSettingsCard(
+                    title = "Transfer Speed & Security",
+                    summary = speedSummary,
+                    icon = Icons.Rounded.Speed,
+                    expanded = speedExpanded,
+                    onToggle = { speedExpanded = !speedExpanded },
+                    testTag = "settings_section_speed"
+                ) {
                     Text(
-                        text = "Parallel File Streams (Folder Speed Boost)",
+                        text = "Parallel TCP Streams",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Send up to 3 files simultaneously over Keep-Alive connections with 1 MB TCP buffers",
+                        text = "Up to 6 concurrent streams for multi-file batches & large-file parallel chunks",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(modifier = Modifier.height(8.dp))
-                    val streamOptions = listOf(1 to "1× Safe", 2 to "2× Fast", 3 to "3× Turbo")
+                    val streamOptions = listOf(1 to "1×", 2 to "2×", 3 to "3×", 4 to "4×", 6 to "6×")
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                         streamOptions.forEachIndexed { idx, (count, label) ->
                             SegmentedButton(
@@ -209,7 +257,7 @@ fun SettingsScreen(
                                 shape = SegmentedButtonDefaults.itemShape(index = idx, count = streamOptions.size),
                                 modifier = Modifier.testTag("parallel_streams_$count")
                             ) {
-                                Text(label)
+                                Text(label, maxLines = 1)
                             }
                         }
                     }
@@ -217,8 +265,32 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
                     SettingsToggleRow(
+                        title = "Multi-Stream Chunking (>50 MB)",
+                        subtitle = "Split single huge videos or backups across 4–6 parallel byte-range TCP streams with chunk-level resume",
+                        checked = settings.chunkedLargeFilesEnabled,
+                        onCheckedChange = onUpdateChunkedLargeFiles,
+                        testTag = "settings_chunked_large_files_switch"
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                    SettingsToggleRow(
+                        title = "Small-File Turbo Batching (<2 MB)",
+                        subtitle = "Stream thousands of photos or voice notes continuously over one persistent connection (5×–10× faster)",
+                        checked = settings.smallFileBatchEnabled,
+                        onCheckedChange = onUpdateSmallFileBatch,
+                        testTag = "settings_small_file_batch_switch"
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                    SettingsToggleRow(
+                        title = "Dual-Path Multipath (USB + Wi-Fi)",
+                        subtitle = "Automatically split files & chunks across both USB-C and Wi-Fi when the same peer is reachable on both",
+                        checked = settings.dualPathMultipathEnabled,
+                        onCheckedChange = onUpdateDualPathMultipath,
+                        testTag = "settings_dual_path_switch"
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                    SettingsToggleRow(
                         title = "HTTPS / TLS Encryption",
-                        subtitle = "Encrypt LAN transfers with self-signed TLS (compatible with LocalSend v2 HTTPS; keep OFF for maximum hotspot throughput)",
+                        subtitle = "Encrypt LAN transfers with self-signed TLS (compatible with LocalSend v2 HTTPS)",
                         checked = settings.httpsEnabled,
                         onCheckedChange = onUpdateHttpsEnabled,
                         testTag = "settings_https_switch"
@@ -226,23 +298,23 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                     SettingsToggleRow(
                         title = "Quick Save",
-                        subtitle = "Auto-accept incoming LAN transfers without confirmation prompt",
+                        subtitle = "Auto-accept incoming transfers without confirmation prompt",
                         checked = settings.quickSave,
                         onCheckedChange = onUpdateQuickSave,
                         testTag = "settings_quicksave_switch"
                     )
                     HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                     SettingsToggleRow(
-                        title = "Fast-Start SHA-256 Integrity",
-                        subtitle = "Instant 0s start on large files with single-pass verify-while-copy & quickHash stale-partial check",
+                        title = "SHA-256 Integrity Check",
+                        subtitle = "Verify every completed file in a single streaming pass",
                         checked = settings.verifySha256,
                         onCheckedChange = onUpdateVerifySha256,
                         testTag = "settings_sha256_switch"
                     )
                     HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                     SettingsToggleRow(
-                        title = "Instant Reconnect Auto-Resume",
-                        subtitle = "Automatically resume on Wi-Fi/Hotspot reconnect plus exponential backoff from exact byte offset",
+                        title = "Auto-Resume on Reconnect",
+                        subtitle = "Automatically pick up from exact byte offset when Wi-Fi or USB reconnects",
                         checked = settings.autoRetryBackoff,
                         onCheckedChange = onUpdateAutoRetry,
                         testTag = "settings_autoretry_switch"
@@ -250,58 +322,21 @@ fun SettingsScreen(
                 }
             }
 
-            // Optional Root Turbo & Phone-to-Tablet Clone
+            // 3) Save Destination & Staging (Collapsible)
             item {
-                SettingsSectionCard(title = "Root Turbo & Full Phone Clone (Optional)") {
-                    SettingsToggleRow(
-                        title = "4 MB Root Turbo Socket Buffers",
-                        subtitle = "Scales HTTP/HTTPS & raw-TCP socket buffers to 4 MB for USB 3.2 Gen 1 and Wi-Fi 6 transfers",
-                        checked = settings.rootTurboEnabled,
-                        onCheckedChange = onUpdateRootTurboEnabled,
-                        testTag = "settings_root_turbo_switch"
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-                    SettingsToggleRow(
-                        title = "Use Root Method in Normal Mode",
-                        subtitle = "Browse Android/data & /data/data, stream large files via su -mm, and write directly to Downloads bypassing FUSE/SAF",
-                        checked = settings.useRootInNormalMode,
-                        onCheckedChange = onUpdateUseRootInNormalMode,
-                        testTag = "settings_use_root_normal_mode_switch"
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = "Rooted devices can bypass Android's FUSE storage layer, tune 16 MB Linux TCP/BBR windows, and stream internal storage, Android/data, user apps, and WhatsApp backups over USB 3.2 or Wi-Fi 6.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Button(
-                        onClick = { onOpenRootTurbo(0) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("settings_open_root_turbo_button")
-                    ) {
-                        Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Open Root Turbo & Phone Clone")
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedButton(
-                        onClick = { onOpenRootTurbo(1) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("settings_open_root_guide_button")
-                    ) {
-                        Icon(Icons.Rounded.MenuBook, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("USB 3.2 & Wi-Fi 6 Speed Guide")
-                    }
+                val stagingSummary = if (stagedPartialsCount > 0) {
+                    "${settings.saveFolderDisplayName} • $stagedPartialsCount partial(s)"
+                } else {
+                    settings.saveFolderDisplayName
                 }
-            }
-
-            // Storage & Download Destination (Fixes Android 11+ Downloads folder selection!)
-            item {
-                SettingsSectionCard(title = "Save Destination & Staging") {
+                CollapsibleSettingsCard(
+                    title = "Save Destination & Staging",
+                    summary = stagingSummary,
+                    icon = Icons.Rounded.FolderOpen,
+                    expanded = storageExpanded,
+                    onToggle = { storageExpanded = !storageExpanded },
+                    testTag = "settings_section_storage"
+                ) {
                     Text(
                         text = "Completed files save directly to:",
                         style = MaterialTheme.typography.labelMedium,
@@ -357,12 +392,36 @@ fun SettingsScreen(
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(6.dp))
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
                     Text(
-                        text = "Tip: Select \"Downloads\" above to save directly into your Downloads folder with zero permissions. Android 11+ blocks picking the root Downloads folder in the system picker, so use \"Custom\" to pick or create a subfolder (e.g., Downloads/MyFiles).",
+                        text = "Delta Sync & Duplicate File Rule",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Controls how repeated folder sends handle files that already exist on the receiver",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    val conflictOptions = listOf(
+                        ConflictPolicy.SKIP_IDENTICAL to "Skip Same",
+                        ConflictPolicy.OVERWRITE_IF_NEWER to "Newer Only",
+                        ConflictPolicy.KEEP_BOTH to "Keep Both"
+                    )
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        conflictOptions.forEachIndexed { idx, (policy, label) ->
+                            SegmentedButton(
+                                selected = settings.conflictPolicy == policy,
+                                onClick = { onUpdateConflictPolicy(policy) },
+                                shape = SegmentedButtonDefaults.itemShape(index = idx, count = conflictOptions.size),
+                                modifier = Modifier.testTag("settings_conflict_${policy.name.lowercase()}")
+                            ) {
+                                Text(label, maxLines = 1)
+                            }
+                        }
+                    }
 
                     HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
@@ -373,7 +432,7 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "App-Private Partial Staging (.part)",
+                                text = "Partial Resume Staging (.part)",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -385,20 +444,32 @@ fun SettingsScreen(
                         }
                         OutlinedButton(
                             onClick = onClearAllPartials,
-                            enabled = stagedPartialsCount > 0 || stagedBytesTotal > 0L,
+                            enabled = stagedPartialsCount > 0,
                             modifier = Modifier.testTag("settings_clear_partials_button")
                         ) {
                             Icon(Icons.Rounded.CleaningServices, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Clean")
+                            Text("Clear")
                         }
                     }
                 }
             }
 
-            // Appearance
+            // 4) Appearance (Collapsible)
             item {
-                SettingsSectionCard(title = "Appearance") {
+                val themeLabel = when (settings.themeMode) {
+                    ThemeMode.SYSTEM -> "System Default"
+                    ThemeMode.LIGHT -> "Light"
+                    ThemeMode.DARK -> "Dark"
+                }
+                CollapsibleSettingsCard(
+                    title = "Appearance",
+                    summary = "Theme: $themeLabel",
+                    icon = Icons.Rounded.Palette,
+                    expanded = appearanceExpanded,
+                    onToggle = { appearanceExpanded = !appearanceExpanded },
+                    testTag = "settings_section_appearance"
+                ) {
                     val modes = listOf(
                         ThemeMode.SYSTEM to "System",
                         ThemeMode.LIGHT to "Light",
@@ -418,40 +489,18 @@ fun SettingsScreen(
                     }
                 }
             }
-
-            // About & Credits
-            item {
-                SettingsSectionCard(title = "About & Credits") {
-                    Text(
-                        text = "LocalPulse is an independent Android LAN file transfer app built on the open LocalSend v2 protocol with resumable streaming and parallel transfers.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Special thanks to Tien Do Nam (@Tienisto) and the LocalSend open-source contributors for creating the original LocalSend app and protocol.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
-            }
-
-            // Fingerprint info footer
-            item {
-                Text(
-                    text = "Device Fingerprint: ${settings.fingerprint.take(16)}… • Protocol: LocalSend v2 (${if (settings.httpsEnabled) "HTTPS" else "HTTP"}) + Resumable v1",
-                    style = MonoMetricStyle,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
-                )
-            }
         }
     }
 }
 
 @Composable
-private fun SettingsSectionCard(
+private fun CollapsibleSettingsCard(
     title: String,
+    summary: String,
+    icon: ImageVector,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    testTag: String,
     content: @Composable () -> Unit
 ) {
     Card(
@@ -460,14 +509,59 @@ private fun SettingsSectionCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.primary
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            content()
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggle)
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .testTag(testTag),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (!expanded) {
+                        Text(
+                            text = summary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(),
+                exit = shrinkVertically()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
+                ) {
+                    HorizontalDivider(modifier = Modifier.padding(bottom = 12.dp))
+                    content()
+                }
+            }
         }
     }
 }
@@ -483,9 +577,13 @@ private fun SettingsToggleRow(
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
+        horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(modifier = Modifier.weight(1f)) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp)
+        ) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleSmall,

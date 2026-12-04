@@ -29,9 +29,11 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.outlined.AdminPanelSettings
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SwapVert
@@ -62,12 +64,18 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.model.DiscoveredDevice
 import com.example.model.SessionStatus
 import com.example.ui.components.IncomingTransferDialog
+import com.example.ui.components.LinkBenchmarkDialog
 import com.example.ui.components.LocalFolderBrowserDialog
 import com.example.ui.components.ManualConnectDialog
 import com.example.ui.components.QrCodePairDialog
+import com.example.ui.components.QrScannerDialog
+import com.example.ui.components.RemoteFileBrowserDialog
 import com.example.ui.components.TextNoteDialog
+import com.example.ui.components.UsbTransferWizardDialog
+import com.example.ui.components.WifiDirectDialog
 import com.example.ui.screens.ReceiveScreen
 import com.example.ui.screens.RootTurboScreen
 import com.example.ui.screens.SendScreen
@@ -86,6 +94,7 @@ private enum class PulseTab(
     RECEIVE("Receive", Icons.Rounded.Download, Icons.Outlined.Download, "nav_receive"),
     SEND("Send", Icons.AutoMirrored.Rounded.Send, Icons.AutoMirrored.Outlined.Send, "nav_send"),
     TRANSFERS("Transfers", Icons.Rounded.SwapVert, Icons.Outlined.SwapVert, "nav_transfers"),
+    ROOT("Root", Icons.Rounded.AdminPanelSettings, Icons.Outlined.AdminPanelSettings, "nav_root"),
     SETTINGS("Settings", Icons.Rounded.Settings, Icons.Outlined.Settings, "nav_settings")
 }
 
@@ -206,16 +215,44 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     val isLoadingInstalledApps by viewModel.isLoadingInstalledApps.collectAsStateWithLifecycle()
     val sendableApkApps by viewModel.sendableApkApps.collectAsStateWithLifecycle()
     val isLoadingSendableApks by viewModel.isLoadingSendableApks.collectAsStateWithLifecycle()
+    val ssaidInstalledApps by viewModel.ssaidInstalledApps.collectAsStateWithLifecycle()
+    val ssaidBackups by viewModel.ssaidBackups.collectAsStateWithLifecycle()
+    val isLoadingSsaidApps by viewModel.isLoadingSsaidApps.collectAsStateWithLifecycle()
+    val isLoadingSsaidBackups by viewModel.isLoadingSsaidBackups.collectAsStateWithLifecycle()
+    val appSsaidJobState by viewModel.appSsaidJobState.collectAsStateWithLifecycle()
     val rootTurboState by viewModel.rootTurboTransferState.collectAsStateWithLifecycle()
     val pendingRootCheckpoint by viewModel.pendingRootCloneCheckpoint.collectAsStateWithLifecycle()
+    val wifiDirectState by viewModel.wifiDirectState.collectAsStateWithLifecycle()
+    val benchmarkProgress by viewModel.benchmarkProgress.collectAsStateWithLifecycle()
+    val benchmarkResult by viewModel.benchmarkResult.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(PulseTab.RECEIVE) }
     var showManualConnectDialog by rememberSaveable { mutableStateOf(false) }
     var showTextNoteDialog by rememberSaveable { mutableStateOf(false) }
     var showQrPairDialog by rememberSaveable { mutableStateOf(false) }
+    var showQrScannerDialog by rememberSaveable { mutableStateOf(false) }
+    var showUsbWizardDialog by rememberSaveable { mutableStateOf(false) }
+    var showWifiDirectDialog by rememberSaveable { mutableStateOf(false) }
     var showFolderBrowserDialog by rememberSaveable { mutableStateOf(false) }
-    var showRootTurboScreen by rememberSaveable { mutableStateOf(false) }
-    var rootTurboInitialTab by rememberSaveable { mutableStateOf(0) }
+    var benchmarkTargetDevice by remember { mutableStateOf<DiscoveredDevice?>(null) }
+    var remoteBrowseTargetDevice by remember { mutableStateOf<DiscoveredDevice?>(null) }
+
+    val usbTetherIp = remember(rootStatus.usbTetherIp, localIps) {
+        rootStatus.usbTetherIp ?: localIps.firstOrNull {
+            it.startsWith("192.168.42.") || it.startsWith("192.168.47.") ||
+                it.startsWith("192.168.48.") || it.startsWith("192.168.50.")
+        }
+    }
+    val discoveredUsbPeers = remember(discoveredDevices, usbTetherIp) {
+        val prefix = usbTetherIp?.substringBeforeLast('.')
+        discoveredDevices.filter { dev ->
+            (prefix != null && dev.ip.startsWith("$prefix.")) ||
+                dev.ip.startsWith("192.168.42.") ||
+                dev.ip.startsWith("192.168.47.") ||
+                dev.ip.startsWith("192.168.48.") ||
+                dev.ip.startsWith("192.168.50.")
+        }
+    }
 
     val downloadsDir = remember { viewModel.getDownloadsDirectory() }
     val storageRootDir = remember { viewModel.getStorageRootDirectory() }
@@ -299,13 +336,12 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     val shouldNavigateToSend by viewModel.navigateToSendTab.collectAsStateWithLifecycle()
     LaunchedEffect(shouldNavigateToSend) {
         if (shouldNavigateToSend) {
-            showRootTurboScreen = false
             currentTab = PulseTab.SEND
             viewModel.consumeNavigateToSendTab()
         }
     }
 
-    BackHandler(enabled = !showRootTurboScreen && currentTab != PulseTab.RECEIVE) {
+    BackHandler(enabled = currentTab != PulseTab.RECEIVE) {
         currentTab = PulseTab.RECEIVE
     }
 
@@ -352,51 +388,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
 
     val resumableBadgeCount = resumableSessions.size + stagedPartials.size
 
-    if (showRootTurboScreen) {
-        RootTurboScreen(
-            initialTab = rootTurboInitialTab,
-            rootStatus = rootStatus,
-            isCheckingRoot = isCheckingRoot,
-            transferState = rootTurboState,
-            discoveredDevices = discoveredDevices,
-            installedApps = installedApps,
-            isLoadingApps = isLoadingInstalledApps,
-            pendingCheckpoint = pendingRootCheckpoint,
-            cloneSizeBreakdown = cloneSizeBreakdown,
-            isCalculatingCloneSize = isCalculatingCloneSize,
-            localPulseRestoreStatus = localPulseRestoreStatus,
-            isRestoringLocalPulse = isRestoringLocalPulse,
-            cloneVerificationReport = cloneVerificationReport,
-            isVerifyingClone = isVerifyingClone,
-            storageCleanupResult = storageCleanupResult,
-            isScanningCleanup = isScanningCleanup,
-            isCleaningStorage = isCleaningStorage,
-            onScanStorageCleanup = viewModel::scanStorageCleanupBeforeClone,
-            onDeleteCleanupItems = viewModel::deleteSelectedCleanupItems,
-            onEstimateCloneSize = viewModel::estimatePreCloneSizeAndSpace,
-            onRestoreFromLocalPulse = viewModel::restoreFromLocalPulseFolder,
-            onRefreshLocalPulseRestoreStatus = viewModel::refreshLocalPulseRestoreStatus,
-            onVerifyCloneIntegrity = viewModel::verifyCloneIntegrityReport,
-            downloadsDir = downloadsDir,
-            storageRootDir = storageRootDir,
-            hasAllFilesAccess = viewModel.hasAllFilesAccess(),
-            onRefreshAccessCheck = { viewModel.hasAllFilesAccess() },
-            onRequestAllFilesAccess = requestAllFilesAccess,
-            onListRootDirectory = viewModel::listRootDirectory,
-            onResumeCheckpoint = viewModel::resumeRootCloneCheckpoint,
-            onDiscardCheckpoint = viewModel::discardRootCloneCheckpoint,
-            onRefreshDiagnostics = viewModel::refreshRootDiagnostics,
-            onApplyKernelTurbo = viewModel::applyKernelTurbo,
-            onToggleUsbTethering = viewModel::toggleUsbTethering,
-            onToggleReceiver = viewModel::toggleRootReceiver,
-            onLoadInstalledApps = viewModel::loadInstalledApps,
-            onStartCloneSend = viewModel::startRootCloneSend,
-            onCancelTransfer = viewModel::cancelRootTurboTransfer,
-            onBack = { showRootTurboScreen = false },
-            snackbarHostState = snackbarHostState
-        )
-    } else {
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useNavRail = maxWidth >= 600.dp
 
         Scaffold(
@@ -419,7 +411,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                                         badgeCount = if (tab == PulseTab.TRANSFERS) resumableBadgeCount else 0
                                     )
                                 },
-                                label = { Text(tab.label) },
+                                label = { Text(tab.label, maxLines = 1) },
                                 modifier = Modifier.testTag(tab.testTag)
                             )
                         }
@@ -449,7 +441,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                                         badgeCount = if (tab == PulseTab.TRANSFERS) resumableBadgeCount else 0
                                     )
                                 },
-                                label = { Text(tab.label) },
+                                label = { Text(tab.label, maxLines = 1) },
                                 modifier = Modifier.testTag(tab.testTag)
                             )
                         }
@@ -469,24 +461,18 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             stagedPartialsCount = stagedPartials.size,
                             stagedBytesTotal = stagedBytesTotal,
                             usbCablePlugged = usbCablePlugged,
-                            usbTetherEnabled = rootStatus.usbTetherEnabled,
-                            usbTetherIp = rootStatus.usbTetherIp ?: localIps.firstOrNull {
-                                it.startsWith("192.168.42.") || it.startsWith("192.168.47.") ||
-                                    it.startsWith("192.168.48.") || it.startsWith("192.168.50.")
-                            },
+                            usbTetherEnabled = rootStatus.usbTetherEnabled || !usbTetherIp.isNullOrBlank(),
+                            usbTetherIp = usbTetherIp,
                             isUsbActionBusy = isCheckingRoot,
-                            onEnableOrScanUsb = {
-                                if (rootStatus.usbTetherEnabled) {
-                                    viewModel.scanForDevices()
-                                } else {
-                                    viewModel.toggleUsbTethering(true)
-                                }
-                            },
+                            isWifiDirectConnected = wifiDirectState.isConnected,
+                            onOpenWifiDirect = { showWifiDirectDialog = true },
+                            onOpenUsbWizard = { showUsbWizardDialog = true },
                             onToggleServer = viewModel::toggleServer,
                             onToggleQuickSave = viewModel::updateQuickSave,
                             onRandomizeAlias = viewModel::randomizeAlias,
                             onRefreshNetwork = viewModel::refreshNetworkInterfaces,
                             onShowQrPair = { showQrPairDialog = true },
+                            onCopiedMessage = viewModel::showMessage,
                             onCancelReceive = viewModel::cancelActiveReceive,
                             onCancelReceiveFile = viewModel::cancelSingleReceiveFile,
                             onDismissReceive = viewModel::dismissReceiveSessionCard,
@@ -503,19 +489,17 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             onLoadSendableApks = viewModel::loadSendableInstalledApks,
                             onAddSelectedApks = viewModel::addSelectedApkApps,
                             usbCablePlugged = usbCablePlugged,
-                            usbTetherEnabled = rootStatus.usbTetherEnabled,
-                            usbTetherIp = rootStatus.usbTetherIp ?: localIps.firstOrNull {
-                                it.startsWith("192.168.42.") || it.startsWith("192.168.47.") ||
-                                    it.startsWith("192.168.48.") || it.startsWith("192.168.50.")
-                            },
+                            usbTetherEnabled = rootStatus.usbTetherEnabled || !usbTetherIp.isNullOrBlank(),
+                            usbTetherIp = usbTetherIp,
                             isUsbActionBusy = isCheckingRoot,
-                            onEnableOrScanUsb = {
-                                if (rootStatus.usbTetherEnabled) {
-                                    viewModel.scanForDevices()
-                                } else {
-                                    viewModel.toggleUsbTethering(true)
-                                }
-                            },
+                            conflictPolicy = settings.conflictPolicy,
+                            onUpdateConflictPolicy = viewModel::updateConflictPolicy,
+                            isWifiDirectConnected = wifiDirectState.isConnected,
+                            onOpenWifiDirect = { showWifiDirectDialog = true },
+                            onBrowseDevice = { device -> remoteBrowseTargetDevice = device },
+                            onBenchmarkDevice = { device -> benchmarkTargetDevice = device },
+                            onOpenUsbWizard = { showUsbWizardDialog = true },
+                            onOpenQrScanner = { showQrScannerDialog = true },
                             onPickMedia = {
                                 mediaPickerLauncher.launch(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
@@ -533,11 +517,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             onResumeSend = viewModel::resumeActiveSend,
                             onCancelSend = viewModel::cancelActiveSend,
                             onCancelSendFile = viewModel::cancelSingleSendFile,
-                            onDismissSend = viewModel::dismissSendSessionCard,
-                            onOpenRootTurbo = { tab ->
-                                rootTurboInitialTab = tab
-                                showRootTurboScreen = true
-                            }
+                            onDismissSend = viewModel::dismissSendSessionCard
                         )
 
                         PulseTab.TRANSFERS -> TransfersScreen(
@@ -554,6 +534,68 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             onClearHistory = viewModel::clearHistory
                         )
 
+                        PulseTab.ROOT -> RootTurboScreen(
+                            embeddedInTab = true,
+                            rootStatus = rootStatus,
+                            isCheckingRoot = isCheckingRoot,
+                            transferState = rootTurboState,
+                            discoveredDevices = discoveredDevices,
+                            installedApps = installedApps,
+                            isLoadingApps = isLoadingInstalledApps,
+                            pendingCheckpoint = pendingRootCheckpoint,
+                            cloneSizeBreakdown = cloneSizeBreakdown,
+                            isCalculatingCloneSize = isCalculatingCloneSize,
+                            localPulseRestoreStatus = localPulseRestoreStatus,
+                            isRestoringLocalPulse = isRestoringLocalPulse,
+                            cloneVerificationReport = cloneVerificationReport,
+                            isVerifyingClone = isVerifyingClone,
+                            storageCleanupResult = storageCleanupResult,
+                            isScanningCleanup = isScanningCleanup,
+                            isCleaningStorage = isCleaningStorage,
+                            onScanStorageCleanup = viewModel::scanStorageCleanupBeforeClone,
+                            onDeleteCleanupItems = viewModel::deleteSelectedCleanupItems,
+                            onEstimateCloneSize = viewModel::estimatePreCloneSizeAndSpace,
+                            onRestoreFromLocalPulse = viewModel::restoreFromLocalPulseFolder,
+                            onRefreshLocalPulseRestoreStatus = viewModel::refreshLocalPulseRestoreStatus,
+                            onVerifyCloneIntegrity = viewModel::verifyCloneIntegrityReport,
+                            downloadsDir = downloadsDir,
+                            storageRootDir = storageRootDir,
+                            hasAllFilesAccess = viewModel.hasAllFilesAccess(),
+                            onRefreshAccessCheck = { viewModel.hasAllFilesAccess() },
+                            onRequestAllFilesAccess = requestAllFilesAccess,
+                            onListRootDirectory = viewModel::listRootDirectory,
+                            onResumeCheckpoint = viewModel::resumeRootCloneCheckpoint,
+                            onDiscardCheckpoint = viewModel::discardRootCloneCheckpoint,
+                            onRefreshDiagnostics = viewModel::refreshRootDiagnostics,
+                            onApplyKernelTurbo = viewModel::applyKernelTurbo,
+                            onToggleUsbTethering = viewModel::toggleUsbTethering,
+                            onToggleReceiver = viewModel::toggleRootReceiver,
+                            onLoadInstalledApps = viewModel::loadInstalledApps,
+                            onStartCloneSend = viewModel::startRootCloneSend,
+                            onCancelTransfer = viewModel::cancelRootTurboTransfer,
+                            ssaidInstalledApps = ssaidInstalledApps,
+                            ssaidBackups = ssaidBackups,
+                            isLoadingSsaidApps = isLoadingSsaidApps,
+                            isLoadingSsaidBackups = isLoadingSsaidBackups,
+                            appSsaidJobState = appSsaidJobState,
+                            onRefreshSsaidApps = viewModel::loadSsaidInstalledApps,
+                            onRefreshSsaidBackups = viewModel::loadSsaidBackups,
+                            onStartAppSsaidBackup = viewModel::startAppSsaidBackup,
+                            onStartAppSsaidRestore = viewModel::startAppSsaidRestore,
+                            onCancelAppSsaidJob = viewModel::cancelAppSsaidJob,
+                            onDeleteAppSsaidBackup = viewModel::deleteAppSsaidBackup,
+                            onQueueSsaidBackupsToSend = {
+                                viewModel.queueSsaidBackupsToSend()
+                                currentTab = PulseTab.SEND
+                            },
+                            onRebootDeviceForSsaid = viewModel::rebootDeviceForSsaid,
+                            rootTurboBuffersEnabled = settings.rootTurboEnabled,
+                            useRootInNormalMode = settings.useRootInNormalMode,
+                            onUpdateRootTurboEnabled = viewModel::updateRootTurboEnabled,
+                            onUpdateUseRootInNormalMode = viewModel::updateUseRootInNormalMode,
+                            snackbarHostState = snackbarHostState
+                        )
+
                         PulseTab.SETTINGS -> SettingsScreen(
                             settings = settings,
                             stagedPartialsCount = stagedPartials.size,
@@ -568,19 +610,17 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             onUpdateAutoRetry = viewModel::updateAutoRetry,
                             onUpdateHttpsEnabled = viewModel::updateHttpsEnabled,
                             onUpdateMaxParallelStreams = viewModel::updateMaxParallelStreams,
-                            onUpdateRootTurboEnabled = viewModel::updateRootTurboEnabled,
-                            onUpdateUseRootInNormalMode = viewModel::updateUseRootInNormalMode,
-                            onOpenRootTurbo = { tab ->
-                                rootTurboInitialTab = tab
-                                showRootTurboScreen = true
-                            },
+                            onUpdateConflictPolicy = viewModel::updateConflictPolicy,
+                            onUpdateChunkedLargeFiles = viewModel::updateChunkedLargeFiles,
+                            onUpdateSmallFileBatch = viewModel::updateSmallFileBatch,
+                            onUpdateDualPathMultipath = viewModel::updateDualPathMultipath,
+                            onUpdateAllowRemoteBrowse = viewModel::updateAllowRemoteBrowse,
                             onUpdateThemeMode = viewModel::updateThemeMode,
                             onClearAllPartials = viewModel::clearAllStagedPartials
                         )
                     }
                 }
             }
-        }
         }
     }
 
@@ -620,6 +660,38 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
         )
     }
 
+    if (showQrScannerDialog) {
+        QrScannerDialog(
+            onQrCodeScanned = { scanned ->
+                showQrScannerDialog = false
+                viewModel.connectManualPeer(scanned, settings.port) { _, msg ->
+                    viewModel.showMessage(msg)
+                }
+            },
+            onFallbackManualConnect = {
+                showQrScannerDialog = false
+                showManualConnectDialog = true
+            },
+            onDismiss = { showQrScannerDialog = false }
+        )
+    }
+
+    if (showUsbWizardDialog) {
+        UsbTransferWizardDialog(
+            usbCablePlugged = usbCablePlugged,
+            usbTetherIp = usbTetherIp,
+            discoveredUsbPeers = discoveredUsbPeers,
+            isRootGranted = rootStatus.isRootGranted,
+            isBusy = isCheckingRoot,
+            onRefreshAndScanUsb = {
+                viewModel.refreshNetworkInterfaces()
+                viewModel.scanForDevices()
+            },
+            onEnableUsbViaRoot = { viewModel.toggleUsbTethering(true) },
+            onDismiss = { showUsbWizardDialog = false }
+        )
+    }
+
     if (showFolderBrowserDialog) {
         LocalFolderBrowserDialog(
             downloadsDir = downloadsDir,
@@ -639,6 +711,45 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
             isRootAvailable = rootStatus.isRootGranted || settings.useRootInNormalMode,
             initialRootMode = settings.useRootInNormalMode,
             onListRootDirectory = viewModel::listRootDirectory
+        )
+    }
+
+    if (showWifiDirectDialog) {
+        WifiDirectDialog(
+            state = wifiDirectState,
+            onDiscoverPeers = viewModel::discoverWifiDirectPeers,
+            onCreateGroup = viewModel::createWifiDirectGroup,
+            onConnectPeer = viewModel::connectWifiDirectPeer,
+            onDisconnect = viewModel::disconnectWifiDirect,
+            onDismiss = { showWifiDirectDialog = false }
+        )
+    }
+
+    benchmarkTargetDevice?.let { target ->
+        LinkBenchmarkDialog(
+            target = target,
+            progress = benchmarkProgress,
+            result = benchmarkResult,
+            onRunBenchmark = { viewModel.runLinkBenchmark(target) },
+            onApplyRecommended = { res ->
+                viewModel.applyBenchmarkRecommendation(res)
+                benchmarkTargetDevice = null
+            },
+            onDismiss = { benchmarkTargetDevice = null }
+        )
+    }
+
+    remoteBrowseTargetDevice?.let { target ->
+        RemoteFileBrowserDialog(
+            target = target,
+            onListDirectory = viewModel::listRemoteDirectory,
+            onPullEntries = { dev, entries, pin ->
+                remoteBrowseTargetDevice = null
+                currentTab = PulseTab.RECEIVE
+                viewModel.pullRemoteEntries(dev, entries, pin)
+            },
+            onStreamEntry = viewModel::streamRemoteEntry,
+            onDismiss = { remoteBrowseTargetDevice = null }
         )
     }
 }

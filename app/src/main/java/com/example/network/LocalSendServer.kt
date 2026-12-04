@@ -6,6 +6,7 @@ import com.example.model.ActiveTransferSession
 import com.example.model.AppSettings
 import com.example.model.CompletedManifestEntry
 import com.example.model.CompletedTransferRecord
+import com.example.model.ConflictPolicy
 import com.example.model.DeviceInfoDto
 import com.example.model.FileMetaDto
 import com.example.model.FileProgressItem
@@ -33,6 +34,8 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
@@ -40,11 +43,13 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * High-Throughput Embedded HTTP/1.1 & Optional HTTPS/TLS Streaming Server:
@@ -98,7 +103,10 @@ class LocalSendServer(
         val token: String,
         val stagingKey: String,
         val initialOffset: Long,
-        val skippedCompleted: Boolean
+        val skippedCompleted: Boolean,
+        val completedChunkSet: MutableSet<Int> = ConcurrentHashMap.newKeySet(),
+        val chunkBytesWritten: AtomicLong = AtomicLong(initialOffset),
+        val chunkSpeeds: ConcurrentHashMap<Int, Long> = ConcurrentHashMap()
     )
 
     private class ReceiveSessionContext(
@@ -107,6 +115,7 @@ class LocalSendServer(
         val senderIp: String,
         val senderFingerprint: String,
         val protocol: String,
+        val conflictPolicy: ConflictPolicy,
         val slots: ConcurrentHashMap<String, ReceiveFileSlot>,
         val progressMap: ConcurrentHashMap<String, FileProgressItem>,
         val fileSpeeds: ConcurrentHashMap<String, Long> = ConcurrentHashMap(),
@@ -114,9 +123,28 @@ class LocalSendServer(
         val cancelledFileIds: MutableSet<String> = ConcurrentHashMap.newKeySet(),
         val activeSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet(),
         val activeFileSockets: ConcurrentHashMap<String, Socket> = ConcurrentHashMap(),
-        val startedAtMs: Long = System.currentTimeMillis()
+        val startedAtMs: Long = System.currentTimeMillis(),
+        @Volatile var completedAtMs: Long? = null,
+        @Volatile var peakBytesPerSecond: Long = 0L,
+        @Volatile var transportSummary: String? = null,
+        val speedHistory: ArrayDeque<Long> = ArrayDeque(42),
+        @Volatile var lastSpeedSampleMs: Long = 0L
     ) {
         fun totalSpeed(): Long = fileSpeeds.values.sum()
+
+        @Synchronized
+        fun recordSpeedSample(speed: Long): List<Long> {
+            val now = System.currentTimeMillis()
+            if (speed > peakBytesPerSecond) {
+                peakBytesPerSecond = speed
+            }
+            if (speed > 0L && now - lastSpeedSampleMs >= 300L) {
+                if (speedHistory.size >= 40) speedHistory.removeFirst()
+                speedHistory.addLast(speed)
+                lastSpeedSampleMs = now
+            }
+            return speedHistory.toList()
+        }
     }
 
     fun start(port: Int, useHttps: Boolean = settingsProvider().httpsEnabled) {
@@ -290,6 +318,52 @@ class LocalSendServer(
                     method == "POST" && path == "/api/localsend/v2/upload" -> {
                         handleUploadStream(socket, input, output, headers, queryParams, clientWantsKeepAlive)
                     }
+                    method == "POST" && path == "/api/localsend/v2/upload-chunk" -> {
+                        handleUploadChunkStream(socket, input, output, headers, queryParams, clientWantsKeepAlive)
+                    }
+                    method == "POST" && path == "/api/localsend/v2/complete-chunks" -> {
+                        handleCompleteChunks(output, queryParams, clientWantsKeepAlive)
+                    }
+                    method == "POST" && path == "/api/localsend/v2/upload-batch" -> {
+                        handleUploadBatchStream(socket, input, output, headers, queryParams, clientWantsKeepAlive)
+                    }
+                    method == "POST" && path == "/api/localsend/v2/benchmark/sink" -> {
+                        LocalServerExtensions.handleBenchmarkSink(
+                            input = input,
+                            output = output,
+                            headers = headers,
+                            keepAlive = clientWantsKeepAlive,
+                            readAsciiLine = ::readAsciiLine,
+                            writeJson = ::writeJsonResponse
+                        )
+                    }
+                    method == "GET" && path == "/api/localsend/v2/benchmark/source" -> {
+                        LocalServerExtensions.handleBenchmarkSource(
+                            output = output,
+                            queryParams = queryParams,
+                            keepAlive = clientWantsKeepAlive
+                        )
+                    }
+                    method == "GET" && path == "/api/localsend/v2/browse" -> {
+                        LocalServerExtensions.handleRemoteBrowse(
+                            output = output,
+                            queryParams = queryParams,
+                            settings = settingsProvider(),
+                            keepAlive = clientWantsKeepAlive,
+                            writeJson = ::writeJsonResponse
+                        )
+                        clientWantsKeepAlive
+                    }
+                    method == "GET" && path == "/api/localsend/v2/download" -> {
+                        LocalServerExtensions.handleRemoteDownload(
+                            output = output,
+                            headers = headers,
+                            queryParams = queryParams,
+                            settings = settingsProvider(),
+                            keepAlive = clientWantsKeepAlive,
+                            writeJson = ::writeJsonResponse
+                        )
+                    }
                     method == "GET" && path == "/api/localsend/v2/resume-status" -> {
                         handleResumeStatus(output, queryParams, clientWantsKeepAlive)
                         clientWantsKeepAlive
@@ -332,8 +406,12 @@ class LocalSendServer(
             fingerprint = settings.fingerprint,
             port = settings.port,
             protocol = if (_isHttpsActive.value) "https" else "http",
-            download = false,
-            resumableV1 = true
+            download = settings.allowRemoteBrowse,
+            resumableV1 = true,
+            supportsChunkedUpload = true,
+            supportsBatchStream = true,
+            supportsRemoteBrowse = settings.allowRemoteBrowse,
+            supportsBenchmark = true
         )
         writeJsonResponse(output, 200, "OK", infoAdapter.toJson(info), keepAlive = keepAlive)
     }
@@ -371,8 +449,12 @@ class LocalSendServer(
 
         val sessionId = req.sessionId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
         val senderFp = req.info.fingerprint.ifBlank { remoteIp }
+        val effectiveConflictPolicy = req.conflictPolicy?.let { raw ->
+            runCatching { ConflictPolicy.valueOf(raw) }.getOrNull()
+        } ?: settings.conflictPolicy
 
         val resumeOffsets = LinkedHashMap<String, Long>()
+        val completedChunksMap = LinkedHashMap<String, List<Int>>()
         val completedFiles = mutableListOf<String>()
         val slots = ConcurrentHashMap<String, ReceiveFileSlot>()
         val progressMap = ConcurrentHashMap<String, FileProgressItem>()
@@ -386,7 +468,13 @@ class LocalSendServer(
         for ((fileKey, meta) in req.files) {
             val normalizedMeta = meta.copy(id = meta.id.ifBlank { fileKey })
             val isFolderOrMulti = req.files.size > 1 || !normalizedMeta.relativePath.isNullOrBlank()
-            val alreadyDone = isFolderOrMulti && storage.isAlreadyCompletedForSender(normalizedMeta, manifestSnapshot)
+            val alreadyDone = storage.shouldSkipByConflictPolicy(
+                fileMeta = normalizedMeta,
+                policy = effectiveConflictPolicy,
+                saveLocationMode = settings.saveLocationMode,
+                manifestSnapshot = manifestSnapshot,
+                isFolderOrMulti = isFolderOrMulti
+            )
 
             if (alreadyDone) {
                 completedFiles.add(fileKey)
@@ -416,32 +504,44 @@ class LocalSendServer(
                     senderAlias = req.info.alias,
                     fileMeta = normalizedMeta
                 )
-                if (existingBytes > 0L) {
-                    resumeOffsets[fileKey] = existingBytes
-                    resumableCount++
-                    resumableBytesTotal += existingBytes
+                val (savedChunkSize, savedCompletedChunks) = storage.getCompletedChunks(stagingKey)
+                val effectiveChunkResumeBytes = if (savedChunkSize != null && savedCompletedChunks.isNotEmpty()) {
+                    completedChunksMap[fileKey] = savedCompletedChunks
+                    (savedCompletedChunks.size.toLong() * savedChunkSize).coerceAtMost(normalizedMeta.size)
+                } else {
+                    existingBytes
                 }
-                val fileRem = (normalizedMeta.size - existingBytes).coerceAtLeast(0L)
+
+                if (existingBytes > 0L && savedCompletedChunks.isEmpty()) {
+                    resumeOffsets[fileKey] = existingBytes
+                }
+                if (effectiveChunkResumeBytes > 0L) {
+                    resumableCount++
+                    resumableBytesTotal += effectiveChunkResumeBytes
+                }
+                val fileRem = (normalizedMeta.size - effectiveChunkResumeBytes).coerceAtLeast(0L)
                 remainingBytesNeeded += fileRem
                 if (normalizedMeta.size > largestRemainingFile) {
                     largestRemainingFile = normalizedMeta.size
                 }
 
                 val token = UUID.randomUUID().toString().replace("-", "")
-                slots[fileKey] = ReceiveFileSlot(
+                val slot = ReceiveFileSlot(
                     meta = normalizedMeta,
                     token = token,
                     stagingKey = stagingKey,
-                    initialOffset = existingBytes,
+                    initialOffset = effectiveChunkResumeBytes,
                     skippedCompleted = false
                 )
+                slot.completedChunkSet.addAll(savedCompletedChunks)
+                slots[fileKey] = slot
                 progressMap[fileKey] = FileProgressItem(
                     fileId = fileKey,
                     fileName = normalizedMeta.fileName,
                     relativePath = normalizedMeta.relativePath,
                     size = normalizedMeta.size,
-                    bytesTransferred = existingBytes,
-                    resumedFromBytes = existingBytes,
+                    bytesTransferred = effectiveChunkResumeBytes,
+                    resumedFromBytes = effectiveChunkResumeBytes,
                     status = FileTransferStatus.QUEUED
                 )
             }
@@ -499,17 +599,21 @@ class LocalSendServer(
             senderIp = remoteIp,
             senderFingerprint = senderFp,
             protocol = if (_isHttpsActive.value) "https" else "http",
+            conflictPolicy = effectiveConflictPolicy,
             slots = slots,
             progressMap = progressMap
         )
         activeSessions[sessionId] = ctx
 
         val allSkipped = slots.values.all { it.skippedCompleted }
+        if (allSkipped) {
+            ctx.completedAtMs = System.currentTimeMillis()
+        }
         emitSessionUpdate(
             ctx,
             if (allSkipped) SessionStatus.COMPLETED else SessionStatus.ACTIVE,
             when {
-                allSkipped -> "All ${completedFiles.size} files already received"
+                allSkipped -> "All ${completedFiles.size} files already up to date (${effectiveConflictPolicy.shortLabel})"
                 resumableCount > 0 || completedFiles.isNotEmpty() ->
                     "Resuming: $resumableCount partial, ${completedFiles.size} skipped"
                 else -> null
@@ -521,7 +625,11 @@ class LocalSendServer(
             sessionId = sessionId,
             files = tokenMap,
             resumeOffsets = resumeOffsets.ifEmpty { null },
-            completedFiles = completedFiles.ifEmpty { null }
+            completedFiles = completedFiles.ifEmpty { null },
+            supportsChunkedUpload = true,
+            supportsBatchStream = true,
+            completedChunks = completedChunksMap.ifEmpty { null },
+            chunkSizeBytes = DEFAULT_CHUNK_SIZE_BYTES
         )
         writeJsonResponse(output, 200, "OK", prepareRespAdapter.toJson(response), keepAlive = keepAlive)
     }
@@ -794,6 +902,369 @@ class LocalSendServer(
         }
     }
 
+    /**
+     * Multi-Stream Chunk Upload Endpoint (`POST /api/localsend/v2/upload-chunk`):
+     * Writes an incoming byte-range chunk directly at [chunkOffset] into the `.part` file via
+     * positional `FileChannel.write(ByteBuffer, position)` (lock-free `pwrite` for parallel streams!).
+     */
+    private fun handleUploadChunkStream(
+        socket: Socket,
+        input: BufferedInputStream,
+        output: OutputStream,
+        headers: Map<String, String>,
+        queryParams: Map<String, String>,
+        clientWantsKeepAlive: Boolean
+    ): Boolean {
+        val sessionId = queryParams["sessionId"].orEmpty()
+        val fileId = queryParams["fileId"].orEmpty()
+        val token = queryParams["token"].orEmpty()
+        val chunkIndex = queryParams["chunkIndex"]?.toIntOrNull() ?: -1
+        val chunkOffset = queryParams["offset"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        val chunkSize = queryParams["chunkSize"]?.toLongOrNull()?.coerceAtLeast(1L) ?: DEFAULT_CHUNK_SIZE_BYTES
+        val expectedLength = queryParams["chunkLength"]?.toLongOrNull()
+            ?: headers["content-length"]?.toLongOrNull()
+
+        val ctx = activeSessions[sessionId]
+        if (ctx == null) {
+            writeJsonResponse(output, 404, "Not Found", simpleErrAdapter.toJson(SimpleErrorDto("Unknown session")), keepAlive = false)
+            return false
+        }
+        val slot = ctx.slots[fileId]
+        if (slot == null || slot.token != token || chunkIndex < 0) {
+            writeJsonResponse(output, 403, "Forbidden", simpleErrAdapter.toJson(SimpleErrorDto("Invalid chunk request")), keepAlive = false)
+            return false
+        }
+        if (ctx.cancelled.get() || ctx.cancelledFileIds.contains(fileId)) {
+            writeJsonResponse(output, 410, "Gone", simpleErrAdapter.toJson(SimpleErrorDto("Cancelled")), keepAlive = false)
+            return false
+        }
+
+        val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
+        val contentLength = headers["content-length"]?.toLongOrNull()
+        val canKeepAlive = clientWantsKeepAlive && (isChunked || contentLength != null)
+
+        val partFile = storage.partFileForKey(slot.stagingKey)
+        partFile.parentFile?.mkdirs()
+
+        ctx.activeSockets.add(socket)
+        ctx.transportSummary = "Multi-Stream Chunked"
+        var writePos = chunkOffset
+        var chunkWritten = 0L
+        var lastEmitMs = System.currentTimeMillis()
+        var windowBytes = 0L
+        var windowStartMs = lastEmitMs
+
+        try {
+            RandomAccessFile(partFile, "rw").use { raf ->
+                if (raf.length() < slot.meta.size) {
+                    synchronized(slot) {
+                        if (raf.length() < slot.meta.size) {
+                            raf.setLength(slot.meta.size)
+                        }
+                    }
+                }
+                val channel = raf.channel
+                val onChunkBytes: (ByteArray, Int) -> Unit = { buf, len ->
+                    if (ctx.cancelled.get() || ctx.cancelledFileIds.contains(fileId)) {
+                        throw InterruptedException("Transfer cancelled")
+                    }
+                    val bb = ByteBuffer.wrap(buf, 0, len)
+                    while (bb.hasRemaining()) {
+                        val written = channel.write(bb, writePos)
+                        writePos += written
+                    }
+                    chunkWritten += len
+                    windowBytes += len
+                    val totalNow = slot.chunkBytesWritten.addAndGet(len.toLong()).coerceAtMost(slot.meta.size)
+                    val now = System.currentTimeMillis()
+                    if (now - lastEmitMs >= 180L) {
+                        val elapsed = (now - windowStartMs).coerceAtLeast(1L)
+                        val chunkSpd = (windowBytes * 1000L) / elapsed
+                        if (elapsed >= 1_000L) {
+                            windowBytes = 0L
+                            windowStartMs = now
+                        }
+                        slot.chunkSpeeds[chunkIndex] = chunkSpd
+                        val totalFileSpeed = slot.chunkSpeeds.values.sum()
+                        ctx.fileSpeeds[fileId] = totalFileSpeed
+                        val cur = ctx.progressMap[fileId]
+                        if (cur != null) {
+                            ctx.progressMap[fileId] = cur.copy(
+                                bytesTransferred = totalNow,
+                                bytesPerSecond = totalFileSpeed,
+                                stageLabel = "Multi-Stream (${slot.chunkSpeeds.size}x)",
+                                status = FileTransferStatus.TRANSFERRING
+                            )
+                        }
+                        emitSessionUpdate(ctx, SessionStatus.ACTIVE, null)
+                        lastEmitMs = now
+                    }
+                }
+
+                if (isChunked) {
+                    streamChunkedBody(input, onChunkBytes)
+                } else if (contentLength != null) {
+                    streamFixedLengthBody(input, contentLength, onChunkBytes)
+                } else {
+                    streamUntilEof(input, onChunkBytes)
+                }
+            }
+
+            slot.chunkSpeeds.remove(chunkIndex)
+            ctx.fileSpeeds[fileId] = slot.chunkSpeeds.values.sum()
+
+            if (expectedLength != null && chunkWritten < expectedLength) {
+                writeJsonResponse(output, 408, "Request Timeout", simpleErrAdapter.toJson(SimpleErrorDto("Incomplete chunk")), keepAlive = false)
+                return false
+            }
+
+            slot.completedChunkSet.add(chunkIndex)
+            storage.recordCompletedChunk(
+                stagingKey = slot.stagingKey,
+                chunkIndex = chunkIndex,
+                chunkSizeBytes = chunkSize,
+                receivedBytesTotal = slot.chunkBytesWritten.get()
+            )
+            onPartialsChanged()
+
+            writeJsonResponse(
+                output,
+                200,
+                "OK",
+                """{"status":"chunk_ok","chunkIndex":$chunkIndex,"bytesWritten":$chunkWritten}""",
+                keepAlive = canKeepAlive
+            )
+            return canKeepAlive
+        } catch (_: Exception) {
+            slot.chunkSpeeds.remove(chunkIndex)
+            ctx.fileSpeeds[fileId] = slot.chunkSpeeds.values.sum()
+            return false
+        } finally {
+            ctx.activeSockets.remove(socket)
+        }
+    }
+
+    /**
+     * Finalizes a multi-stream chunked file once all chunks have landed in `.part`.
+     */
+    private fun handleCompleteChunks(
+        output: OutputStream,
+        queryParams: Map<String, String>,
+        keepAlive: Boolean
+    ): Boolean {
+        val sessionId = queryParams["sessionId"].orEmpty()
+        val fileId = queryParams["fileId"].orEmpty()
+        val token = queryParams["token"].orEmpty()
+        val ctx = activeSessions[sessionId]
+        val slot = ctx?.slots?.get(fileId)
+        if (ctx == null || slot == null || slot.token != token) {
+            writeJsonResponse(output, 404, "Not Found", simpleErrAdapter.toJson(SimpleErrorDto("Invalid session or file")), keepAlive = false)
+            return false
+        }
+
+        val settings = settingsProvider()
+        val expectedSha = slot.meta.sha256?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
+        ctx.fileSpeeds.remove(fileId)
+        slot.chunkSpeeds.clear()
+        ctx.progressMap[fileId] = ctx.progressMap[fileId]!!.copy(
+            bytesTransferred = slot.meta.size,
+            bytesPerSecond = 0L,
+            stageLabel = if (settings.verifySha256 && expectedSha != null) "Verifying & Saving" else "Saving",
+            status = FileTransferStatus.FINALIZING
+        )
+        emitSessionUpdate(ctx, SessionStatus.ACTIVE, null)
+
+        writeJsonResponse(
+            output,
+            200,
+            "OK",
+            """{"status":"ok","finalizing":true,"verifiedSha256":${settings.verifySha256 && expectedSha != null}}""",
+            keepAlive = keepAlive
+        )
+
+        scope.launch(Dispatchers.IO) {
+            finalizationSemaphore.withPermit {
+                finalizeReceivedFileAsync(
+                    ctx = ctx,
+                    fileId = fileId,
+                    slot = slot,
+                    finalBytes = slot.meta.size,
+                    expectedSha = if (settings.verifySha256) expectedSha else null,
+                    alreadyVerified = false,
+                    settingsSnapshot = settings
+                )
+            }
+        }
+        return keepAlive
+    }
+
+    /**
+     * On-the-Fly Small-File Turbo Batching Endpoint (`POST /api/localsend/v2/upload-batch`):
+     * Unpacks a continuous framed stream of small files over a single persistent TCP socket
+     * (zero per-file HTTP handshakes, zero temp zip archives!).
+     */
+    private fun handleUploadBatchStream(
+        socket: Socket,
+        input: BufferedInputStream,
+        output: OutputStream,
+        headers: Map<String, String>,
+        queryParams: Map<String, String>,
+        clientWantsKeepAlive: Boolean
+    ): Boolean {
+        val sessionId = queryParams["sessionId"].orEmpty()
+        val ctx = activeSessions[sessionId]
+        if (ctx == null) {
+            writeJsonResponse(output, 404, "Not Found", simpleErrAdapter.toJson(SimpleErrorDto("Unknown session")), keepAlive = false)
+            return false
+        }
+        val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
+        val contentLength = headers["content-length"]?.toLongOrNull()
+        val canKeepAlive = clientWantsKeepAlive && (isChunked || contentLength != null)
+        val settings = settingsProvider()
+
+        val bodyStream: InputStream = if (isChunked) {
+            HttpChunkedInputStream(input, ::readAsciiLine)
+        } else {
+            input
+        }
+        val dataIn = DataInputStream(BufferedInputStream(bodyStream, TlsCertManager.STREAM_BUFFER_BYTES))
+
+        ctx.activeSockets.add(socket)
+        ctx.transportSummary = "Small-File Turbo Stream"
+        val buf = ByteArray(TlsCertManager.STREAM_BUFFER_BYTES)
+        var batchFilesCount = 0
+        var windowBytes = 0L
+        var windowStartMs = System.currentTimeMillis()
+        var lastEmitMs = windowStartMs
+
+        try {
+            while (!ctx.cancelled.get()) {
+                val fileIdLen = try {
+                    dataIn.readInt()
+                } catch (_: EOFException) {
+                    break
+                }
+                if (fileIdLen <= 0) break // Sentinel 0 = clean end of batch
+                if (fileIdLen > 4096) throw IllegalStateException("Corrupt batch frame header")
+                val fileIdBytes = ByteArray(fileIdLen)
+                dataIn.readFully(fileIdBytes)
+                val fileId = String(fileIdBytes, Charsets.UTF_8)
+
+                val tokenLen = dataIn.readInt()
+                if (tokenLen < 0 || tokenLen > 4096) throw IllegalStateException("Corrupt batch token header")
+                val tokenBytes = ByteArray(tokenLen)
+                dataIn.readFully(tokenBytes)
+                val token = String(tokenBytes, Charsets.UTF_8)
+
+                val fileLen = dataIn.readLong().coerceAtLeast(0L)
+                val slot = ctx.slots[fileId]
+                val valid = slot != null && slot.token == token && !ctx.cancelledFileIds.contains(fileId)
+
+                if (!valid) {
+                    // Drain payload safely so stream stays aligned
+                    var skipRem = fileLen
+                    while (skipRem > 0L) {
+                        val n = dataIn.read(buf, 0, minOf(buf.size.toLong(), skipRem).toInt())
+                        if (n <= 0) throw EOFException("Unexpected EOF skipping batch file")
+                        skipRem -= n
+                    }
+                    continue
+                }
+
+                val partFile = storage.partFileForKey(slot!!.stagingKey)
+                partFile.parentFile?.mkdirs()
+                val expectedSha = slot.meta.sha256?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
+                val digest = if (settings.verifySha256 && expectedSha != null) MessageDigest.getInstance("SHA-256") else null
+
+                RandomAccessFile(partFile, "rw").use { raf ->
+                    raf.setLength(0L)
+                    var rem = fileLen
+                    while (rem > 0L) {
+                        val toRead = minOf(buf.size.toLong(), rem).toInt()
+                        val n = dataIn.read(buf, 0, toRead)
+                        if (n <= 0) throw EOFException("Unexpected EOF inside batch file $fileId")
+                        raf.write(buf, 0, n)
+                        digest?.update(buf, 0, n)
+                        rem -= n
+                        windowBytes += n
+                    }
+                }
+
+                var verifiedSha = false
+                if (digest != null && expectedSha != null) {
+                    val actual = digest.digest().toHexString()
+                    if (!actual.equals(expectedSha, ignoreCase = true)) {
+                        storage.discardPartial(slot.stagingKey)
+                        ctx.progressMap[fileId] = ctx.progressMap[fileId]!!.copy(
+                            status = FileTransferStatus.FAILED,
+                            stageLabel = "Checksum mismatch",
+                            errorMessage = "SHA-256 mismatch in turbo stream"
+                        )
+                        continue
+                    }
+                    verifiedSha = true
+                }
+
+                batchFilesCount++
+                val now = System.currentTimeMillis()
+                val elapsed = (now - windowStartMs).coerceAtLeast(1L)
+                val batchSpeed = (windowBytes * 1000L) / elapsed
+                if (elapsed >= 1_000L) {
+                    windowBytes = 0L
+                    windowStartMs = now
+                }
+                ctx.fileSpeeds["__batch__"] = batchSpeed
+                ctx.progressMap[fileId] = ctx.progressMap[fileId]!!.copy(
+                    bytesTransferred = fileLen,
+                    bytesPerSecond = 0L,
+                    stageLabel = "Saving",
+                    status = FileTransferStatus.FINALIZING
+                )
+                if (now - lastEmitMs >= 160L) {
+                    emitSessionUpdate(ctx, SessionStatus.ACTIVE, null)
+                    lastEmitMs = now
+                }
+
+                scope.launch(Dispatchers.IO) {
+                    finalizationSemaphore.withPermit {
+                        finalizeReceivedFileAsync(
+                            ctx = ctx,
+                            fileId = fileId,
+                            slot = slot,
+                            finalBytes = fileLen,
+                            expectedSha = if (settings.verifySha256) expectedSha else null,
+                            alreadyVerified = verifiedSha,
+                            settingsSnapshot = settings
+                        )
+                    }
+                }
+            }
+
+            ctx.fileSpeeds.remove("__batch__")
+            emitSessionUpdate(ctx, SessionStatus.ACTIVE, null)
+            writeJsonResponse(
+                output,
+                200,
+                "OK",
+                """{"status":"batch_ok","count":$batchFilesCount}""",
+                keepAlive = canKeepAlive
+            )
+            return canKeepAlive
+        } catch (e: Exception) {
+            ctx.fileSpeeds.remove("__batch__")
+            writeJsonResponse(
+                output,
+                500,
+                "Internal Server Error",
+                simpleErrAdapter.toJson(SimpleErrorDto(e.message ?: "Batch stream interrupted")),
+                keepAlive = false
+            )
+            return false
+        } finally {
+            ctx.activeSockets.remove(socket)
+        }
+    }
+
     private fun finalizeReceivedFileAsync(
         ctx: ReceiveSessionContext,
         fileId: String,
@@ -818,7 +1289,8 @@ class LocalSendServer(
                 customSafTreeUri = settingsSnapshot.saveTreeUri,
                 expectedSha256 = expectedSha,
                 alreadyVerified = alreadyVerified,
-                lastModified = slot.meta.lastModified
+                lastModified = slot.meta.lastModified,
+                overwriteExisting = ctx.conflictPolicy == ConflictPolicy.OVERWRITE_IF_NEWER
             )
             onPartialsChanged()
 
@@ -915,6 +1387,9 @@ class LocalSendServer(
             !anyActiveOrQueued && values.any { it.status == FileTransferStatus.PAUSED } -> SessionStatus.PAUSED
             else -> SessionStatus.ACTIVE
         }
+        if (nextStatus == SessionStatus.COMPLETED && ctx.completedAtMs == null) {
+            ctx.completedAtMs = System.currentTimeMillis()
+        }
         val banner = when (nextStatus) {
             SessionStatus.COMPLETED -> if (cancelledCount > 0) {
                 "Transfer completed ($cancelledCount file(s) cancelled)"
@@ -931,6 +1406,13 @@ class LocalSendServer(
         status: SessionStatus,
         banner: String?
     ) {
+        val currentSpeed = ctx.totalSpeed()
+        val history = ctx.recordSpeedSample(currentSpeed)
+        if ((status == SessionStatus.COMPLETED || status == SessionStatus.FAILED || status == SessionStatus.CANCELLED) &&
+            ctx.completedAtMs == null
+        ) {
+            ctx.completedAtMs = System.currentTimeMillis()
+        }
         val session = ActiveTransferSession(
             sessionId = ctx.sessionId,
             direction = TransferDirection.RECEIVE,
@@ -941,9 +1423,13 @@ class LocalSendServer(
             peerProtocol = ctx.protocol,
             status = status,
             files = ctx.progressMap.values.toList(),
-            bytesPerSecond = ctx.totalSpeed(),
+            bytesPerSecond = currentSpeed,
             statusBanner = banner,
-            startedAtMs = ctx.startedAtMs
+            startedAtMs = ctx.startedAtMs,
+            completedAtMs = ctx.completedAtMs,
+            speedHistory = history,
+            peakBytesPerSecond = ctx.peakBytesPerSecond,
+            transportSummary = ctx.transportSummary
         )
         onReceiveSessionUpdated(session)
     }
@@ -1069,5 +1555,9 @@ class LocalSendServer(
         output.write(header.toByteArray(Charsets.US_ASCII))
         output.write(bodyBytes)
         output.flush()
+    }
+
+    companion object {
+        const val DEFAULT_CHUNK_SIZE_BYTES = 16L * 1024L * 1024L // 16 MB per parallel chunk
     }
 }
