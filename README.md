@@ -1,8 +1,12 @@
 # LocalPulse
 
-**Fast, offline, resumable LAN & mobile hotspot file transfer for Android — interoperable with the LocalSend v2 protocol.**
+Native Android file transfer, incremental folder sync, and phone-to-phone migration utility built with Kotlin and Jetpack Compose. Works completely offline over local Wi-Fi, mobile hotspot, Wi-Fi Direct, USB-C OTG/AOA 2.0, and rooted USB 3.2 NCM links, while staying wire-compatible with the LocalSend v2 protocol.
 
-LocalPulse lets you share photos, videos, documents, text snippets, and entire folders (including your full `Download` directory) directly over local Wi-Fi or a phone's mobile hotspot — with no cloud servers, no internet required, no file-size limits, and zero lost progress if a connection drops mid-transfer.
+---
+
+## Why I Built This
+
+Most local transfer apps either break when a multi-gigabyte folder transfer drops halfway through, stall on Android's Scoped Storage / FUSE overhead, or refuse to move app data cleanly when switching phones. LocalPulse started as a native LocalSend v2 client with byte-level resume and grew into a full local transfer toolkit covering normal non-root sharing, external USB-C drive copies, duplicate cleanup, and rooted high-speed phone/app migration.
 
 ---
 
@@ -20,73 +24,108 @@ LocalPulse lets you share photos, videos, documents, text snippets, and entire f
     <td><img src="docs/screenshots/03-transfers.jpg" alt="LocalPulse Transfers Screen" width="240" /></td>
   </tr>
   <tr>
-    <td align="center"><b>Settings — Speed &amp; Security</b></td>
-    <td align="center"><b>Settings — Storage &amp; Theme</b></td>
+    <td align="center"><b>Settings (Speed &amp; Security)</b></td>
+    <td align="center"><b>Settings (Storage &amp; Theme)</b></td>
     <td align="center"></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/04-settings-speed.jpg" alt="LocalPulse Speed & Security Settings" width="240" /></td>
-    <td><img src="docs/screenshots/05-settings-storage.jpg" alt="LocalPulse Storage & Appearance Settings" width="240" /></td>
+    <td><img src="docs/screenshots/04-settings-speed.jpg" alt="LocalPulse Speed &amp; Security Settings" width="240" /></td>
+    <td><img src="docs/screenshots/05-settings-storage.jpg" alt="LocalPulse Storage &amp; Appearance Settings" width="240" /></td>
     <td></td>
   </tr>
 </table>
 
 ---
 
-## Highlights & Features
+## Core Capabilities
 
-### High-Speed Transfer Engine
-- **Parallel File Streams (1× / 2× / 3×)**: Send up to 3 files concurrently over HTTP/1.1 Keep-Alive connections with 1 MB TCP buffers and 512 KB streaming chunks for multi-folder speedups.
-- **Fast-Start Zero-Wait Transfers**: Multi-GB files begin transferring immediately using fast head/tail fingerprinting (`quickHash`), paired with single-pass verify-while-copy SHA-256 integrity checks.
-- **Background Finalization Queue**: Completed `.part` files are verified and committed to `Downloads` or a chosen folder asynchronously so the next file starts without pauses.
+### 1. LocalSend v2 Transfer Engine (Non-Root)
+- **Interoperable protocol (Port 53317):** Discovers peers via UDP multicast (`224.0.0.167:53317`), subnet broadcast, and hotspot gateway probing. Also supports QR pairing (`localpulse://`), manual IP:Port entry, and optional self-signed HTTPS/TLS.
+- **Byte-level and folder resume:** Incoming payloads write to `.part` staging files with `.meta.json` sidecars. Interrupted uploads resume from the exact byte offset using `?offset=` with HTTP `409 Conflict` reconciliation and head/tail quick-hash staleness checks.
+- **Delta Sync modes:** Choose between sending everything, skipping identical files (`Skip Same`), or copying only newer/updated files (`Newer Only`).
+- **Parallel transfer workers:** Runs configurable concurrent streams over HTTP/1.1 Keep-Alive with asynchronous SHA-256 verification and background finalization into `Downloads/`, `Downloads/LocalPulse/`, or a custom SAF folder.
+- **Wi-Fi Direct & USB-C AOA 2.0:** Transfer without a router using Wi-Fi P2P group negotiation or direct USB-C Android Open Accessory 2.0 bulk endpoints bridged through a local socket on port `53321`.
+- **Remote File Browser & Link Benchmark:** Browse and pull files from a paired device's shared folders, or run a live TCP throughput test before moving large archives.
 
-### True Byte-Level & Folder Resume
-- **Exact Byte-Offset Checkpoints**: Incoming files are staged safely as `.part` files with `.meta.json` sidecars and support `?offset=` streaming with HTTP `409 Conflict` reconciliation.
-- **Smart Folder Resume**: Already-completed files in a multi-file or folder transfer are skipped automatically while partially transferred files pick up from the exact byte where they stopped.
-- **Stale Partial Protection**: Automatically detects modified source files and discards outdated partials before resuming.
-- **Complete `Download` Folder Support**: Built-in folder browser with optional **All Files Access** so you can select and send the entire `Download` directory (or any internal storage folder) with full nested subfolder hierarchy intact.
+### 2. Saved Sync Profiles, USB-C Drive Copy & Storage X-Ray (Non-Root)
+- **One-Tap Folder Sync Profiles:** Save reusable folder backup presets (for example `DCIM/Camera -> Tablet`), preview pending file counts and byte deltas, and schedule automatic background sync via WorkManager when charging on Wi-Fi.
+- **Direct USB-C SSD / Flash Drive / SD Card Copy:** Copies large folders directly between internal storage and mounted USB-C OTG drives or microSD cards with Delta Sync rules, resume checkpoints, SHA-256 verification, and a live speed graph.
+- **Storage X-Ray & Exact Duplicate Cleaner:** Breaks down folder sizes and runs a 3-stage duplicate scan (file size -> head/tail hash -> full SHA-256) to identify byte-identical files across storage before backing up.
 
-### Seamless LAN & Mobile Hotspot Discovery
-- **Zero-Config Discovery**: Combines UDP multicast (`224.0.0.167:53317`), subnet broadcast, and hotspot gateway probing so peers discover each other automatically over both Wi-Fi routers and Android mobile hotspots.
-- **QR Code Quick Pair & Manual IP**: Share a scannable `localpulse://` QR pair link (with optional PIN) or connect directly by IP:Port on restricted networks.
-- **Instant Reconnect Auto-Resume**: Uses Android's `ConnectivityManager.NetworkCallback` to resume dropped transfers the moment Wi-Fi or hotspot connectivity returns.
+### 3. Root Turbo Engine (Optional, Requires Magisk / KernelSU / APatch)
+- **Direct USB 3.2 NCM Link (No USB Tethering UI):** Configures a dedicated `configfs` USB NCM ethernet gadget (`192.168.77.1` / `192.168.77.2`), raises MTU, and enables BBR + `fq` pacing where supported by the kernel.
+- **Dual-Path Multipath Streaming (Port 53319):** Streams `/data/media/0` directly beneath FUSE over raw TCP using 8 MB socket buffers, zero-fork file streaming, and dynamic work-stealing across simultaneous USB + Wi-Fi links with per-link live speed meters.
+- **Selective App + Full Android Data + SSAID Backup:** Backs up base/split APKs, `/data/data`, `/data/user_de/0`, `Android/data`, `Android/obb`, `Android/media`, and each app's exact Android `SSAID` (`settings_ssaid.xml`) into `/LocalPulse/AppBackups/<package>/`.
+- **Zero-Temp Direct App-to-2nd-Phone Streaming (Port 53320):** Pipes selected apps and their full data directories straight from RAM over TCP into the target phone's `AppBackups` folder without creating temporary `.tar` archives on the source device. Pre-compressed `obb` and `Android/media` streams skip gzip automatically, and the receiver can optionally auto-install and restore apps as soon as the stream commits.
 
-### Reliability, Security & Polish
-- **Live Per-File & Whole-Folder Progress**: Pinned overall folder progress bar (speed, ETA, completed/resumed/skipped counters), individual progress bars for active files, and a **View All Files** inspector with status filters.
-- **Foreground Service & Keep Screen On**: Ongoing progress notification with Pause/Cancel controls, `PARTIAL_WAKE_LOCK` + `WifiLock` for screen-off transfers, and automatic screen wake during active foreground transfers.
-- **Optional HTTPS / TLS Mode**: Toggle self-signed TLS encryption (compatible with LocalSend v2 HTTPS peers) or keep HTTP for peak local hotspot throughput.
-- **Flexible Save Destinations**: Save directly to `Downloads/`, `Downloads/LocalPulse/`, or a custom SAF subfolder, plus upfront free-space pre-checks via `StatFs`.
-- **Android Share Sheet Integration**: Share photos, videos, files, or text directly into LocalPulse from any app.
+---
+
+## Network Ports
+
+| Port | Protocol | Purpose |
+|------|----------|---------|
+| `53317` | UDP / TCP (HTTP/HTTPS) | LocalSend v2 discovery, file transfer, remote browse, benchmark |
+| `53319` | TCP (`LPTRB01`) | Root Turbo zero-fork raw storage stream (single or dual-path) |
+| `53320` | TCP (`LPAPP01`) | Zero-Temp direct app + data + SSAID streaming |
+| `53321` | TCP (localhost) | Non-root USB-C AOA 2.0 bulk loopback bridge |
+
+---
+
+## Project Structure
+
+```text
+app/src/main/java/com/example/
+├── data/          # Storage engines (PartialStorageManager, ExternalDriveTurboEngine, StorageAnalyzerEngine, SyncProfileStore, SettingsStore)
+├── model/         # Wire protocol DTOs and transfer state models
+├── network/       # LocalSendServer, ResumableUploadClient, LanDiscoveryManager, WifiDirectManager, UsbAoaBulkTransport, TlsCertManager
+├── root/          # RootTurboManager, RootTurboStreamEngine, RootAppSsaidBackupManager, DirectAppStreamEngine
+├── service/       # TransferForegroundService (wake/Wi-Fi locks) and FolderSyncWorker (WorkManager)
+├── ui/            # Jetpack Compose Material 3 screens, dialogs, and theme
+└── viewmodel/     # TransferViewModel coordinating transports and UI state
+```
 
 ---
 
 ## Tech Stack
 
-- **Language & UI**: Kotlin, Jetpack Compose, Material Design 3 (Dynamic & custom Dark/Light themes)
-- **Concurrency & Networking**: Kotlin Coroutines & Flow, OkHttp, custom HTTP/1.1 Keep-Alive & TLS server (`LocalSendServer`), UDP multicast + hotspot discovery
-- **Data & Storage**: Jetpack DataStore Preferences, Moshi JSON serialization, MediaStore & Storage Access Framework (SAF), ZXing QR generation
+- **Kotlin** & **Jetpack Compose** (Material 3, edge-to-edge layout, dynamic and custom themes)
+- **Coroutines & StateFlow** for parallel I/O workers and live telemetry
+- **OkHttp** + custom **ServerSocket / SSLServerSocket** HTTP/1.1 Keep-Alive & raw TCP engines
+- **Moshi** (KSP codegen) for JSON metadata and wire protocols
+- **Jetpack DataStore** & **WorkManager** for settings and scheduled folder sync
+- **CameraX** + **ZXing** for QR code generation and scanning
 
 ---
 
-## Building an APK
+## Building from Source
 
-### Build Locally
+### Requirements
+- JDK 21
+- Android SDK (compileSdk 36, minSdk 24)
+- Gradle 9.x
+
+### Local Build
+```bash
+./gradlew :app:assembleDebug
+```
+Or if using a system Gradle installation:
 ```bash
 gradle :app:assembleDebug
 ```
-The debug APK is generated at `app/build/outputs/apk/debug/app-debug.apk`.
+The resulting APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 
-### Build Automatically with GitHub Actions
-1. Push this repository to GitHub.
-2. Open the **Actions** tab and run **Build LocalPulse Android APK** (also runs automatically on pushes to `main` / `master`).
-3. Download the **`LocalPulse-debug-apk`** artifact and install the `.apk` on your Android device.
+### Unit Tests
+```bash
+./gradlew :app:testDebugUnitTest
+```
+
+### GitHub Actions
+The repository includes `.github/workflows/build-android-apk.yml`, which builds and uploads `LocalPulse-debug-apk` on pushes and pull requests to `main`/`master` or via manual workflow dispatch.
 
 ---
 
-## Credits & Acknowledgments
+## Protocol Compatibility & Credits
 
-LocalPulse is deeply inspired by **[LocalSend](https://localsend.org/)** and built to interoperate with the **LocalSend v2** local discovery and transfer protocol.
+LocalPulse implements the open **[LocalSend v2](https://github.com/localsend/localsend)** discovery and transfer specification so it can talk directly to LocalSend on Android, iOS, Windows, macOS, and Linux. Thanks to [Tien Do Nam (@Tienisto)](https://github.com/Tienisto) and the LocalSend contributors for documenting and maintaining the open protocol.
 
-Huge credit and thanks to **[Tien Do Nam (@Tienisto)](https://github.com/Tienisto)** and all the **[LocalSend open-source contributors](https://github.com/localsend/localsend)** for designing the open LocalSend protocol and pioneering fast, private, cross-platform local file sharing for everyone.
-
-> LocalPulse is an independent native Android implementation and is not officially affiliated with or endorsed by the LocalSend project.
+LocalPulse is an independent Android codebase and is not affiliated with the LocalSend project.
