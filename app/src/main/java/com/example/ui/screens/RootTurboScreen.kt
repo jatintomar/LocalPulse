@@ -958,13 +958,18 @@ private fun RootDiagnosticsCard(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "Direct USB 3.2 NCM Link (No Android Tethering)",
+                            text = "Direct USB NCM / RNDIS Link (No Tethering)",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.primary
                         )
+                        val roleHint = when (status.usbDataRole) {
+                            "device" -> "USB Role: Device (Gadget) — tap USB .1 here first, then USB .2 on the other device."
+                            "host" -> "USB Role: Host (OTG) — tap USB .1 on the other device first, then USB .2 here."
+                            else -> "Private 192.168.77.x P2P link + Jumbo MTU (zero TetheringManager/NAT). Tap USB .1 on Device, then USB .2 on Host."
+                        }
                         Text(
-                            text = "Bypasses Android TetheringManager & NAT with a private 192.168.77.x link + Jumbo MTU. Tap .1 on Phone and .2 on Tablet.",
+                            text = roleHint,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -980,7 +985,7 @@ private fun RootDiagnosticsCard(
                             ) {
                                 Icon(Icons.Rounded.Cable, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
-                                Text("Disable Direct USB NCM (Restore MTP)")
+                                Text("Disable Direct USB Link (Restore MTP)")
                             }
                         } else {
                             Row(
@@ -990,24 +995,26 @@ private fun RootDiagnosticsCard(
                                 FilledTonalButton(
                                     onClick = { onToggleDirectUsbNcm(true, true) },
                                     enabled = !isChecking,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = 48.dp)
                                         .testTag("enable_direct_usb_ncm_primary_button"),
                                     shape = RoundedCornerShape(12.dp)
                                 ) {
-                                    Text("Direct NCM (.1)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("USB .1 (Phone)", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 OutlinedButton(
                                     onClick = { onToggleDirectUsbNcm(true, false) },
                                     enabled = !isChecking,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = 48.dp)
                                         .testTag("enable_direct_usb_ncm_secondary_button"),
                                     shape = RoundedCornerShape(12.dp)
                                 ) {
-                                    Text("Direct NCM (.2)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("USB .2 (Peer)", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
