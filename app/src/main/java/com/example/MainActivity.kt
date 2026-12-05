@@ -66,6 +66,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.DiscoveredDevice
 import com.example.model.SessionStatus
+import com.example.ui.components.ExternalDriveCopyDialog
 import com.example.ui.components.IncomingTransferDialog
 import com.example.ui.components.LinkBenchmarkDialog
 import com.example.ui.components.LocalFolderBrowserDialog
@@ -73,6 +74,8 @@ import com.example.ui.components.ManualConnectDialog
 import com.example.ui.components.QrCodePairDialog
 import com.example.ui.components.QrScannerDialog
 import com.example.ui.components.RemoteFileBrowserDialog
+import com.example.ui.components.StorageXRayDialog
+import com.example.ui.components.SyncProfilesDialog
 import com.example.ui.components.TextNoteDialog
 import com.example.ui.components.UsbTransferWizardDialog
 import com.example.ui.components.WifiDirectDialog
@@ -225,6 +228,11 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     val wifiDirectState by viewModel.wifiDirectState.collectAsStateWithLifecycle()
     val benchmarkProgress by viewModel.benchmarkProgress.collectAsStateWithLifecycle()
     val benchmarkResult by viewModel.benchmarkResult.collectAsStateWithLifecycle()
+    val syncProfiles by viewModel.syncProfiles.collectAsStateWithLifecycle()
+    val syncDiffPreviews by viewModel.syncDiffPreviews.collectAsStateWithLifecycle()
+    val externalVolumes by viewModel.externalVolumes.collectAsStateWithLifecycle()
+    val externalCopyState by viewModel.externalCopyState.collectAsStateWithLifecycle()
+    val storageXRayState by viewModel.storageXRayState.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(PulseTab.RECEIVE) }
     var showManualConnectDialog by rememberSaveable { mutableStateOf(false) }
@@ -233,6 +241,10 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     var showQrScannerDialog by rememberSaveable { mutableStateOf(false) }
     var showUsbWizardDialog by rememberSaveable { mutableStateOf(false) }
     var showWifiDirectDialog by rememberSaveable { mutableStateOf(false) }
+    var showSyncProfilesDialog by rememberSaveable { mutableStateOf(false) }
+    var showExternalDriveCopyDialog by rememberSaveable { mutableStateOf(false) }
+    var externalCopyInitialPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var showStorageXRayDialog by rememberSaveable { mutableStateOf(false) }
     var showFolderBrowserDialog by rememberSaveable { mutableStateOf(false) }
     var benchmarkTargetDevice by remember { mutableStateOf<DiscoveredDevice?>(null) }
     var remoteBrowseTargetDevice by remember { mutableStateOf<DiscoveredDevice?>(null) }
@@ -496,6 +508,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             onUpdateConflictPolicy = viewModel::updateConflictPolicy,
                             isWifiDirectConnected = wifiDirectState.isConnected,
                             onOpenWifiDirect = { showWifiDirectDialog = true },
+                            onOpenSyncProfiles = { showSyncProfilesDialog = true },
                             onBrowseDevice = { device -> remoteBrowseTargetDevice = device },
                             onBenchmarkDevice = { device -> benchmarkTargetDevice = device },
                             onOpenUsbWizard = { showUsbWizardDialog = true },
@@ -524,6 +537,15 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             resumableSessions = resumableSessions,
                             stagedPartials = stagedPartials,
                             history = history,
+                            syncProfilesCount = syncProfiles.size,
+                            externalVolumesCount = externalVolumes.size,
+                            duplicateReclaimableBytes = storageXRayState.totalReclaimableDuplicateBytes,
+                            onOpenSyncProfiles = { showSyncProfilesDialog = true },
+                            onOpenExternalDriveCopy = {
+                                externalCopyInitialPath = null
+                                showExternalDriveCopyDialog = true
+                            },
+                            onOpenStorageXRay = { showStorageXRayDialog = true },
                             onResumeSession = { record ->
                                 viewModel.resumePersistedSession(record)
                                 currentTab = PulseTab.SEND
@@ -750,6 +772,62 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
             },
             onStreamEntry = viewModel::streamRemoteEntry,
             onDismiss = { remoteBrowseTargetDevice = null }
+        )
+    }
+
+    if (showSyncProfilesDialog) {
+        SyncProfilesDialog(
+            profiles = syncProfiles,
+            diffPreviews = syncDiffPreviews,
+            discoveredDevices = discoveredDevices,
+            defaultPort = settings.port,
+            onRefreshPreviews = viewModel::refreshSyncDiffPreviews,
+            onRunProfileSync = { profile ->
+                showSyncProfilesDialog = false
+                currentTab = PulseTab.SEND
+                viewModel.runSyncProfile(profile)
+            },
+            onSaveProfile = viewModel::saveSyncProfile,
+            onToggleAutoSync = viewModel::toggleSyncProfileAutoSync,
+            onDeleteProfile = viewModel::deleteSyncProfile,
+            onTakeTreePermission = viewModel::takePersistableTreePermissionAndLabel,
+            onDismiss = { showSyncProfilesDialog = false }
+        )
+    }
+
+    if (showExternalDriveCopyDialog) {
+        ExternalDriveCopyDialog(
+            volumes = externalVolumes,
+            copyState = externalCopyState,
+            initialSourcePath = externalCopyInitialPath,
+            onRefreshVolumes = viewModel::refreshExternalVolumes,
+            onStartCopy = viewModel::startExternalDriveCopy,
+            onPauseCopy = viewModel::pauseExternalDriveCopy,
+            onCancelCopy = viewModel::cancelExternalDriveCopy,
+            onResetCopy = viewModel::resetExternalDriveCopy,
+            onTakeTreePermission = viewModel::takePersistableTreePermissionAndLabel,
+            onDismiss = { showExternalDriveCopyDialog = false }
+        )
+    }
+
+    if (showStorageXRayDialog) {
+        StorageXRayDialog(
+            state = storageXRayState,
+            hasAllFilesAccess = viewModel.hasAllFilesAccess(),
+            onRequestAllFilesAccess = requestAllFilesAccess,
+            onRunScan = viewModel::runStorageXRayScan,
+            onDeleteDuplicates = viewModel::deleteStorageXRayDuplicates,
+            onQueuePathToSend = { path ->
+                showStorageXRayDialog = false
+                viewModel.queuePathToSend(path)
+                currentTab = PulseTab.SEND
+            },
+            onQueuePathToUsbCopy = { path ->
+                showStorageXRayDialog = false
+                externalCopyInitialPath = path
+                showExternalDriveCopyDialog = true
+            },
+            onDismiss = { showStorageXRayDialog = false }
         )
     }
 }

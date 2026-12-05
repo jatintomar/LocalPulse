@@ -50,6 +50,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.TabletAndroid
 import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.AlertDialog
@@ -121,6 +122,7 @@ fun SendScreen(
     onUpdateConflictPolicy: (ConflictPolicy) -> Unit = {},
     isWifiDirectConnected: Boolean = false,
     onOpenWifiDirect: () -> Unit = {},
+    onOpenSyncProfiles: () -> Unit = {},
     onBrowseDevice: (DiscoveredDevice) -> Unit = {},
     onBenchmarkDevice: (DiscoveredDevice) -> Unit = {},
     onOpenUsbWizard: () -> Unit = {},
@@ -176,7 +178,17 @@ fun SendScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(0.dp)) {
+                        IconButton(
+                            onClick = onOpenSyncProfiles,
+                            modifier = Modifier.testTag("send_sync_presets_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Sync,
+                                contentDescription = "Saved Folder Sync Presets",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
                         IconButton(
                             onClick = onOpenWifiDirect,
                             modifier = Modifier.testTag("send_wifi_direct_button")

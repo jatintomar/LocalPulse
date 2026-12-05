@@ -6,10 +6,20 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.ExternalCopyJobConfig
+import com.example.data.ExternalCopyState
+import com.example.data.ExternalDriveTurboEngine
+import com.example.data.ExternalVolumeInfo
 import com.example.data.FileResolver
 import com.example.data.PartialStorageManager
 import com.example.data.SendableApkAppItem
 import com.example.data.SettingsStore
+import com.example.data.StorageAnalyzerEngine
+import com.example.data.StorageXRayState
+import com.example.data.SyncDiffPreview
+import com.example.data.SyncProfile
+import com.example.data.SyncProfileStore
+import com.example.data.SyncedFileStamp
 import com.example.model.ActiveTransferSession
 import com.example.model.AppSettings
 import com.example.model.CompletedTransferRecord
@@ -117,6 +127,22 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     private val _benchmarkResult = MutableStateFlow<LinkBenchmarkResult?>(null)
     val benchmarkResult: StateFlow<LinkBenchmarkResult?> = _benchmarkResult.asStateFlow()
+
+    private val syncProfileStore = SyncProfileStore(appContext)
+    private val externalDriveEngine = ExternalDriveTurboEngine(appContext)
+    private val storageAnalyzerEngine = StorageAnalyzerEngine(appContext)
+
+    private val _syncProfiles = MutableStateFlow<List<SyncProfile>>(emptyList())
+    val syncProfiles: StateFlow<List<SyncProfile>> = _syncProfiles.asStateFlow()
+
+    private val _syncDiffPreviews = MutableStateFlow<Map<String, SyncDiffPreview>>(emptyMap())
+    val syncDiffPreviews: StateFlow<Map<String, SyncDiffPreview>> = _syncDiffPreviews.asStateFlow()
+
+    private val _externalVolumes = MutableStateFlow<List<ExternalVolumeInfo>>(emptyList())
+    val externalVolumes: StateFlow<List<ExternalVolumeInfo>> = _externalVolumes.asStateFlow()
+
+    val externalCopyState: StateFlow<ExternalCopyState> = externalDriveEngine.state
+    val storageXRayState: StateFlow<StorageXRayState> = storageAnalyzerEngine.state
 
     private val _settings = MutableStateFlow(AppSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
@@ -262,6 +288,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private var activeSendJob: Job? = null
     private var benchmarkJob: Job? = null
     private var remotePullJob: Job? = null
+    private var externalCopyJob: Job? = null
+    private var storageScanJob: Job? = null
+    private var syncPreviewJob: Job? = null
     private var lastBoundPort: Int = -1
     private var lastHttpsMode: Boolean? = null
     private var lastForegroundStatus: SessionStatus? = null
@@ -308,6 +337,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             TlsCertManager.rootTurboEnabled = initial.rootTurboEnabled
             refreshNetworkInterfaces()
             refreshPersistedState()
+            _syncProfiles.value = syncProfileStore.loadProfiles()
+            SyncProfileStore.syncWorkSchedule(appContext, _syncProfiles.value)
+            refreshExternalVolumes()
             lastBoundPort = initial.port
             lastHttpsMode = initial.httpsEnabled
             server.start(initial.port, initial.httpsEnabled)
@@ -1050,6 +1082,227 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    // --- One-Tap Saved Folder Sync Profiles (Incremental Presets + WorkManager) ---
+
+    fun takePersistableTreePermissionAndLabel(uri: Uri): String {
+        runCatching {
+            appContext.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        }
+        return fileResolver.resolveTreeDisplayName(uri)
+    }
+
+    fun saveSyncProfile(profile: SyncProfile) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = syncProfileStore.saveProfile(profile)
+            _syncProfiles.value = updated
+            refreshSyncDiffPreviews()
+            emitMessage("Saved sync preset \"${profile.name}\"")
+        }
+    }
+
+    fun toggleSyncProfileAutoSync(profile: SyncProfile, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = syncProfileStore.saveProfile(profile.copy(autoSyncChargingWifi = enabled))
+            _syncProfiles.value = updated
+            emitMessage(
+                if (enabled) "Auto-sync enabled for \"${profile.name}\" (charging + Wi-Fi)"
+                else "Auto-sync disabled for \"${profile.name}\""
+            )
+        }
+    }
+
+    fun deleteSyncProfile(profileId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _syncProfiles.value = syncProfileStore.deleteProfile(profileId)
+            _syncDiffPreviews.value = _syncDiffPreviews.value - profileId
+            emitMessage("Deleted sync preset")
+        }
+    }
+
+    fun refreshSyncDiffPreviews() {
+        syncPreviewJob?.cancel()
+        syncPreviewJob = viewModelScope.launch(Dispatchers.IO) {
+            val profiles = _syncProfiles.value
+            val live = discoveredDevices.value
+            val useRoot = _settings.value.useRootInNormalMode
+            val initialScanning = profiles.associate {
+                it.id to SyncDiffPreview(profileId = it.id, isScanning = true)
+            }
+            _syncDiffPreviews.value = initialScanning
+
+            val computed = LinkedHashMap<String, SyncDiffPreview>()
+            for (p in profiles) {
+                computed[p.id] = syncProfileStore.computeDiffPreview(
+                    profile = p,
+                    fileResolver = fileResolver,
+                    liveDevices = live,
+                    useRootFallback = useRoot
+                )
+                _syncDiffPreviews.value = _syncDiffPreviews.value + (p.id to computed[p.id]!!)
+            }
+        }
+    }
+
+    fun runSyncProfile(profile: SyncProfile) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val allItems = syncProfileStore.resolveProfileSourceItems(
+                profile = profile,
+                fileResolver = fileResolver,
+                useRootFallback = _settings.value.useRootInNormalMode
+            )
+            val (pendingItems, skippedCount) = syncProfileStore.filterPendingItems(allItems, profile)
+            if (pendingItems.isEmpty()) {
+                emitMessage("\"${profile.name}\" is already up to date ($skippedCount file(s) identical)")
+                refreshSyncDiffPreviews()
+                return@launch
+            }
+
+            if (_settings.value.conflictPolicy != profile.conflictPolicy) {
+                settingsStore.updateConflictPolicy(profile.conflictPolicy)
+            }
+
+            val livePeer = discoveredDevices.value.firstOrNull {
+                (profile.targetFingerprint.isNotBlank() && it.fingerprint == profile.targetFingerprint) ||
+                    it.ip == profile.targetIp
+            }
+            val target = livePeer ?: DiscoveredDevice(
+                alias = profile.targetAlias,
+                ip = profile.targetIp,
+                port = profile.targetPort,
+                fingerprint = profile.targetFingerprint,
+                deviceModel = null,
+                deviceType = "mobile",
+                protocol = profile.targetProtocol,
+                supportsResume = true,
+                isManual = true
+            )
+
+            userManuallyPausedSend = false
+            activeSendJob?.cancel()
+            activeSendJob = viewModelScope.launch {
+                val manifestAfter = profile.syncedManifest.toMutableMap()
+                var sentCount = 0
+                var sentBytes = 0L
+
+                val isUsbIp: (String) -> Boolean = { ip ->
+                    ip.startsWith("192.168.42.") || ip.startsWith("192.168.47.") ||
+                        ip.startsWith("192.168.48.") || ip.startsWith("192.168.50.")
+                }
+                val samePeerEntries = if (target.fingerprint.isNotBlank()) {
+                    discoveredDevices.value.filter { it.fingerprint == target.fingerprint }
+                } else listOf(target)
+                val dualPathEnabled = _settings.value.dualPathMultipathEnabled
+                val primaryTarget = if (dualPathEnabled && samePeerEntries.size >= 2) {
+                    samePeerEntries.firstOrNull { isUsbIp(it.ip) } ?: target
+                } else target
+                val secondaryIp = if (dualPathEnabled && samePeerEntries.size >= 2) {
+                    samePeerEntries.firstOrNull { it.ip != primaryTarget.ip }?.ip
+                } else null
+
+                uploadClient.sendItems(
+                    target = primaryTarget,
+                    items = pendingItems,
+                    pin = profile.pin,
+                    existingSessionId = null,
+                    secondaryTargetIp = secondaryIp,
+                    onSessionUpdate = { session ->
+                        _activeSendSession.value = session
+                        syncForegroundService()
+                        if (session.status == SessionStatus.COMPLETED) {
+                            pendingItems.forEach { item ->
+                                val key = item.relativePath?.takeIf { it.isNotBlank() } ?: item.fileName
+                                manifestAfter[key] = SyncedFileStamp(item.size, item.lastModified ?: 0L)
+                            }
+                            viewModelScope.launch(Dispatchers.IO) {
+                                _syncProfiles.value = syncProfileStore.recordSyncResult(
+                                    profileId = profile.id,
+                                    sentFileCount = sentCount,
+                                    sentBytes = sentBytes,
+                                    mergedManifest = manifestAfter,
+                                    resolvedIp = primaryTarget.ip
+                                )
+                                refreshPersistedState()
+                                refreshSyncDiffPreviews()
+                            }
+                        } else if (session.status == SessionStatus.PAUSED ||
+                            session.status == SessionStatus.FAILED ||
+                            session.status == SessionStatus.CANCELLED
+                        ) {
+                            refreshPersistedState()
+                        }
+                    },
+                    onFileCompleted = { record ->
+                        sentCount++
+                        sentBytes += record.size
+                        storage.appendHistory(record)
+                        refreshPersistedState()
+                    }
+                )
+            }
+            emitMessage("Syncing ${pendingItems.size} new/changed file(s) for \"${profile.name}\"...")
+        }
+    }
+
+    // --- Direct USB-C SSD / Flash Drive / SD Card Turbo Copy ---
+
+    fun refreshExternalVolumes() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _externalVolumes.value = externalDriveEngine.detectRemovableVolumes()
+        }
+    }
+
+    fun startExternalDriveCopy(config: ExternalCopyJobConfig) {
+        externalCopyJob?.cancel()
+        externalCopyJob = viewModelScope.launch {
+            externalDriveEngine.runCopyJob(config)
+            refreshExternalVolumes()
+        }
+    }
+
+    fun pauseExternalDriveCopy() {
+        externalDriveEngine.requestPause()
+    }
+
+    fun cancelExternalDriveCopy() {
+        externalDriveEngine.requestCancel()
+        externalCopyJob?.cancel()
+        externalCopyJob = null
+    }
+
+    fun resetExternalDriveCopy() {
+        externalDriveEngine.resetState()
+    }
+
+    // --- Non-Root Storage X-Ray & 3-Stage Exact Duplicate Cleaner ---
+
+    fun runStorageXRayScan() {
+        storageScanJob?.cancel()
+        storageScanJob = viewModelScope.launch {
+            storageAnalyzerEngine.runFullScan()
+        }
+    }
+
+    fun deleteStorageXRayDuplicates(paths: List<String>) {
+        if (paths.isEmpty()) return
+        viewModelScope.launch {
+            val (deletedCount, freedBytes) = storageAnalyzerEngine.deleteFiles(paths)
+            emitMessage("Deleted $deletedCount duplicate(s) — freed ${NetworkUtils.formatBytes(freedBytes)}")
+        }
+    }
+
+    fun queuePathToSend(path: String) {
+        val file = File(path)
+        if (!file.exists()) {
+            emitMessage("Path no longer exists")
+            return
+        }
+        addLocalEntries(listOf(file))
+        _navigateToSendTab.value = true
+    }
+
     fun updateRootTurboEnabled(enabled: Boolean) = viewModelScope.launch {
         settingsStore.updateRootTurboEnabled(enabled)
         TlsCertManager.rootTurboEnabled = enabled
@@ -1426,6 +1679,10 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         benchmarkJob?.cancel()
         remoteBrowseClient.cancelActivePull()
         remotePullJob?.cancel()
+        externalDriveEngine.requestCancel()
+        externalCopyJob?.cancel()
+        storageScanJob?.cancel()
+        syncPreviewJob?.cancel()
         wifiDirectManager.release()
         rootTurboEngine.stopReceiver()
         reconnectMonitor.stop()

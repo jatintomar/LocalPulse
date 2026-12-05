@@ -26,8 +26,11 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.HourglassTop
+import androidx.compose.material.icons.rounded.PieChart
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -72,6 +75,12 @@ fun TransfersScreen(
     resumableSessions: List<PersistedSessionRecord>,
     stagedPartials: List<PartialStagingMeta>,
     history: List<CompletedTransferRecord>,
+    syncProfilesCount: Int = 0,
+    externalVolumesCount: Int = 0,
+    duplicateReclaimableBytes: Long = 0L,
+    onOpenSyncProfiles: () -> Unit = {},
+    onOpenExternalDriveCopy: () -> Unit = {},
+    onOpenStorageXRay: () -> Unit = {},
     onResumeSession: (PersistedSessionRecord) -> Unit,
     onDiscardSession: (String) -> Unit,
     onDiscardPartial: (String) -> Unit,
@@ -122,6 +131,48 @@ fun TransfersScreen(
                             )
                         }
                     }
+                }
+            }
+
+            // 3-Tile Backup & Storage Utilities Row
+            item {
+                val pulseColors = LocalPulseColors.current
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TransferUtilityTile(
+                        title = "Sync Presets",
+                        subtitle = if (syncProfilesCount > 0) "$syncProfilesCount saved" else "Auto backup",
+                        icon = Icons.Rounded.Sync,
+                        accent = MaterialTheme.colorScheme.primary,
+                        onClick = onOpenSyncProfiles,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("transfers_open_sync_presets_button")
+                    )
+                    TransferUtilityTile(
+                        title = "USB-C SSD",
+                        subtitle = if (externalVolumesCount > 0) "$externalVolumesCount drive" else "OTG / SD",
+                        icon = Icons.Rounded.Usb,
+                        accent = if (externalVolumesCount > 0) pulseColors.verified else MaterialTheme.colorScheme.tertiary,
+                        onClick = onOpenExternalDriveCopy,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("transfers_open_otg_copy_button")
+                    )
+                    TransferUtilityTile(
+                        title = "X-Ray",
+                        subtitle = if (duplicateReclaimableBytes > 0L) {
+                            "${NetworkUtils.formatBytes(duplicateReclaimableBytes)} dup"
+                        } else "Cleaner",
+                        icon = Icons.Rounded.PieChart,
+                        accent = MaterialTheme.colorScheme.secondary,
+                        onClick = onOpenStorageXRay,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("transfers_open_storage_xray_button")
+                    )
                 }
             }
 
@@ -537,6 +588,60 @@ private fun EmptyTransferStateCard(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun TransferUtilityTile(
+    title: String,
+    subtitle: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    accent: androidx.compose.ui.graphics.Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(accent.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = title,
+                    tint = accent,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
