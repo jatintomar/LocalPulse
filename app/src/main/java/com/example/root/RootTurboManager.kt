@@ -54,6 +54,31 @@ data class RootEnvironmentStatus(
     val diagnosticNote: String? = null
 )
 
+enum class AutoLinkMode {
+    SEARCHING,
+    DUAL_PATH,
+    USB_DIRECT,
+    WIFI_ONLY,
+    NO_ROOT
+}
+
+data class RootAutoConnectState(
+    val isConfiguring: Boolean = false,
+    val mode: AutoLinkMode = AutoLinkMode.SEARCHING,
+    val statusHeadline: String = "Connecting automatically...",
+    val statusDetail: String = "Open LocalPulse on both phones and connect Wi-Fi or a USB-C cable",
+    val primaryIp: String = "",
+    val secondaryIp: String = "",
+    val peerName: String = "",
+    val recommendedStreams: Int = 4,
+    val usbReady: Boolean = false,
+    val usbPeerReachable: Boolean = false,
+    val wifiReady: Boolean = false,
+    val receiversArmed: Boolean = false,
+    val kernelTurboReady: Boolean = false,
+    val usbSpeedBadge: String? = null
+)
+
 data class InstalledAppItem(
     val packageName: String,
     val label: String,
@@ -228,8 +253,8 @@ class RootTurboManager(private val context: Context) {
                     stderr = "Command timed out after ${timeoutSeconds}s"
                 )
             }
-            outThread.join(1000)
-            errThread.join(1000)
+            outThread.join(10_000)
+            errThread.join(3_000)
             ShellCommandResult(
                 exitCode = proc.exitValue(),
                 stdout = stdoutBuilder.toString().trim(),
@@ -304,18 +329,40 @@ class RootTurboManager(private val context: Context) {
             fi
             echo "USB_SPEED=${'$'}UDC_SPD"
             USB_NET_MTU=0
+            USB_ROOT_IF=""
+            USB_ROOT_IP=""
+            USB_CARRIER=""
             for net in /sys/class/net/*; do
                 cand=$(basename "${'$'}net")
                 case "${'$'}cand" in
                     ncm*|usb*|rndis*|ecm*|enx*|eth*)
-                        if [ -r "/sys/class/net/${'$'}cand/mtu" ]; then
-                            USB_NET_MTU=$(cat "/sys/class/net/${'$'}cand/mtu" 2>/dev/null || echo 0)
-                            break
+                        IS_USB_ETH=1
+                        if [ "${'$'}cand" = "eth0" ] || [ "${'$'}cand" = "eth1" ]; then
+                            DEV_L=$(readlink -f "/sys/class/net/${'$'}cand/device" 2>/dev/null || echo "")
+                            case "${'$'}DEV_L" in
+                                *usb*|*gadget*|*ncm*|*rndis*|*ecm*) IS_USB_ETH=1 ;;
+                                *) IS_USB_ETH=0 ;;
+                            esac
+                        fi
+                        if [ "${'$'}IS_USB_ETH" = "1" ]; then
+                            CAND_IP=$(ip -4 addr show dev "${'$'}cand" 2>/dev/null | grep -m1 'inet ' | awk '{print $2}' | cut -d'/' -f1)
+                            if [ -n "${'$'}CAND_IP" ]; then
+                                USB_ROOT_IF="${'$'}cand"
+                                USB_ROOT_IP="${'$'}CAND_IP"
+                                USB_NET_MTU=$(cat "/sys/class/net/${'$'}cand/mtu" 2>/dev/null || echo 0)
+                                USB_CARRIER=$(cat "/sys/class/net/${'$'}cand/carrier" 2>/dev/null || echo "")
+                                break
+                            elif [ "${'$'}USB_NET_MTU" = "0" ] && [ -r "/sys/class/net/${'$'}cand/mtu" ]; then
+                                USB_NET_MTU=$(cat "/sys/class/net/${'$'}cand/mtu" 2>/dev/null || echo 0)
+                            fi
                         fi
                         ;;
                 esac
             done
             echo "USB_MTU=${'$'}USB_NET_MTU"
+            echo "USB_ROOT_IF=${'$'}USB_ROOT_IF"
+            echo "USB_ROOT_IP=${'$'}USB_ROOT_IP"
+            echo "USB_CARRIER=${'$'}USB_CARRIER"
             USB_ROLE=""
             for dr in /sys/class/typec/port*/data_role; do
                 if [ -r "${'$'}dr" ]; then
@@ -400,8 +447,13 @@ class RootTurboManager(private val context: Context) {
         val usbCfg = map["USB_CFG"].orEmpty().lowercase(Locale.US)
         val usbState = map["USB_STATE"].orEmpty().uppercase(Locale.US)
         val usbMtu = map["USB_MTU"]?.toIntOrNull() ?: 0
-        val directNcmActive = map["DIRECT_NCM"] == "1" || usbIface?.ipAddress?.startsWith("192.168.77.") == true
-        val usbTetherEnabled = usbIface != null || usbCfg.contains("ncm") || usbCfg.contains("rndis")
+        val rootUsbIf = map["USB_ROOT_IF"]?.takeIf { it.isNotBlank() }
+        val rootUsbIp = map["USB_ROOT_IP"]?.takeIf { it.isNotBlank() }
+        val usbCarrier = map["USB_CARRIER"]?.trim()
+        val effectiveUsbIf = usbIface?.name ?: rootUsbIf
+        val effectiveUsbIp = usbIface?.ipAddress ?: rootUsbIp
+        val directNcmActive = map["DIRECT_NCM"] == "1" || effectiveUsbIp?.startsWith("192.168.77.") == true
+        val usbTetherEnabled = effectiveUsbIp != null || usbCfg.contains("ncm") || usbCfg.contains("rndis")
         val (usbSpeedLabel, usbIsSuper) = parseUsbNegotiatedSpeed(map["USB_SPEED"])
         val usbCablePlugged = batteryUsbPlugged ||
             usbTetherEnabled ||
@@ -412,12 +464,17 @@ class RootTurboManager(private val context: Context) {
             .split(',')
             .map { it.trim() }
             .filter { it.isNotEmpty() }
+        val carrierSuffix = when (usbCarrier) {
+            "1" -> " • Link UP"
+            "0" -> " • Waiting for Peer"
+            else -> ""
+        }
         val usbModeLabel = when {
-            directNcmActive && usbMtu > 0 -> "Direct USB Link (No Tethering) • MTU $usbMtu"
-            directNcmActive -> "Direct USB Link (No Tethering)"
-            usbIface != null && usbCfg.contains("ncm") -> "USB NCM • MTU ${if (usbMtu > 0) usbMtu else 1500}"
-            usbIface != null && usbCfg.contains("rndis") -> "USB RNDIS • MTU ${if (usbMtu > 0) usbMtu else 1500}"
-            usbIface != null -> "USB Link (${usbIface.name}) • MTU ${if (usbMtu > 0) usbMtu else 1500}"
+            directNcmActive && usbMtu > 0 -> "Direct USB Link (No Tethering) • MTU $usbMtu$carrierSuffix"
+            directNcmActive -> "Direct USB Link (No Tethering)$carrierSuffix"
+            effectiveUsbIf != null && usbCfg.contains("ncm") -> "USB NCM • MTU ${if (usbMtu > 0) usbMtu else 1500}$carrierSuffix"
+            effectiveUsbIf != null && usbCfg.contains("rndis") -> "USB RNDIS • MTU ${if (usbMtu > 0) usbMtu else 1500}$carrierSuffix"
+            effectiveUsbIf != null -> "USB Link ($effectiveUsbIf) • MTU ${if (usbMtu > 0) usbMtu else 1500}$carrierSuffix"
             else -> null
         }
         val usbDataRole = map["USB_ROLE"]?.lowercase(Locale.US)?.takeIf { it == "host" || it == "device" }
@@ -434,8 +491,8 @@ class RootTurboManager(private val context: Context) {
             bbrSupported = availCc.contains("bbr", ignoreCase = true),
             kernelTurboApplied = rmem >= 12_000_000L && wmem >= 12_000_000L,
             usbCablePlugged = usbCablePlugged,
-            usbTetherInterface = usbIface?.name,
-            usbTetherIp = usbIface?.ipAddress,
+            usbTetherInterface = effectiveUsbIf,
+            usbTetherIp = effectiveUsbIp,
             usbTetherEnabled = usbTetherEnabled,
             usbNegotiatedSpeedLabel = usbSpeedLabel,
             usbIsSuperSpeed = usbIsSuper,
@@ -597,9 +654,34 @@ class RootTurboManager(private val context: Context) {
                 usleep 250000 2>/dev/null || sleep 0.25 2>/dev/null || sleep 1
             }
 
-            find_usb_net_if() {
-                # 1) Active ConfigFS function ifname (exact kernel-assigned gadget netdev)
-                for fn in /config/usb_gadget/g1/configs/b.1/*/ifname /config/usb_gadget/g1/functions/*/ifname; do
+            # Returns 0 ONLY if a USB network gadget function is ACTUALLY bound to configs/b.1 AND UDC is active
+            # (prevents mistaking a dormant boot-time /sys/class/net/ncm0 in MTP mode for an active link!)
+            is_gadget_net_bound() {
+                G1="/config/usb_gadget/g1"
+                if [ -d "${'$'}G1/configs/b.1" ]; then
+                    UDC_CUR=${'$'}(cat "${'$'}G1/UDC" 2>/dev/null | tr -d '\r\n')
+                    if [ -n "${'$'}UDC_CUR" ]; then
+                        for lk in "${'$'}G1/configs/b.1"/*; do
+                            if [ -L "${'$'}lk" ]; then
+                                TGT=${'$'}(readlink "${'$'}lk" 2>/dev/null || echo "")
+                                case "${'$'}TGT" in
+                                    *ncm*|*rndis*|*ecm*|*eem*) return 0 ;;
+                                esac
+                            fi
+                        done
+                    fi
+                fi
+                CUR_USB_STATE=${'$'}(getprop sys.usb.state 2>/dev/null || echo "")
+                case "${'$'}CUR_USB_STATE" in
+                    *ncm*|*rndis*|*ecm*) return 0 ;;
+                esac
+                return 1
+            }
+
+            # Finds active gadget netdev ONLY when actually bound (for Device role)
+            find_bound_gadget_if() {
+                is_gadget_net_bound || return 1
+                for fn in /config/usb_gadget/g1/configs/b.1/*/ifname; do
                     if [ -r "${'$'}fn" ]; then
                         CAND=${'$'}(cat "${'$'}fn" 2>/dev/null | tr -d '\r\n')
                         if [ -n "${'$'}CAND" ] && [ -d "/sys/class/net/${'$'}CAND" ]; then
@@ -608,8 +690,7 @@ class RootTurboManager(private val context: Context) {
                         fi
                     fi
                 done
-                # 2) Explicit USB gadget / host driver interface prefixes
-                for pat in "ncm*" "usb*" "rndis*" "ecm*" "eem*" "enx*"; do
+                for pat in "ncm*" "rndis*" "usb*" "ecm*" "eem*"; do
                     for p in /sys/class/net/${'$'}pat; do
                         if [ -d "${'$'}p" ]; then
                             echo "${'$'}(basename "${'$'}p")"
@@ -617,26 +698,66 @@ class RootTurboManager(private val context: Context) {
                         fi
                     done
                 done
-                # 3) USB-backed eth* interfaces (e.g. cdc_ncm / rndis_host on OTG host)
-                for p in /sys/class/net/eth*; do
-                    if [ -d "${'$'}p" ]; then
+                return 1
+            }
+
+            # Finds enumerated USB Ethernet netdev on USB Host (OTG) side (scans driver symlinks + usb/eth/enx names)
+            find_host_usb_net_if() {
+                for p in /sys/class/net/*; do
+                    [ -d "${'$'}p" ] || continue
+                    CNAME=${'$'}(basename "${'$'}p")
+                    case "${'$'}CNAME" in
+                        lo|wlan*|swlan*|rmnet*|ccmni*|dummy*|tun*|p2p*|ap*) continue ;;
+                    esac
+                    DRV=${'$'}(basename "${'$'}(readlink -f "${'$'}p/device/driver" 2>/dev/null || echo "")" 2>/dev/null || echo "")
+                    case "${'$'}DRV" in
+                        cdc_ncm|rndis_host|cdc_ether|cdc_eem|usbnet|asix|ax88179*|r8152|ipheth|g_ether)
+                            echo "${'$'}CNAME"
+                            return 0
+                            ;;
+                    esac
+                done
+                for pat in "usb*" "ncm*" "rndis*" "enx*" "ecm*" "eth*"; do
+                    for p in /sys/class/net/${'$'}pat; do
+                        [ -d "${'$'}p" ] || continue
+                        CNAME=${'$'}(basename "${'$'}p")
                         DEV_LINK=${'$'}(readlink -f "${'$'}p/device" 2>/dev/null || echo "")
-                        case "${'$'}DEV_LINK" in
-                            *usb*|*gadget*|*ncm*|*rndis*|*ecm*)
-                                echo "${'$'}(basename "${'$'}p")"
+                        case "${'$'}CNAME" in
+                            eth*)
+                                case "${'$'}DEV_LINK" in
+                                    *usb*|*xhci*|*dwc3*|*ncm*|*rndis*) echo "${'$'}CNAME"; return 0 ;;
+                                esac
+                                ;;
+                            *)
+                                echo "${'$'}CNAME"
                                 return 0
                                 ;;
                         esac
-                    fi
+                    done
                 done
                 return 1
             }
 
-            wait_for_usb_net_if() {
+            wait_for_bound_gadget_if() {
                 MAX_TRIES=${'$'}1
                 i=0
                 while [ "${'$'}i" -lt "${'$'}MAX_TRIES" ]; do
-                    FOUND=${'$'}(find_usb_net_if)
+                    FOUND=${'$'}(find_bound_gadget_if)
+                    if [ -n "${'$'}FOUND" ]; then
+                        echo "${'$'}FOUND"
+                        return 0
+                    fi
+                    short_sleep
+                    i=${'$'}((i + 1))
+                done
+                return 1
+            }
+
+            wait_for_host_usb_net_if() {
+                MAX_TRIES=${'$'}1
+                i=0
+                while [ "${'$'}i" -lt "${'$'}MAX_TRIES" ]; do
+                    FOUND=${'$'}(find_host_usb_net_if)
                     if [ -n "${'$'}FOUND" ]; then
                         echo "${'$'}FOUND"
                         return 0
@@ -668,14 +789,14 @@ class RootTurboManager(private val context: Context) {
                 fi
                 [ -d "${'$'}FN_PATH" ] || return 1
 
-                # Unbind UDC, swap non-adb function symlinks cleanly, and rebind UDC
+                # Unbind UDC, remove non-adb function symlinks cleanly, link network gadget, and rebind UDC
                 echo "" > "${'$'}G1/UDC" 2>/dev/null || true
-                for lk in "${'$'}G1/configs/b.1"/f* "${'$'}G1/configs/b.1"/Function*; do
+                for lk in "${'$'}G1/configs/b.1"/*; do
                     if [ -L "${'$'}lk" ]; then
                         TARGET=${'$'}(readlink "${'$'}lk" 2>/dev/null || echo "")
                         case "${'$'}TARGET" in
                             *ffs.adb*|*adb*) ;;
-                            *) rm -f "${'$'}lk" 2>/dev/null || true ;;
+                            *functions/*) rm -f "${'$'}lk" 2>/dev/null || true ;;
                         esac
                     fi
                 done
@@ -731,68 +852,85 @@ class RootTurboManager(private val context: Context) {
                 done
             fi
 
-            USB_IF=${'$'}(find_usb_net_if)
+            USB_IF=""
             MODE_TAG="NCM"
 
-            if [ -z "${'$'}USB_IF" ]; then
-                if [ "${'$'}USB_ROLE" = "host" ]; then
-                    # Host side cannot start a gadget — wait up to 4s for the peer device's USB gadget to enumerate
-                    USB_IF=${'$'}(wait_for_usb_net_if 16)
-                    MODE_TAG="USB-Host"
-                    if [ -z "${'$'}USB_IF" ]; then
-                        echo "DIRECT_NCM_FAIL:This phone is USB Host (OTG) — tap USB .1 on the OTHER phone first so its USB gadget enumerates, then tap USB .2 here"
-                        exit 0
+            if [ "${'$'}USB_ROLE" = "host" ]; then
+                # Host side: wait up to 4s for the peer device's USB NCM/RNDIS gadget to enumerate via cdc_ncm/rndis_host
+                USB_IF=${'$'}(wait_for_host_usb_net_if 16)
+                MODE_TAG="USB-Host"
+                if [ -z "${'$'}USB_IF" ]; then
+                    PEER_PROD=""
+                    for pr in /sys/bus/usb/devices/*/product; do
+                        if [ -r "${'$'}pr" ]; then
+                            PV=${'$'}(cat "${'$'}pr" 2>/dev/null | tr -d '\r\n')
+                            case "${'$'}PV" in
+                                *Host*|*Controller*|*xhci*|*Hub*|"") ;;
+                                *) PEER_PROD="${'$'}PV"; break ;;
+                            esac
+                        fi
+                    done
+                    if [ -n "${'$'}PEER_PROD" ]; then
+                        echo "DIRECT_NCM_FAIL:Host sees '${'$'}PEER_PROD' but no USB Ethernet driver bound yet — on Phone 1 tap Disable Direct USB then USB .1 again (re-binds gadget)"
+                    else
+                        echo "DIRECT_NCM_FAIL:This device is USB Host (OTG) — tap USB .1 on the OTHER phone first so its USB gadget enumerates, then tap USB .2 here"
                     fi
-                else
-                    # Stage 1: Android svc usb setFunctions ncm (preferred over setprop on Android 13-16 / OxygenOS / ColorOS)
+                    exit 0
+                fi
+            else
+                # Device (Gadget) side: NEVER trust dormant boot-time ncm0 — verify gadget is ACTUALLY bound to configs/b.1!
+                USB_IF=${'$'}(find_bound_gadget_if)
+
+                # Stage 1: Android svc usb setFunctions ncm (actually switches gadget & re-enumerates on Host!)
+                if [ -z "${'$'}USB_IF" ]; then
                     svc usb setFunctions ncm >/dev/null 2>&1 || true
-                    USB_IF=${'$'}(wait_for_usb_net_if 14)
+                    USB_IF=${'$'}(wait_for_bound_gadget_if 14)
+                fi
 
-                    # Stage 2: Direct Linux ConfigFS NCM symlink + UDC rebind
-                    if [ -z "${'$'}USB_IF" ]; then
-                        if bind_configfs_func ncm; then
-                            USB_IF=${'$'}(wait_for_usb_net_if 12)
-                        fi
+                # Stage 2: Direct Linux ConfigFS NCM symlink + UDC unbind/rebind
+                if [ -z "${'$'}USB_IF" ]; then
+                    if bind_configfs_func ncm; then
+                        USB_IF=${'$'}(wait_for_bound_gadget_if 12)
                     fi
+                fi
 
-                    # Stage 3: Direct RNDIS fallback (svc usb -> ConfigFS rndis / rndis_bam / ecm) — still zero Android Tethering/NAT
-                    if [ -z "${'$'}USB_IF" ]; then
-                        MODE_TAG="RNDIS"
-                        svc usb setFunctions rndis >/dev/null 2>&1 || true
-                        USB_IF=${'$'}(wait_for_usb_net_if 12)
-                    fi
-                    if [ -z "${'$'}USB_IF" ]; then
-                        for fn_prefix in rndis rndis_bam ecm; do
-                            if bind_configfs_func "${'$'}fn_prefix"; then
-                                USB_IF=${'$'}(wait_for_usb_net_if 10)
-                                if [ -n "${'$'}USB_IF" ]; then
-                                    MODE_TAG=${'$'}(echo "${'$'}fn_prefix" | tr 'a-z' 'A-Z')
-                                    break
-                                fi
+                # Stage 3: Direct RNDIS fallback (universally supported by Android Host rndis_host driver — still zero Android Tethering/NAT!)
+                if [ -z "${'$'}USB_IF" ]; then
+                    MODE_TAG="RNDIS"
+                    svc usb setFunctions rndis >/dev/null 2>&1 || true
+                    USB_IF=${'$'}(wait_for_bound_gadget_if 12)
+                fi
+                if [ -z "${'$'}USB_IF" ]; then
+                    for fn_prefix in rndis rndis_bam ecm; do
+                        if bind_configfs_func "${'$'}fn_prefix"; then
+                            USB_IF=${'$'}(wait_for_bound_gadget_if 10)
+                            if [ -n "${'$'}USB_IF" ]; then
+                                MODE_TAG=${'$'}(echo "${'$'}fn_prefix" | tr 'a-z' 'A-Z')
+                                break
                             fi
-                        done
-                    fi
-
-                    # Stage 4: Last-resort sys.usb.config fallback
-                    if [ -z "${'$'}USB_IF" ]; then
-                        setprop sys.usb.config ncm,adb >/dev/null 2>&1 || true
-                        USB_IF=${'$'}(wait_for_usb_net_if 8)
-                        if [ -n "${'$'}USB_IF" ]; then
-                            MODE_TAG="NCM"
-                        else
-                            setprop sys.usb.config rndis,adb >/dev/null 2>&1 || true
-                            USB_IF=${'$'}(wait_for_usb_net_if 8)
-                            MODE_TAG="RNDIS"
                         fi
+                    done
+                fi
+
+                # Stage 4: Last-resort sys.usb.config fallback
+                if [ -z "${'$'}USB_IF" ]; then
+                    setprop sys.usb.config ncm,adb >/dev/null 2>&1 || true
+                    USB_IF=${'$'}(wait_for_bound_gadget_if 8)
+                    if [ -n "${'$'}USB_IF" ]; then
+                        MODE_TAG="NCM"
+                    else
+                        setprop sys.usb.config rndis,adb >/dev/null 2>&1 || true
+                        USB_IF=${'$'}(wait_for_bound_gadget_if 8)
+                        MODE_TAG="RNDIS"
                     fi
                 fi
             fi
 
             if [ -z "${'$'}USB_IF" ]; then
-                CUR_CFG=${'$'}(getprop sys.usb.config 2>/dev/null || echo "none")
+                CUR_CFG=${'$'}(getprop sys.usb.state 2>/dev/null || getprop sys.usb.config 2>/dev/null || echo "none")
                 UDC_ST=${'$'}(cat /sys/class/udc/*/state 2>/dev/null | head -n 1 || echo "none")
                 FUNCS=${'$'}(ls /config/usb_gadget/g1/functions 2>/dev/null | grep -E 'ncm|rndis|ecm' | tr '\n' ',' | sed 's/,${'$'}//')
-                echo "DIRECT_NCM_FAIL:No USB net interface appeared (role=${'$'}USB_ROLE, udc=${'$'}UDC_ST, cfg=${'$'}CUR_CFG, funcs=${'$'}{FUNCS:-none}) — verify USB-C data cable is plugged into peer phone"
+                echo "DIRECT_NCM_FAIL:No active USB gadget bound (role=${'$'}USB_ROLE, udc=${'$'}UDC_ST, state=${'$'}CUR_CFG, funcs=${'$'}{FUNCS:-none}) — verify USB-C data cable is plugged into peer"
                 exit 0
             fi
 
@@ -803,17 +941,22 @@ class RootTurboManager(private val context: Context) {
                 ecm*) MODE_TAG="ECM" ;;
             esac
 
-            # Configure isolated private P2P subnet 192.168.77.0/30 + Jumbo Frames + deep TX queue
+            # Configure isolated private P2P subnet 192.168.77.0/30 + compatible MTU + deep TX queue
             ip link set "${'$'}USB_IF" up >/dev/null 2>&1 || ifconfig "${'$'}USB_IF" up >/dev/null 2>&1 || true
             ip link set dev "${'$'}USB_IF" txqueuelen 10000 >/dev/null 2>&1 || true
 
             NEG_MTU=1500
-            for try_mtu in 16384 9000 4096 1500; do
-                if ip link set dev "${'$'}USB_IF" mtu "${'$'}try_mtu" >/dev/null 2>&1; then
-                    NEG_MTU="${'$'}try_mtu"
-                    break
-                fi
-            done
+            if [ "${'$'}MODE_TAG" = "NCM" ] || [ "${'$'}MODE_TAG" = "USB-Host" ]; then
+                for try_mtu in 4096 1500; do
+                    if ip link set dev "${'$'}USB_IF" mtu "${'$'}try_mtu" >/dev/null 2>&1; then
+                        NEG_MTU="${'$'}try_mtu"
+                        break
+                    fi
+                done
+            else
+                ip link set dev "${'$'}USB_IF" mtu 1500 >/dev/null 2>&1 || true
+                NEG_MTU=1500
+            fi
 
             if command -v ethtool >/dev/null 2>&1; then
                 ethtool -K "${'$'}USB_IF" gso on gro on tso on tx on rx on >/dev/null 2>&1 || true

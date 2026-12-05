@@ -1,8 +1,12 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -52,6 +56,7 @@ import com.example.root.AppSsaidBackupOptions
 import com.example.root.AppSsaidBackupRecord
 import com.example.root.AppSsaidJobState
 import com.example.root.AppSsaidRestoreOptions
+import com.example.root.AutoLinkMode
 import com.example.root.CloneSizeBreakdown
 import com.example.root.CloneVerificationReport
 import com.example.root.DirectAppStreamEngine
@@ -59,7 +64,9 @@ import com.example.root.DirectAppStreamState
 import com.example.root.InstalledAppItem
 import com.example.root.InstalledAppSsaidInfo
 import com.example.root.LocalPulseFolderStatus
+import com.example.root.RemoteAppBackupEntry
 import com.example.root.RootAppSsaidBackupManager
+import com.example.root.RootAutoConnectState
 import com.example.root.RootCloneCheckpoint
 import com.example.root.RootCloneOptions
 import com.example.root.RootDirEntry
@@ -78,8 +85,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 class TransferViewModel(application: Application) : AndroidViewModel(application) {
@@ -268,8 +278,24 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     val appSsaidJobState: StateFlow<AppSsaidJobState> = appSsaidBackupManager.state
     val directAppStreamState: StateFlow<DirectAppStreamState> = directAppStreamEngine.state
 
+    private val _remotePeerBackups = MutableStateFlow<List<RemoteAppBackupEntry>>(emptyList())
+    val remotePeerBackups: StateFlow<List<RemoteAppBackupEntry>> = _remotePeerBackups.asStateFlow()
+
+    private val _isLoadingRemotePeerBackups = MutableStateFlow(false)
+    val isLoadingRemotePeerBackups: StateFlow<Boolean> = _isLoadingRemotePeerBackups.asStateFlow()
+
+    private val _remotePeerBackupsSourceIp = MutableStateFlow<String?>(null)
+    val remotePeerBackupsSourceIp: StateFlow<String?> = _remotePeerBackupsSourceIp.asStateFlow()
+
     val rootTurboTransferState: StateFlow<RootTurboTransferState> = rootTurboEngine.state
     val pendingRootCloneCheckpoint: StateFlow<RootCloneCheckpoint?> = rootTurboEngine.pendingCheckpoint
+
+    private val _rootAutoConnectState = MutableStateFlow(RootAutoConnectState())
+    val rootAutoConnectState: StateFlow<RootAutoConnectState> = _rootAutoConnectState.asStateFlow()
+
+    private val _usbPeerReachable = MutableStateFlow(false)
+    private val _selectedAutoPeerFingerprint = MutableStateFlow<String?>(null)
+    private val _isAutoConfiguringRoot = MutableStateFlow(false)
 
     private val discoveryManager = LanDiscoveryManager(
         context = appContext,
@@ -313,6 +339,12 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private var externalCopyJob: Job? = null
     private var storageScanJob: Job? = null
     private var syncPreviewJob: Job? = null
+    private var usbAutoRetryJob: Job? = null
+    private var usbDebounceJob: Job? = null
+    private val rootAutoSetupMutex = Mutex()
+    @Volatile private var userDisabledDirectUsbManually: Boolean = false
+    @Volatile private var userStoppedReceiverManually: Boolean = false
+    private var usbLinkBroadcastReceiver: BroadcastReceiver? = null
     private var lastBoundPort: Int = -1
     private var lastHttpsMode: Boolean? = null
     private var lastForegroundStatus: SessionStatus? = null
@@ -321,6 +353,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     init {
         TlsCertManager.init(appContext)
         usbAoaTransport.register()
+        registerUsbAutoConnectReceiver()
+        observeRootAutoConnectState()
 
         TransferForegroundService.onPauseRequested = {
             pauseActiveSend()
@@ -353,6 +387,10 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     emitMessage("Wi-Fi reconnected — auto-resuming transfer...")
                     resumeActiveSend()
                 }
+                // Refresh Root Auto-Connect when Wi-Fi changes if root is already active
+                if (_rootStatus.value.isRootGranted) {
+                    autoConnectRootEnvironment(userTriggered = false)
+                }
             }
         }
 
@@ -369,8 +407,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             lastHttpsMode = initial.httpsEnabled
             server.start(initial.port, initial.httpsEnabled)
             discoveryManager.start()
-            if (initial.useRootInNormalMode) {
-                refreshRootDiagnostics()
+            if (initial.useRootInNormalMode || initial.rootTurboEnabled) {
+                autoConnectRootEnvironment(userTriggered = false)
             }
 
             settingsStore.settingsFlow.collectLatest { updated ->
@@ -1352,12 +1390,405 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         usbAoaTransport.refreshHardwareProbe()
     }
 
+    private fun registerUsbAutoConnectReceiver() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                usbDebounceJob?.cancel()
+                usbDebounceJob = viewModelScope.launch {
+                    delay(650)
+                    refreshNetworkInterfaces()
+                    if (_rootStatus.value.isRootGranted) {
+                        val isDetach = action == Intent.ACTION_POWER_DISCONNECTED ||
+                            action == "android.hardware.usb.action.USB_DEVICE_DETACHED"
+                        if (isDetach) {
+                            userDisabledDirectUsbManually = false
+                        }
+                        autoConnectRootEnvironment(userTriggered = false)
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+            addAction("android.hardware.usb.action.USB_DEVICE_ATTACHED")
+            addAction("android.hardware.usb.action.USB_DEVICE_DETACHED")
+            addAction("android.hardware.usb.action.USB_STATE")
+        }
+        runCatching {
+            ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+            usbLinkBroadcastReceiver = receiver
+        }
+    }
+
+    private fun observeRootAutoConnectState() {
+        viewModelScope.launch {
+            combine(
+                _rootStatus,
+                discoveredDevices,
+                rootTurboEngine.state,
+                directAppStreamEngine.state,
+                _usbPeerReachable
+            ) { status, devices, cloneState, appStreamState, usbReachable ->
+                val isConfig = _isAutoConfiguringRoot.value
+                val preferredFp = _selectedAutoPeerFingerprint.value
+                buildAutoConnectState(
+                    status = status,
+                    devices = devices,
+                    cloneArmed = cloneState.isReceiverArmed,
+                    appStreamArmed = appStreamState.isReceiverArmed,
+                    usbPeerReachable = usbReachable,
+                    isConfiguring = isConfig,
+                    preferredFingerprint = preferredFp
+                )
+            }.collect { computed ->
+                _rootAutoConnectState.value = computed
+            }
+        }
+        viewModelScope.launch {
+            combine(_isAutoConfiguringRoot, _selectedAutoPeerFingerprint) { isConfig, preferredFp ->
+                isConfig to preferredFp
+            }.collect { (isConfig, preferredFp) ->
+                _rootAutoConnectState.value = buildAutoConnectState(
+                    status = _rootStatus.value,
+                    devices = discoveredDevices.value,
+                    cloneArmed = rootTurboEngine.state.value.isReceiverArmed,
+                    appStreamArmed = directAppStreamEngine.state.value.isReceiverArmed,
+                    usbPeerReachable = _usbPeerReachable.value,
+                    isConfiguring = isConfig,
+                    preferredFingerprint = preferredFp
+                )
+            }
+        }
+    }
+
+    private fun buildAutoConnectState(
+        status: RootEnvironmentStatus,
+        devices: List<DiscoveredDevice>,
+        cloneArmed: Boolean,
+        appStreamArmed: Boolean,
+        usbPeerReachable: Boolean,
+        isConfiguring: Boolean,
+        preferredFingerprint: String?
+    ): RootAutoConnectState {
+        if (status.checked && !status.isRootGranted) {
+            return RootAutoConnectState(
+                isConfiguring = isConfiguring,
+                mode = AutoLinkMode.NO_ROOT,
+                statusHeadline = "Root Access Needed",
+                statusDetail = "Grant root permission in Magisk, KernelSU, or APatch to enable automatic cloning",
+                kernelTurboReady = false,
+                receiversArmed = false
+            )
+        }
+
+        val usbIp = status.usbTetherIp
+        val wifiPrefix = status.wifiIp?.substringBeforeLast('.')
+        val usbPrefix = usbIp?.substringBeforeLast('.')
+        val directNcmPeerIp = when (usbIp) {
+            "192.168.77.1" -> "192.168.77.2"
+            "192.168.77.2" -> "192.168.77.1"
+            else -> null
+        }
+
+        val usbDiscoveredPeer = if (usbPrefix != null) {
+            devices.firstOrNull { it.ip.startsWith("$usbPrefix.") }
+        } else null
+        val wifiCandidates = devices.filter { dev ->
+            val isOnUsb = usbPrefix != null && dev.ip.startsWith("$usbPrefix.")
+            val isDirectNcm = dev.ip.startsWith("192.168.77.")
+            !isOnUsb && !isDirectNcm && (wifiPrefix == null || dev.ip.startsWith("$wifiPrefix.") || dev.ip.isNotBlank())
+        }
+        val selectedWifiPeer = if (preferredFingerprint != null) {
+            wifiCandidates.firstOrNull { it.fingerprint == preferredFingerprint } ?: wifiCandidates.firstOrNull()
+        } else {
+            wifiCandidates.firstOrNull()
+        }
+
+        val resolvedUsbPeerIp = usbDiscoveredPeer?.ip ?: directNcmPeerIp
+        val usbLinkReady = resolvedUsbPeerIp != null && (usbDiscoveredPeer != null || usbPeerReachable || status.usbLinkModeLabel?.contains("Link UP") == true)
+        val wifiLinkReady = selectedWifiPeer != null
+        val peerName = usbDiscoveredPeer?.alias
+            ?: selectedWifiPeer?.alias
+            ?: if (usbLinkReady) "USB Connected Device" else ""
+        val usbSpeedBadge = status.usbNegotiatedSpeedLabel?.substringBefore(" (")?.trim()
+
+        val receiversArmed = cloneArmed && appStreamArmed
+        val kernelReady = status.kernelTurboApplied
+
+        return when {
+            usbLinkReady && wifiLinkReady -> RootAutoConnectState(
+                isConfiguring = isConfiguring,
+                mode = AutoLinkMode.DUAL_PATH,
+                statusHeadline = "Connected • USB + Wi-Fi Dual-Path",
+                statusDetail = "$peerName • Fastest automatic 6-stream Dual-Path active",
+                primaryIp = resolvedUsbPeerIp!!,
+                secondaryIp = selectedWifiPeer!!.ip,
+                peerName = peerName,
+                recommendedStreams = 6,
+                usbReady = true,
+                usbPeerReachable = true,
+                wifiReady = true,
+                receiversArmed = receiversArmed,
+                kernelTurboReady = kernelReady,
+                usbSpeedBadge = usbSpeedBadge
+            )
+
+            usbLinkReady -> RootAutoConnectState(
+                isConfiguring = isConfiguring,
+                mode = AutoLinkMode.USB_DIRECT,
+                statusHeadline = "Connected • Direct USB Cable",
+                statusDetail = "$peerName • ${status.usbNegotiatedSpeedLabel ?: "Direct USB Link"} ready",
+                primaryIp = resolvedUsbPeerIp!!,
+                secondaryIp = "",
+                peerName = peerName,
+                recommendedStreams = 4,
+                usbReady = true,
+                usbPeerReachable = true,
+                wifiReady = false,
+                receiversArmed = receiversArmed,
+                kernelTurboReady = kernelReady,
+                usbSpeedBadge = usbSpeedBadge
+            )
+
+            wifiLinkReady -> RootAutoConnectState(
+                isConfiguring = isConfiguring,
+                mode = AutoLinkMode.WIFI_ONLY,
+                statusHeadline = "Connected • Wi-Fi",
+                statusDetail = if (status.usbCablePlugged) {
+                    "$peerName • Wi-Fi ready (configuring USB cable for Dual-Path...)"
+                } else {
+                    "$peerName • Ready to clone (plug a USB-C cable anytime for Dual-Path speed)"
+                },
+                primaryIp = selectedWifiPeer!!.ip,
+                secondaryIp = "",
+                peerName = peerName,
+                recommendedStreams = 4,
+                usbReady = false,
+                usbPeerReachable = false,
+                wifiReady = true,
+                receiversArmed = receiversArmed,
+                kernelTurboReady = kernelReady,
+                usbSpeedBadge = usbSpeedBadge
+            )
+
+            else -> RootAutoConnectState(
+                isConfiguring = isConfiguring,
+                mode = AutoLinkMode.SEARCHING,
+                statusHeadline = if (isConfiguring) "Setting up automatic connection..." else "Waiting for 2nd Phone...",
+                statusDetail = when {
+                    status.usbDirectNcmActive && status.usbCablePlugged ->
+                        "Direct USB is active on this phone — open LocalPulse on the 2nd phone to auto-pair"
+                    status.usbCablePlugged ->
+                        "USB cable detected — open LocalPulse on the 2nd phone to connect automatically"
+                    else ->
+                        "Open LocalPulse on both phones and connect the same Wi-Fi or a USB-C cable"
+                },
+                primaryIp = resolvedUsbPeerIp.orEmpty(),
+                secondaryIp = "",
+                peerName = "",
+                recommendedStreams = 4,
+                usbReady = status.usbDirectNcmActive,
+                usbPeerReachable = false,
+                wifiReady = false,
+                receiversArmed = receiversArmed,
+                kernelTurboReady = kernelReady,
+                usbSpeedBadge = usbSpeedBadge
+            )
+        }
+    }
+
+    fun selectAutoConnectPeer(device: DiscoveredDevice) {
+        _selectedAutoPeerFingerprint.value = device.fingerprint
+        emitMessage("Selected ${device.alias} for cloning")
+    }
+
+    /**
+     * Zero-Touch Auto-Setup for normal rooted users:
+     * 1) Verifies root access
+     * 2) Automatically applies Kernel Turbo (16 MB TCP window + 8 MB socket buffers)
+     * 3) Silently arms both Clone (53318) & App Backup (53320) receivers
+     * 4) Automatically negotiates Direct USB NCM/RNDIS (.1 on Device role, .2 on Host role with retry)
+     *    and restores MTP cleanly when the USB cable is unplugged
+     * 5) Pairs USB + Wi-Fi into automatic Dual-Path Multipath with zero IP typing
+     */
+    fun autoConnectRootEnvironment(userTriggered: Boolean = false) {
+        if (userTriggered) {
+            userDisabledDirectUsbManually = false
+            userStoppedReceiverManually = false
+        }
+        viewModelScope.launch {
+            if (!rootAutoSetupMutex.tryLock()) return@launch
+            try {
+                _isAutoConfiguringRoot.value = true
+                _isCheckingRoot.value = true
+                _localIps.value = NetworkUtils.getLocalIpv4Addresses()
+                usbAoaTransport.refreshHardwareProbe()
+
+                var status = rootTurboManager.inspectEnvironment()
+                _rootStatus.value = status
+                _usbCablePlugged.value = status.usbCablePlugged || rootTurboManager.detectAndroidUsbPlugged()
+
+                if (!status.isRootGranted) {
+                    if (userTriggered) {
+                        emitMessage("Root permission was not granted")
+                    }
+                    return@launch
+                }
+
+                // 1) Auto-apply Kernel Turbo & 8 MB socket buffers once
+                if (!status.kernelTurboApplied) {
+                    val (turboOk, _) = rootTurboManager.applyKernelTurbo()
+                    if (turboOk) {
+                        settingsStore.updateRootTurboEnabled(true)
+                        TlsCertManager.rootTurboEnabled = true
+                    }
+                } else if (!_settings.value.rootTurboEnabled) {
+                    settingsStore.updateRootTurboEnabled(true)
+                    TlsCertManager.rootTurboEnabled = true
+                }
+
+                // 2) Auto-arm both background receivers silently (no "I'm a Turbo Receiver" tap needed)
+                if (!userStoppedReceiverManually) {
+                    if (!rootTurboEngine.state.value.isReceiverArmed) {
+                        rootTurboEngine.startReceiver()
+                    }
+                    ensureDirectAppStreamReceiverArmed()
+                }
+
+                // 3) Refresh local LocalPulse restore folder status
+                _localPulseRestoreStatus.value = rootTurboManager.inspectLocalPulseRestoreFolder(
+                    previousSummary = _localPulseRestoreStatus.value.lastRestoreSummary
+                )
+
+                val transferBusy = rootTurboEngine.state.value.isRunning || directAppStreamEngine.state.value.isRunning
+
+                // 4) Zero-Touch USB-C Role Auto-Handshake
+                if (!transferBusy) {
+                    if (!status.usbCablePlugged && status.usbDirectNcmActive) {
+                        // Cable was unplugged — cleanly restore MTP mode
+                        usbAutoRetryJob?.cancel()
+                        rootTurboManager.disableDirectUsbNcmLink()
+                        _usbPeerReachable.value = false
+                        userDisabledDirectUsbManually = false
+                    } else if (status.usbCablePlugged && !userDisabledDirectUsbManually && !status.usbDirectNcmActive) {
+                        when (status.usbDataRole) {
+                            "device" -> {
+                                usbAutoRetryJob?.cancel()
+                                rootTurboManager.enableDirectUsbNcmLink(isPrimaryEndpoint = true)
+                            }
+                            "host" -> {
+                                val (ok, _) = rootTurboManager.enableDirectUsbNcmLink(isPrimaryEndpoint = false)
+                                if (!ok) {
+                                    scheduleHostUsbAutoRetry()
+                                }
+                            }
+                            else -> {
+                                // Unknown role (older kernel without Type-C sysfs): try Device .1 safely
+                                rootTurboManager.enableDirectUsbNcmLink(isPrimaryEndpoint = true)
+                            }
+                        }
+                    }
+                }
+
+                // 5) Re-inspect interfaces & probe peer over both Wi-Fi and Direct USB
+                _localIps.value = NetworkUtils.getLocalIpv4Addresses()
+                status = rootTurboManager.inspectEnvironment()
+                _rootStatus.value = status
+                _usbCablePlugged.value = status.usbCablePlugged || rootTurboManager.detectAndroidUsbPlugged()
+
+                discoveryManager.triggerImmediateScan()
+
+                val directPeerIp = when (status.usbTetherIp) {
+                    "192.168.77.1" -> "192.168.77.2"
+                    "192.168.77.2" -> "192.168.77.1"
+                    else -> null
+                }
+                if (directPeerIp != null) {
+                    connectManualPeer(directPeerIp, _settings.value.port) { _, _ -> }
+                    val reachable = rootTurboEngine.queryReceiverFreeSpaceBytes(directPeerIp) != null
+                    _usbPeerReachable.value = reachable
+                    if (!reachable && status.usbCablePlugged && !transferBusy) {
+                        // Peer may still be opening the app or binding its USB side — schedule a gentle probe
+                        scheduleUsbPeerProbe(directPeerIp)
+                    }
+                } else {
+                    _usbPeerReachable.value = false
+                }
+
+                if (userTriggered) {
+                    val mode = _rootAutoConnectState.value.mode
+                    val msg = when (mode) {
+                        AutoLinkMode.DUAL_PATH -> "Auto-connected: USB + Wi-Fi Dual-Path ready!"
+                        AutoLinkMode.USB_DIRECT -> "Auto-connected: Direct USB Cable ready!"
+                        AutoLinkMode.WIFI_ONLY -> "Auto-connected: Wi-Fi ready!"
+                        AutoLinkMode.SEARCHING -> "Ready — open LocalPulse on the 2nd phone to auto-pair"
+                        AutoLinkMode.NO_ROOT -> "Root permission needed"
+                    }
+                    emitMessage(msg)
+                }
+            } finally {
+                _isCheckingRoot.value = false
+                _isAutoConfiguringRoot.value = false
+                rootAutoSetupMutex.unlock()
+            }
+        }
+    }
+
+    private fun scheduleHostUsbAutoRetry() {
+        usbAutoRetryJob?.cancel()
+        usbAutoRetryJob = viewModelScope.launch {
+            repeat(4) {
+                delay(2500)
+                if (userDisabledDirectUsbManually || rootTurboEngine.state.value.isRunning) return@launch
+                val current = rootTurboManager.inspectEnvironment()
+                if (!current.usbCablePlugged) return@launch
+                if (current.usbDirectNcmActive) {
+                    _rootStatus.value = current
+                    return@launch
+                }
+                val (ok, _) = rootTurboManager.enableDirectUsbNcmLink(isPrimaryEndpoint = false)
+                if (ok) {
+                    _localIps.value = NetworkUtils.getLocalIpv4Addresses()
+                    val refreshed = rootTurboManager.inspectEnvironment()
+                    _rootStatus.value = refreshed
+                    discoveryManager.triggerImmediateScan()
+                    connectManualPeer("192.168.77.1", _settings.value.port) { _, _ -> }
+                    _usbPeerReachable.value = rootTurboEngine.queryReceiverFreeSpaceBytes("192.168.77.1") != null
+                    return@launch
+                }
+            }
+        }
+    }
+
+    private fun scheduleUsbPeerProbe(peerIp: String) {
+        usbAutoRetryJob?.cancel()
+        usbAutoRetryJob = viewModelScope.launch {
+            repeat(5) {
+                delay(2500)
+                if (rootTurboEngine.state.value.isRunning) return@launch
+                if (!_rootStatus.value.usbDirectNcmActive) return@launch
+                connectManualPeer(peerIp, _settings.value.port) { _, _ -> }
+                val reachable = rootTurboEngine.queryReceiverFreeSpaceBytes(peerIp) != null
+                if (reachable) {
+                    _usbPeerReachable.value = true
+                    discoveryManager.triggerImmediateScan()
+                    return@launch
+                }
+            }
+        }
+    }
+
     fun toggleDirectUsbNcm(enable: Boolean, isPrimaryEndpoint: Boolean = true) {
         viewModelScope.launch {
+            userDisabledDirectUsbManually = !enable
+            usbAutoRetryJob?.cancel()
             _isCheckingRoot.value = true
             val (ok, msg) = if (enable) {
                 rootTurboManager.enableDirectUsbNcmLink(isPrimaryEndpoint)
             } else {
+                _usbPeerReachable.value = false
                 rootTurboManager.disableDirectUsbNcmLink()
             }
             _localIps.value = NetworkUtils.getLocalIpv4Addresses()
@@ -1366,6 +1797,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 val peerIp = if (isPrimaryEndpoint) "192.168.77.2" else "192.168.77.1"
                 delay(350)
                 connectManualPeer(peerIp, _settings.value.port) { _, _ -> }
+                _usbPeerReachable.value = rootTurboEngine.queryReceiverFreeSpaceBytes(peerIp) != null
             }
             val status = rootTurboManager.inspectEnvironment()
             _rootStatus.value = status
@@ -1376,21 +1808,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun refreshRootDiagnostics() {
-        viewModelScope.launch {
-            _isCheckingRoot.value = true
-            _localIps.value = NetworkUtils.getLocalIpv4Addresses()
-            usbAoaTransport.refreshHardwareProbe()
-            val status = rootTurboManager.inspectEnvironment()
-            _rootStatus.value = status
-            _usbCablePlugged.value = status.usbCablePlugged || rootTurboManager.detectAndroidUsbPlugged()
-            if (status.isRootGranted) {
-                _localPulseRestoreStatus.value = rootTurboManager.inspectLocalPulseRestoreFolder(
-                    previousSummary = _localPulseRestoreStatus.value.lastRestoreSummary
-                )
-                ensureDirectAppStreamReceiverArmed()
-            }
-            _isCheckingRoot.value = false
-        }
+        autoConnectRootEnvironment(userTriggered = false)
     }
 
     fun toggleUsbTethering(enable: Boolean) {
@@ -1523,9 +1941,11 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     fun toggleRootReceiver() {
         if (rootTurboEngine.state.value.isReceiverArmed) {
+            userStoppedReceiverManually = true
             rootTurboEngine.stopReceiver()
             emitMessage("Root Turbo receiver stopped")
         } else {
+            userStoppedReceiverManually = false
             rootTurboEngine.startReceiver()
             emitMessage("Root Turbo receiver armed on TCP port ${RootTurboStreamEngine.ROOT_TURBO_PORT}")
         }
@@ -1561,7 +1981,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     fun startRootCloneSend(targetIp: String, options: RootCloneOptions) {
         val cleanIp = targetIp.trim()
         if (cleanIp.isEmpty()) {
-            emitMessage("Enter the target tablet IP (USB 3.2 or Wi-Fi 6)")
+            emitMessage("No 2nd phone detected yet — open LocalPulse on both phones and connect Wi-Fi or a USB-C cable")
             return
         }
         if (!options.hasAnythingSelected) {
@@ -1624,7 +2044,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     fun ensureDirectAppStreamReceiverArmed() {
         if (!directAppStreamState.value.isReceiverArmed) {
-            directAppStreamEngine.startReceiver { receivedPackages, autoRestore, senderAlias ->
+            directAppStreamEngine.startReceiver { receivedPackages, autoRestore, deleteAfterRestore, senderAlias ->
                 viewModelScope.launch {
                     val freshBackups = appSsaidBackupManager.listAvailableBackups()
                     _ssaidBackups.value = freshBackups
@@ -1646,7 +2066,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                                     restoreUserData = true,
                                     restoreExternalDataAndObb = true,
                                     restoreSsaid = true
-                                )
+                                ),
+                                deleteLocalCopyAfterRestore = deleteAfterRestore
                             )
                         }
                     }
@@ -1690,9 +2111,96 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun fetchRemoteAppBackupsFromPeer(peerIp: String) {
+        val cleanIp = peerIp.trim()
+        if (cleanIp.isEmpty()) {
+            emitMessage("Enter your 2nd phone's IP or select a peer first")
+            return
+        }
+        viewModelScope.launch {
+            _isLoadingRemotePeerBackups.value = true
+            val result = directAppStreamEngine.fetchRemoteBackups(cleanIp)
+            _isLoadingRemotePeerBackups.value = false
+            result.onSuccess { list ->
+                _remotePeerBackups.value = list
+                _remotePeerBackupsSourceIp.value = cleanIp
+                if (list.isEmpty()) {
+                    emitMessage("Connected to $cleanIp — no app backups found in its /LocalPulse/AppBackups folder")
+                } else {
+                    emitMessage("Loaded ${list.size} app backup(s) from $cleanIp")
+                }
+            }.onFailure { err ->
+                emitMessage("Could not load backups from $cleanIp: ${err.message ?: "ensure LocalPulse is open with Root on 2nd phone"}")
+            }
+        }
+    }
+
+    fun pullAndRestoreRemoteAppBackups(
+        peerIp: String,
+        peerLabel: String,
+        selectedEntries: List<RemoteAppBackupEntry>,
+        restoreOptions: AppSsaidRestoreOptions,
+        deleteLocalCopyAfterRestore: Boolean
+    ) {
+        val cleanIp = peerIp.trim()
+        if (cleanIp.isEmpty() || selectedEntries.isEmpty()) return
+        val pkgNames = selectedEntries.map { it.packageName }
+        val expectedBytes = selectedEntries.sumOf { it.totalBytes.coerceAtLeast(0L) }
+        directAppStreamEngine.startPullBackupsFromPeer(
+            peerIp = cleanIp,
+            peerLabel = peerLabel.ifBlank { cleanIp },
+            localAlias = _settings.value.alias,
+            packageNames = pkgNames,
+            expectedTotalBytes = expectedBytes,
+            onPulledReady = { receivedPkgs ->
+                viewModelScope.launch {
+                    val freshBackups = appSsaidBackupManager.listAvailableBackups()
+                    _ssaidBackups.value = freshBackups
+                    val pkgSet = receivedPkgs.toSet()
+                    val toRestore = freshBackups.filter { pkgSet.contains(it.packageName) }
+                    if (toRestore.isNotEmpty()) {
+                        startAppSsaidRestore(
+                            backups = toRestore,
+                            options = restoreOptions,
+                            deleteLocalCopyAfterRestore = deleteLocalCopyAfterRestore
+                        )
+                    }
+                }
+            },
+            onFinished = { ok, summary ->
+                if (!ok) emitMessage(summary)
+            }
+        )
+    }
+
+    fun pushSavedBackupsAndRestoreOnPeer(
+        targetIp: String,
+        peerLabel: String,
+        backups: List<AppSsaidBackupRecord>,
+        autoRestoreOnReceiver: Boolean,
+        deleteAfterRestoreOnReceiver: Boolean
+    ) {
+        val cleanIp = targetIp.trim()
+        if (cleanIp.isEmpty()) {
+            emitMessage("Enter Main Phone's IP or select a peer first")
+            return
+        }
+        if (backups.isEmpty()) return
+        directAppStreamEngine.startPushSavedBackupsToPeer(
+            targetIp = cleanIp,
+            peerLabel = peerLabel.ifBlank { cleanIp },
+            senderAlias = _settings.value.alias,
+            backups = backups,
+            autoRestoreOnReceiver = autoRestoreOnReceiver,
+            deleteAfterRestoreOnReceiver = deleteAfterRestoreOnReceiver
+        ) { _, summary ->
+            emitMessage(summary)
+        }
+    }
+
     fun cancelDirectAppStream() {
         directAppStreamEngine.cancelActiveStream()
-        emitMessage("Zero-Temp direct app stream cancelled")
+        emitMessage("Direct app stream cancelled")
     }
 
     fun startAppSsaidBackup(
@@ -1807,12 +2315,22 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     fun startAppSsaidRestore(
         backups: List<AppSsaidBackupRecord>,
-        options: AppSsaidRestoreOptions
+        options: AppSsaidRestoreOptions,
+        deleteLocalCopyAfterRestore: Boolean = false
     ) {
         if (backups.isEmpty()) return
-        appSsaidBackupManager.startRestore(backups, options) { _, summary ->
-            emitMessage(summary)
-            loadSsaidInstalledApps()
+        appSsaidBackupManager.startRestore(backups, options) { ok, summary ->
+            if (ok && deleteLocalCopyAfterRestore) {
+                viewModelScope.launch {
+                    backups.forEach { runCatching { appSsaidBackupManager.deleteBackup(it.packageName) } }
+                    loadSsaidBackups()
+                    loadSsaidInstalledApps()
+                    emitMessage("$summary (cleaned up temp backup on this phone)")
+                }
+            } else {
+                emitMessage(summary)
+                loadSsaidInstalledApps()
+            }
         }
     }
 
@@ -1911,6 +2429,10 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
+        usbAutoRetryJob?.cancel()
+        usbDebounceJob?.cancel()
+        usbLinkBroadcastReceiver?.let { r -> runCatching { appContext.unregisterReceiver(r) } }
+        usbLinkBroadcastReceiver = null
         benchmarkJob?.cancel()
         remoteBrowseClient.cancelActivePull()
         remotePullJob?.cancel()

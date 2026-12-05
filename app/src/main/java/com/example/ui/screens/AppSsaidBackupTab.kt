@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PhoneAndroid
@@ -91,7 +92,9 @@ import com.example.root.AppSsaidRestoreOptions
 import com.example.root.DirectAppStreamEngine
 import com.example.root.DirectAppStreamState
 import com.example.root.InstalledAppSsaidInfo
+import com.example.root.RemoteAppBackupEntry
 import com.example.root.RootAppSsaidBackupManager
+import com.example.root.RootAutoConnectState
 import com.example.ui.theme.MonoHeaderStyle
 import com.example.ui.theme.MonoMetricStyle
 import java.text.SimpleDateFormat
@@ -108,13 +111,20 @@ fun AppSsaidBackupTabSection(
     isLoadingBackups: Boolean,
     jobState: AppSsaidJobState,
     directStreamState: DirectAppStreamState = DirectAppStreamState(),
+    remotePeerBackups: List<RemoteAppBackupEntry> = emptyList(),
+    isLoadingRemotePeerBackups: Boolean = false,
+    remotePeerBackupsSourceIp: String? = null,
     localUsbIp: String? = null,
+    autoConnectState: RootAutoConnectState = RootAutoConnectState(),
     discoveredDevices: List<DiscoveredDevice> = emptyList(),
     onRefreshApps: () -> Unit,
     onRefreshBackups: () -> Unit,
     onStartBackup: (List<InstalledAppSsaidInfo>, AppSsaidBackupOptions) -> Unit,
     onStartBackupAndSend: (List<InstalledAppSsaidInfo>, AppSsaidBackupOptions, DiscoveredDevice?) -> Unit = { apps, opts, _ -> onStartBackup(apps, opts) },
     onStartZeroTempDirectStream: (String, String, List<InstalledAppSsaidInfo>, AppSsaidBackupOptions, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onFetchRemotePeerBackups: (String) -> Unit = {},
+    onPullAndRestoreRemoteBackups: (String, String, List<RemoteAppBackupEntry>, AppSsaidRestoreOptions, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onPushSavedBackupsAndRestoreOnPeer: (String, String, List<AppSsaidBackupRecord>, Boolean, Boolean) -> Unit = { _, _, _, _, _ -> },
     onCancelDirectStream: () -> Unit = {},
     onToggleDirectStreamReceiver: () -> Unit = {},
     onSendBackupsToDevice: (List<AppSsaidBackupRecord>, DiscoveredDevice?) -> Unit = { _, _ -> },
@@ -128,16 +138,25 @@ fun AppSsaidBackupTabSection(
     var modeTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Backup, 1 = Restore
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var targetPeerIp by rememberSaveable { mutableStateOf("") }
+    var userEditedPeerIp by rememberSaveable { mutableStateOf(false) }
     var autoRestoreOnReceiver by rememberSaveable { mutableStateOf(false) }
+    var deleteLocalCopyAfterPullRestore by rememberSaveable { mutableStateOf(true) }
+    var deleteOnPeerAfterPushRestore by rememberSaveable { mutableStateOf(true) }
+    var selectedRemotePullPkgs by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    LaunchedEffect(discoveredDevices, localUsbIp) {
-        if (targetPeerIp.isBlank()) {
+    LaunchedEffect(autoConnectState.primaryIp, discoveredDevices, localUsbIp, userEditedPeerIp) {
+        if (!userEditedPeerIp || targetPeerIp.isBlank()) {
             val directNcmPeer = when (localUsbIp) {
                 "192.168.77.1" -> "192.168.77.2"
                 "192.168.77.2" -> "192.168.77.1"
                 else -> null
             }
-            targetPeerIp = directNcmPeer ?: discoveredDevices.firstOrNull()?.ip.orEmpty()
+            val bestIp = autoConnectState.primaryIp.ifBlank {
+                directNcmPeer ?: discoveredDevices.firstOrNull()?.ip.orEmpty()
+            }
+            if (bestIp.isNotBlank()) {
+                targetPeerIp = bestIp
+            }
         }
     }
 
@@ -744,7 +763,10 @@ fun AppSsaidBackupTabSection(
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = targetPeerIp,
-                            onValueChange = { targetPeerIp = it },
+                            onValueChange = {
+                                userEditedPeerIp = it.isNotBlank()
+                                targetPeerIp = it
+                            },
                             label = { Text("2nd Phone IP (USB 3.2 NCM or Wi-Fi 6)") },
                             placeholder = { Text("e.g., 192.168.77.2 or 192.168.1.45") },
                             singleLine = true,
@@ -763,7 +785,10 @@ fun AppSsaidBackupTabSection(
                                     val isChosen = targetPeerIp.trim() == device.ip
                                     FilterChip(
                                         selected = isChosen,
-                                        onClick = { targetPeerIp = device.ip },
+                                        onClick = {
+                                            userEditedPeerIp = true
+                                            targetPeerIp = device.ip
+                                        },
                                         leadingIcon = {
                                             Icon(Icons.Rounded.PhoneAndroid, contentDescription = null, modifier = Modifier.size(16.dp))
                                         },
@@ -1039,6 +1064,287 @@ fun AppSsaidBackupTabSection(
             }
             val dateFormatter = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
 
+            val currentRestoreOptions = AppSsaidRestoreOptions(
+                restoreApk = rsRestoreApk,
+                restoreUserData = rsRestoreUserData,
+                restoreExternalDataAndObb = rsRestoreExtObb,
+                restoreSsaid = rsRestoreSsaid
+            )
+            val cleanRestorePeerIp = targetPeerIp.trim()
+            val restorePeerDisplayName = selectedTargetDevice?.takeIf { it.ip == cleanRestorePeerIp }?.alias
+                ?: cleanRestorePeerIp.ifBlank { "Peer Phone" }
+            val filteredRemoteBackups = remember(remotePeerBackups, searchQuery) {
+                val q = searchQuery.trim().lowercase(Locale.US)
+                if (q.isEmpty()) remotePeerBackups
+                else remotePeerBackups.filter {
+                    it.label.lowercase(Locale.US).contains(q) ||
+                        it.packageName.lowercase(Locale.US).contains(q) ||
+                        it.ssaid.orEmpty().lowercase(Locale.US).contains(q)
+                }
+            }
+            val chosenRemoteBackups = remember(remotePeerBackups, selectedRemotePullPkgs) {
+                remotePeerBackups.filter { selectedRemotePullPkgs.contains(it.packageName) }
+            }
+            val isRestoreBusy = jobState.isRunning || directStreamState.isRunning
+
+            // --- OPTION 1: PULL & RESTORE DIRECTLY FROM 2ND PHONE (Run on Main Phone) ---
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Pull & Restore Directly from 2nd Phone",
+                            style = MonoHeaderStyle,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Text(
+                        text = "Browse backups stored on your 2nd phone over Port 53320 and pull + restore APKs, /data/data, Android folder & exact SSAID straight onto this phone.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    OutlinedTextField(
+                        value = targetPeerIp,
+                        onValueChange = {
+                            userEditedPeerIp = it.isNotBlank()
+                            targetPeerIp = it
+                        },
+                        label = { Text("Peer Phone IP (USB Direct or Wi-Fi 6)") },
+                        placeholder = { Text("e.g., 192.168.77.2 or 192.168.1.45") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("restore_peer_ip_input")
+                    )
+
+                    if (discoveredDevices.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            discoveredDevices.forEach { device ->
+                                FilterChip(
+                                    selected = cleanRestorePeerIp == device.ip,
+                                    onClick = {
+                                        userEditedPeerIp = true
+                                        targetPeerIp = device.ip
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.PhoneAndroid, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    },
+                                    label = { Text("${device.alias} (${device.ip})") }
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = "Clean Up Received Archive After Restore",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Removes the temporary copy on Main Phone once restored (permanent backup stays on 2nd Phone)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = deleteLocalCopyAfterPullRestore,
+                            onCheckedChange = { deleteLocalCopyAfterPullRestore = it },
+                            modifier = Modifier.testTag("pull_delete_after_restore_switch")
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = { onFetchRemotePeerBackups(cleanRestorePeerIp) },
+                        enabled = rootGranted && !isLoadingRemotePeerBackups && !isRestoreBusy && cleanRestorePeerIp.isNotEmpty(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("load_remote_app_backups_button")
+                    ) {
+                        if (isLoadingRemotePeerBackups) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Loading Backups from $restorePeerDisplayName...")
+                        } else {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                if (remotePeerBackupsSourceIp == cleanRestorePeerIp && remotePeerBackups.isNotEmpty()) {
+                                    "Refresh Backups on $restorePeerDisplayName (${remotePeerBackups.size})"
+                                } else {
+                                    "Load Backups from $restorePeerDisplayName"
+                                }
+                            )
+                        }
+                    }
+
+                    if (filteredRemoteBackups.isNotEmpty()) {
+                        HorizontalDivider()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val chosenRemoteBytes = chosenRemoteBackups.sumOf { it.totalBytes }
+                            Text(
+                                text = "${chosenRemoteBackups.size}/${filteredRemoteBackups.size} selected • ${NetworkUtils.formatBytes(chosenRemoteBytes)}",
+                                style = MonoMetricStyle,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(
+                                    onClick = { selectedRemotePullPkgs = filteredRemoteBackups.map { it.packageName }.toSet() }
+                                ) { Text("All") }
+                                if (selectedRemotePullPkgs.isNotEmpty()) {
+                                    TextButton(onClick = { selectedRemotePullPkgs = emptySet() }) { Text("Clear") }
+                                }
+                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                onPullAndRestoreRemoteBackups(
+                                    cleanRestorePeerIp,
+                                    restorePeerDisplayName,
+                                    chosenRemoteBackups,
+                                    currentRestoreOptions,
+                                    deleteLocalCopyAfterPullRestore
+                                )
+                            },
+                            enabled = rootGranted && !isRestoreBusy && chosenRemoteBackups.isNotEmpty() &&
+                                (rsRestoreApk || rsRestoreUserData || rsRestoreExtObb || rsRestoreSsaid),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 50.dp)
+                                .testTag("pull_and_restore_remote_apps_button")
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                if (chosenRemoteBackups.isEmpty()) "Select Remote Backups to Pull & Restore"
+                                else "Pull & Restore ${chosenRemoteBackups.size} App(s) Directly (Data + SSAID)"
+                            )
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            filteredRemoteBackups.forEach { rb ->
+                                val isSelected = selectedRemotePullPkgs.contains(rb.packageName)
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable {
+                                            selectedRemotePullPkgs = if (isSelected) {
+                                                selectedRemotePullPkgs - rb.packageName
+                                            } else {
+                                                selectedRemotePullPkgs + rb.packageName
+                                            }
+                                        },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (isSelected) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isSelected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                                    )
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "${rb.label} (v${rb.versionName})",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = rb.packageName,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            val parts = buildList {
+                                                if (rb.hasApk) add("APK${if (rb.apkCount > 1) "×${rb.apkCount}" else ""}")
+                                                if (rb.hasUserData) add("Data")
+                                                if (rb.hasDeData) add("DE")
+                                                if (rb.hasExternalData) add("Android/data")
+                                                if (rb.hasObb) add("OBB")
+                                                if (rb.hasExternalMedia) add("Media")
+                                            }.joinToString(" • ")
+                                            val dateText = if (rb.backedUpAtMs > 0L) {
+                                                " • ${dateFormatter.format(Date(rb.backedUpAtMs))}"
+                                            } else ""
+                                            Text(
+                                                text = "${NetworkUtils.formatBytes(rb.totalBytes)} • $parts$dateText",
+                                                style = MonoMetricStyle,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = if (!rb.ssaid.isNullOrBlank()) "Saved SSAID: ${rb.ssaid}" else "Saved SSAID: None",
+                                                style = MonoMetricStyle,
+                                                color = MaterialTheme.colorScheme.tertiary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Checkbox(
+                                            checked = isSelected,
+                                            onCheckedChange = { checked ->
+                                                selectedRemotePullPkgs = if (checked) {
+                                                    selectedRemotePullPkgs + rb.packageName
+                                                } else {
+                                                    selectedRemotePullPkgs - rb.packageName
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(20.dp),
@@ -1050,7 +1356,7 @@ fun AppSsaidBackupTabSection(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "What to Restore",
+                        text = "What to Restore (Local & Pulled Apps)",
                         style = MonoHeaderStyle,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -1088,7 +1394,7 @@ fun AppSsaidBackupTabSection(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "${chosenBackups.size} backup(s) selected",
+                            text = "${chosenBackups.size} local backup(s) selected",
                             style = MonoMetricStyle,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -1112,17 +1418,9 @@ fun AppSsaidBackupTabSection(
 
                     Button(
                         onClick = {
-                            onStartRestore(
-                                chosenBackups,
-                                AppSsaidRestoreOptions(
-                                    restoreApk = rsRestoreApk,
-                                    restoreUserData = rsRestoreUserData,
-                                    restoreExternalDataAndObb = rsRestoreExtObb,
-                                    restoreSsaid = rsRestoreSsaid
-                                )
-                            )
+                            onStartRestore(chosenBackups, currentRestoreOptions)
                         },
-                        enabled = rootGranted && !jobState.isRunning && chosenBackups.isNotEmpty() &&
+                        enabled = rootGranted && !isRestoreBusy && chosenBackups.isNotEmpty() &&
                             (rsRestoreApk || rsRestoreUserData || rsRestoreExtObb || rsRestoreSsaid),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1131,32 +1429,90 @@ fun AppSsaidBackupTabSection(
                         Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            if (chosenBackups.isEmpty()) "Select Backups to Restore"
-                            else "Restore ${chosenBackups.size} App(s) with Same SSAID"
+                            if (chosenBackups.isEmpty()) "Select Local Backups to Restore Here"
+                            else "Restore ${chosenBackups.size} App(s) on This Phone (Same SSAID)"
                         )
                     }
 
+                    // --- OPTION 2: PUSH SAVED BACKUPS & AUTO-RESTORE ON MAIN PHONE (Run on 2nd Phone) ---
                     if (backups.isNotEmpty()) {
-                        FilledTonalButton(
-                            onClick = {
-                                if (chosenBackups.isNotEmpty() || selectedTargetDevice != null) {
-                                    onSendBackupsToDevice(chosenBackups, selectedTargetDevice)
-                                } else {
-                                    onQueueBackupsToSend()
-                                }
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .testTag("queue_ssaid_backups_to_send_button")
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.25f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(8.dp))
-                            val targetName = selectedTargetDevice?.alias ?: "2nd Phone"
-                            Text(
-                                if (chosenBackups.isNotEmpty()) "Send ${chosenBackups.size} Selected Backup(s) to $targetName"
-                                else "Send All App Backups to $targetName"
-                            )
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Push & Auto-Restore Directly to Main Phone (Port 53320)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "Delete temp archive on Main Phone after restore",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                    )
+                                    Switch(
+                                        checked = deleteOnPeerAfterPushRestore,
+                                        onCheckedChange = { deleteOnPeerAfterPushRestore = it },
+                                        modifier = Modifier.testTag("push_delete_after_restore_switch")
+                                    )
+                                }
+                                FilledTonalButton(
+                                    onClick = {
+                                        val listToPush = if (chosenBackups.isNotEmpty()) chosenBackups else backups
+                                        onPushSavedBackupsAndRestoreOnPeer(
+                                            cleanRestorePeerIp,
+                                            restorePeerDisplayName,
+                                            listToPush,
+                                            true,
+                                            deleteOnPeerAfterPushRestore
+                                        )
+                                    },
+                                    enabled = rootGranted && !isRestoreBusy && cleanRestorePeerIp.isNotEmpty(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("push_and_auto_restore_peer_button")
+                                ) {
+                                    Icon(Icons.Rounded.RocketLaunch, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    val countLabel = if (chosenBackups.isNotEmpty()) "${chosenBackups.size} Selected" else "All ${backups.size}"
+                                    Text("Push & Auto-Restore $countLabel → $restorePeerDisplayName")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        if (chosenBackups.isNotEmpty() || selectedTargetDevice != null) {
+                                            onSendBackupsToDevice(chosenBackups, selectedTargetDevice)
+                                        } else {
+                                            onQueueBackupsToSend()
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 44.dp)
+                                        .testTag("queue_ssaid_backups_to_send_button")
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    val targetName = selectedTargetDevice?.alias ?: "2nd Phone"
+                                    Text(
+                                        if (chosenBackups.isNotEmpty()) "Copy ${chosenBackups.size} Backup Folder(s) Only → $targetName"
+                                        else "Copy All Backup Folders Only → $targetName"
+                                    )
+                                }
+                            }
                         }
                     }
 

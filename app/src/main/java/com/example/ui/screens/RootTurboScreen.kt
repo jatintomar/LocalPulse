@@ -1,7 +1,13 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -93,12 +99,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.ui.graphics.Brush
 import com.example.model.DiscoveredDevice
 import com.example.network.NetworkUtils
 import com.example.root.AppSsaidBackupOptions
 import com.example.root.AppSsaidBackupRecord
 import com.example.root.AppSsaidJobState
 import com.example.root.AppSsaidRestoreOptions
+import com.example.root.AutoLinkMode
 import com.example.root.CleanableStorageItem
 import com.example.root.CleanupCategory
 import com.example.root.CloneSizeBreakdown
@@ -107,6 +116,8 @@ import com.example.root.DirectAppStreamState
 import com.example.root.InstalledAppItem
 import com.example.root.InstalledAppSsaidInfo
 import com.example.root.LocalPulseFolderStatus
+import com.example.root.RemoteAppBackupEntry
+import com.example.root.RootAutoConnectState
 import com.example.root.RootCloneCheckpoint
 import com.example.root.RootCloneOptions
 import com.example.root.RootClonePhase
@@ -156,6 +167,9 @@ fun RootTurboScreen(
     onResumeCheckpoint: (RootCloneCheckpoint) -> Unit = {},
     onDiscardCheckpoint: () -> Unit = {},
     onRefreshDiagnostics: () -> Unit,
+    autoConnectState: RootAutoConnectState = RootAutoConnectState(),
+    onAutoConnect: () -> Unit = onRefreshDiagnostics,
+    onSelectAutoPeer: (DiscoveredDevice) -> Unit = {},
     onApplyKernelTurbo: () -> Unit,
     onToggleUsbTethering: (Boolean) -> Unit = {},
     onToggleDirectUsbNcm: (Boolean, Boolean) -> Unit = { _, _ -> },
@@ -169,11 +183,17 @@ fun RootTurboScreen(
     isLoadingSsaidBackups: Boolean = false,
     appSsaidJobState: AppSsaidJobState = AppSsaidJobState(),
     directAppStreamState: DirectAppStreamState = DirectAppStreamState(),
+    remotePeerBackups: List<RemoteAppBackupEntry> = emptyList(),
+    isLoadingRemotePeerBackups: Boolean = false,
+    remotePeerBackupsSourceIp: String? = null,
     onRefreshSsaidApps: () -> Unit = {},
     onRefreshSsaidBackups: () -> Unit = {},
     onStartAppSsaidBackup: (List<InstalledAppSsaidInfo>, AppSsaidBackupOptions) -> Unit = { _, _ -> },
     onStartAppSsaidBackupAndSend: (List<InstalledAppSsaidInfo>, AppSsaidBackupOptions, DiscoveredDevice?) -> Unit = { _, _, _ -> },
     onStartZeroTempDirectAppStream: (String, String, List<InstalledAppSsaidInfo>, AppSsaidBackupOptions, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onFetchRemotePeerBackups: (String) -> Unit = {},
+    onPullAndRestoreRemoteBackups: (String, String, List<RemoteAppBackupEntry>, AppSsaidRestoreOptions, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onPushSavedBackupsAndRestoreOnPeer: (String, String, List<AppSsaidBackupRecord>, Boolean, Boolean) -> Unit = { _, _, _, _, _ -> },
     onCancelDirectAppStream: () -> Unit = {},
     onToggleDirectAppStreamReceiver: () -> Unit = {},
     onSendSsaidBackupsToDevice: (List<AppSsaidBackupRecord>, DiscoveredDevice?) -> Unit = { _, _ -> },
@@ -195,12 +215,14 @@ fun RootTurboScreen(
     var activeTab by rememberSaveable { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
     var targetIp by rememberSaveable { mutableStateOf("") }
     var secondaryTargetIp by rememberSaveable { mutableStateOf("") }
+    var manualConnectionOverride by rememberSaveable { mutableStateOf(false) }
+    var showAdvancedSettings by rememberSaveable { mutableStateOf(false) }
     var includeInternalStorage by rememberSaveable { mutableStateOf(true) }
     var includeAndroidData by rememberSaveable { mutableStateOf(false) }
     var includeWhatsApp by rememberSaveable { mutableStateOf(true) }
     var skipExistingFiles by rememberSaveable { mutableStateOf(true) }
     var compressAppData by rememberSaveable { mutableStateOf(true) }
-    var parallelStreams by rememberSaveable { mutableIntStateOf(2) }
+    var parallelStreams by rememberSaveable { mutableIntStateOf(4) }
     var selectedClonePaths by rememberSaveable { mutableStateOf(listOf<String>()) }
     var showClonePathBrowser by remember { mutableStateOf(false) }
     var showStorageCleanupDialog by remember { mutableStateOf(false) }
@@ -211,41 +233,24 @@ fun RootTurboScreen(
         }
     }
 
-    // Auto-prefer Direct USB 3.2 NCM or USB peer IP as primary and Wi-Fi LAN IP as secondary (Dual-Path Multipath)
-    LaunchedEffect(discoveredDevices, rootStatus.usbTetherIp, rootStatus.usbDirectNcmActive, rootStatus.wifiIp) {
-        val usbIp = rootStatus.usbTetherIp
-        val wifiPrefix = rootStatus.wifiIp?.substringBeforeLast('.')
-        val directNcmPeerIp = when (usbIp) {
-            "192.168.77.1" -> "192.168.77.2"
-            "192.168.77.2" -> "192.168.77.1"
-            else -> null
-        }
-
-        if (directNcmPeerIp != null && targetIp.isBlank()) {
-            targetIp = directNcmPeerIp
-        }
-
-        if (discoveredDevices.isNotEmpty()) {
-            val usbPrefix = usbIp?.substringBeforeLast('.')
-            val usbPeer = if (usbPrefix != null) {
-                discoveredDevices.firstOrNull { it.ip.startsWith("$usbPrefix.") }
-            } else null
-            val wifiPeer = if (wifiPrefix != null) {
-                discoveredDevices.firstOrNull {
-                    it.ip.startsWith("$wifiPrefix.") && it.ip != usbPeer?.ip && it.ip != directNcmPeerIp
-                }
-            } else null
-
-            if (targetIp.isBlank()) {
-                targetIp = (usbPeer ?: discoveredDevices.first()).ip
-            }
-            val primaryIsUsb = (usbPeer != null && targetIp == usbPeer.ip) || (directNcmPeerIp != null && targetIp == directNcmPeerIp)
-            if (primaryIsUsb && wifiPeer != null && secondaryTargetIp.isBlank()) {
-                secondaryTargetIp = wifiPeer.ip
-                if (parallelStreams < 4) parallelStreams = 6 // 4 streams over USB + 2 streams over Wi-Fi
-            }
+    // Automatically keep connection targets and stream count synced to the fastest auto-detected link
+    // (USB + Wi-Fi Dual-Path > Direct USB > Wi-Fi) unless the user manually edited IPs in Advanced Settings
+    LaunchedEffect(
+        autoConnectState.primaryIp,
+        autoConnectState.secondaryIp,
+        autoConnectState.recommendedStreams,
+        manualConnectionOverride
+    ) {
+        if (!manualConnectionOverride) {
+            targetIp = autoConnectState.primaryIp
+            secondaryTargetIp = autoConnectState.secondaryIp
+            parallelStreams = autoConnectState.recommendedStreams
         }
     }
+
+    val effectiveTargetIp = if (manualConnectionOverride) targetIp else autoConnectState.primaryIp
+    val effectiveSecondaryIp = if (manualConnectionOverride) secondaryTargetIp else autoConnectState.secondaryIp
+    val effectiveStreams = if (manualConnectionOverride) parallelStreams else autoConnectState.recommendedStreams
 
     val contentBody: @Composable (Modifier) -> Unit = { containerModifier ->
         Box(
@@ -275,13 +280,13 @@ fun RootTurboScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "Optional • Clone, SSAID Backup & Kernel Tuning",
+                                    text = "Auto-Connect Phone Clone & App Backup",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             IconButton(
-                                onClick = onRefreshDiagnostics,
+                                onClick = onAutoConnect,
                                 modifier = Modifier.testTag("root_turbo_refresh_button")
                             ) {
                                 Icon(
@@ -345,13 +350,20 @@ fun RootTurboScreen(
                             isLoadingBackups = isLoadingSsaidBackups,
                             jobState = appSsaidJobState,
                             directStreamState = directAppStreamState,
+                            remotePeerBackups = remotePeerBackups,
+                            isLoadingRemotePeerBackups = isLoadingRemotePeerBackups,
+                            remotePeerBackupsSourceIp = remotePeerBackupsSourceIp,
                             localUsbIp = rootStatus.usbTetherIp,
+                            autoConnectState = autoConnectState,
                             discoveredDevices = discoveredDevices,
                             onRefreshApps = onRefreshSsaidApps,
                             onRefreshBackups = onRefreshSsaidBackups,
                             onStartBackup = onStartAppSsaidBackup,
                             onStartBackupAndSend = onStartAppSsaidBackupAndSend,
                             onStartZeroTempDirectStream = onStartZeroTempDirectAppStream,
+                            onFetchRemotePeerBackups = onFetchRemotePeerBackups,
+                            onPullAndRestoreRemoteBackups = onPullAndRestoreRemoteBackups,
+                            onPushSavedBackupsAndRestoreOnPeer = onPushSavedBackupsAndRestoreOnPeer,
                             onCancelDirectStream = onCancelDirectAppStream,
                             onToggleDirectStreamReceiver = onToggleDirectAppStreamReceiver,
                             onSendBackupsToDevice = onSendSsaidBackupsToDevice,
@@ -364,7 +376,7 @@ fun RootTurboScreen(
                     }
                     item { Spacer(Modifier.height(16.dp)) }
                 } else {
-                    // 0) Interrupted Clone Resume Card (if phone restarted mid-transfer)
+                    // 0) Interrupted Clone Resume Card (shows automatically after cancel or reboot)
                     if (pendingCheckpoint != null && !transferState.isRunning) {
                         item {
                             ResumeCheckpointCard(
@@ -376,31 +388,29 @@ fun RootTurboScreen(
                         }
                     }
 
-                    // 1) Diagnostics & Kernel Tuning Card
+                    // 1) Zero-Touch Auto-Connect Status Banner (replaces manual Turbo, USB .1/.2 & Receiver steps)
                     item {
-                        RootDiagnosticsCard(
-                            status = rootStatus,
-                            isChecking = isCheckingRoot,
-                            onRefresh = onRefreshDiagnostics,
-                            onApplyKernelTurbo = onApplyKernelTurbo,
-                            onToggleUsbTethering = onToggleUsbTethering,
-                            onToggleDirectUsbNcm = onToggleDirectUsbNcm,
-                            onOpenGuide = { activeTab = 2 }
+                        RootAutoConnectBannerCard(
+                            autoState = autoConnectState,
+                            rootStatus = rootStatus,
+                            discoveredDevices = discoveredDevices,
+                            isBusy = transferState.isRunning,
+                            manualOverride = manualConnectionOverride,
+                            onReconnect = onAutoConnect,
+                            onSelectPeer = { peer ->
+                                manualConnectionOverride = false
+                                onSelectAutoPeer(peer)
+                            },
+                            onRestoreUsbMtp = { onToggleDirectUsbNcm(false, true) }
                         )
                     }
 
-                    // 1b) Root Transfer Options (moved out of everyday Settings)
-                    item {
-                        RootTransferOptionsCard(
-                            rootTurboBuffersEnabled = rootTurboBuffersEnabled,
-                            useRootInNormalMode = useRootInNormalMode,
-                            onUpdateRootTurboEnabled = onUpdateRootTurboEnabled,
-                            onUpdateUseRootInNormalMode = onUpdateUseRootInNormalMode
-                        )
-                    }
-
-                    // 2) Live Pipeline Status Card (when running, armed, completed, or failed)
-                    if (transferState.phase != RootClonePhase.IDLE || transferState.recentLogs.isNotEmpty()) {
+                    // 2) Live Progress Card (only shown when actively transferring, completed, failed, or cancelled)
+                    val showLiveCard = transferState.isRunning ||
+                        transferState.phase == RootClonePhase.COMPLETED ||
+                        transferState.phase == RootClonePhase.FAILED ||
+                        transferState.phase == RootClonePhase.CANCELLED
+                    if (showLiveCard) {
                         item {
                             RootTurboLiveProgressCard(
                                 state = transferState,
@@ -412,49 +422,26 @@ fun RootTurboScreen(
                         }
                     }
 
-                    // 3) Receiver Mode Card (Run on Tablet)
+                    // 3) Simple "Select What to Clone" Card (folders, media, WhatsApp, and one-tap Start Cloning)
+                    val currentOptions = RootCloneOptions(
+                        includeInternalStorage = includeInternalStorage,
+                        includeAndroidDataAndObb = includeAndroidData,
+                        includeWhatsAppFull = includeWhatsApp,
+                        selectedAppPackages = emptyList(),
+                        selectedPaths = selectedClonePaths,
+                        skipExistingFiles = skipExistingFiles,
+                        compressAppData = compressAppData,
+                        parallelStreams = effectiveStreams,
+                        secondaryTargetIp = effectiveSecondaryIp
+                    )
                     item {
-                        RootReceiverCard(
-                            status = rootStatus,
-                            transferState = transferState,
-                            onToggleReceiver = onToggleReceiver
-                        )
-                    }
-
-                    // 3b) One-Tap Restore / Import From LocalPulse/ on the Receiver
-                    item {
-                        LocalPulseRestoreCard(
-                            rootGranted = rootStatus.isRootGranted,
-                            folderStatus = localPulseRestoreStatus,
-                            isRestoring = isRestoringLocalPulse,
-                            onRefreshStatus = onRefreshLocalPulseRestoreStatus,
-                            onRestore = onRestoreFromLocalPulse
-                        )
-                    }
-
-                    // 4) Full Phone -> Tablet Clone Sender Card (Storage, Media & Folders — Apps live in App Backup tab)
-                    item {
-                        val currentOptions = RootCloneOptions(
-                            includeInternalStorage = includeInternalStorage,
-                            includeAndroidDataAndObb = includeAndroidData,
-                            includeWhatsAppFull = includeWhatsApp,
-                            selectedAppPackages = emptyList(),
-                            selectedPaths = selectedClonePaths,
-                            skipExistingFiles = skipExistingFiles,
-                            compressAppData = compressAppData,
-                            parallelStreams = parallelStreams,
-                            secondaryTargetIp = secondaryTargetIp
-                        )
-                        RootCloneSenderCard(
+                        SimpleCloneSelectorCard(
                             rootGranted = rootStatus.isRootGranted,
                             isBusy = transferState.isRunning,
-                            targetIp = targetIp,
-                            onTargetIpChange = { targetIp = it },
-                            secondaryTargetIp = secondaryTargetIp,
-                            onSecondaryTargetIpChange = { secondaryTargetIp = it },
-                            usbTetherIp = rootStatus.usbTetherIp,
-                            wifiIp = rootStatus.wifiIp,
-                            discoveredDevices = discoveredDevices,
+                            autoState = autoConnectState,
+                            effectiveTargetIp = effectiveTargetIp,
+                            effectiveSecondaryIp = effectiveSecondaryIp,
+                            skipExistingFiles = skipExistingFiles,
                             includeInternalStorage = includeInternalStorage,
                             onIncludeInternalStorageChange = { includeInternalStorage = it },
                             includeAndroidData = includeAndroidData,
@@ -462,19 +449,13 @@ fun RootTurboScreen(
                             includeWhatsApp = includeWhatsApp,
                             onIncludeWhatsAppChange = { includeWhatsApp = it },
                             onOpenAppBackupTab = { activeTab = 1 },
-                            skipExistingFiles = skipExistingFiles,
-                            onSkipExistingFilesChange = { skipExistingFiles = it },
-                            compressAppData = compressAppData,
-                            onCompressAppDataChange = { compressAppData = it },
-                            parallelStreams = parallelStreams,
-                            onParallelStreamsChange = { parallelStreams = it },
                             selectedClonePaths = selectedClonePaths,
                             onOpenPathPicker = { showClonePathBrowser = true },
                             onClearSelectedPaths = { selectedClonePaths = emptyList() },
                             sizeBreakdown = cloneSizeBreakdown,
                             isCalculatingSize = isCalculatingCloneSize,
                             onCalculateSizeAndSpace = {
-                                onEstimateCloneSize(targetIp, currentOptions)
+                                onEstimateCloneSize(effectiveTargetIp, currentOptions)
                             },
                             storageCleanupResult = storageCleanupResult,
                             isScanningCleanup = isScanningCleanup,
@@ -485,8 +466,75 @@ fun RootTurboScreen(
                                 }
                             },
                             onStartClone = {
-                                onStartCloneSend(targetIp, currentOptions)
+                                onStartCloneSend(effectiveTargetIp, currentOptions)
                             }
+                        )
+                    }
+
+                    // 4) Received Files Restore Card (shown directly only when cloned data already exists on this phone)
+                    val hasReceivedCloneData = localPulseRestoreStatus.exists && localPulseRestoreStatus.totalFiles > 0
+                    if (hasReceivedCloneData) {
+                        item {
+                            LocalPulseRestoreCard(
+                                rootGranted = rootStatus.isRootGranted,
+                                folderStatus = localPulseRestoreStatus,
+                                isRestoring = isRestoringLocalPulse,
+                                onRefreshStatus = onRefreshLocalPulseRestoreStatus,
+                                onRestore = onRestoreFromLocalPulse
+                            )
+                        }
+                    }
+
+                    // 5) Collapsed "Advanced Settings & Diagnostics" Accordion for Power Users
+                    item {
+                        AdvancedRootSettingsDrawer(
+                            expanded = showAdvancedSettings,
+                            onToggleExpanded = { showAdvancedSettings = !showAdvancedSettings },
+                            rootStatus = rootStatus,
+                            isCheckingRoot = isCheckingRoot,
+                            transferState = transferState,
+                            targetIp = effectiveTargetIp,
+                            secondaryTargetIp = effectiveSecondaryIp,
+                            manualOverride = manualConnectionOverride,
+                            onTargetIpChange = {
+                                manualConnectionOverride = true
+                                targetIp = it
+                            },
+                            onSecondaryTargetIpChange = {
+                                manualConnectionOverride = true
+                                secondaryTargetIp = it
+                            },
+                            onResetToAuto = {
+                                manualConnectionOverride = false
+                                targetIp = autoConnectState.primaryIp
+                                secondaryTargetIp = autoConnectState.secondaryIp
+                                parallelStreams = autoConnectState.recommendedStreams
+                                onAutoConnect()
+                            },
+                            skipExistingFiles = skipExistingFiles,
+                            onSkipExistingFilesChange = { skipExistingFiles = it },
+                            compressAppData = compressAppData,
+                            onCompressAppDataChange = { compressAppData = it },
+                            parallelStreams = effectiveStreams,
+                            onParallelStreamsChange = {
+                                manualConnectionOverride = true
+                                parallelStreams = it
+                            },
+                            rootTurboBuffersEnabled = rootTurboBuffersEnabled,
+                            useRootInNormalMode = useRootInNormalMode,
+                            onUpdateRootTurboEnabled = onUpdateRootTurboEnabled,
+                            onUpdateUseRootInNormalMode = onUpdateUseRootInNormalMode,
+                            onRefreshDiagnostics = onAutoConnect,
+                            onApplyKernelTurbo = onApplyKernelTurbo,
+                            onToggleUsbTethering = onToggleUsbTethering,
+                            onToggleDirectUsbNcm = onToggleDirectUsbNcm,
+                            onToggleReceiver = onToggleReceiver,
+                            onOpenGuide = { activeTab = 2 },
+                            showRestoreCardInside = !hasReceivedCloneData,
+                            localPulseRestoreStatus = localPulseRestoreStatus,
+                            isRestoringLocalPulse = isRestoringLocalPulse,
+                            onRefreshLocalPulseRestoreStatus = onRefreshLocalPulseRestoreStatus,
+                            onRestoreFromLocalPulse = onRestoreFromLocalPulse
                         )
                     }
 
@@ -1266,16 +1314,236 @@ private fun LocalPulseRestoreCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RootCloneSenderCard(
+private fun RootAutoConnectBannerCard(
+    autoState: RootAutoConnectState,
+    rootStatus: RootEnvironmentStatus,
+    discoveredDevices: List<DiscoveredDevice>,
+    isBusy: Boolean,
+    manualOverride: Boolean,
+    onReconnect: () -> Unit,
+    onSelectPeer: (DiscoveredDevice) -> Unit,
+    onRestoreUsbMtp: () -> Unit
+) {
+    val isConnected = autoState.mode == AutoLinkMode.DUAL_PATH ||
+        autoState.mode == AutoLinkMode.USB_DIRECT ||
+        autoState.mode == AutoLinkMode.WIFI_ONLY
+    val isError = autoState.mode == AutoLinkMode.NO_ROOT
+
+    val accentColor = when {
+        isError -> MaterialTheme.colorScheme.error
+        autoState.mode == AutoLinkMode.DUAL_PATH -> MaterialTheme.colorScheme.primary
+        isConnected -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.secondary
+    }
+    val gradientStart = accentColor.copy(alpha = 0.14f)
+    val gradientEnd = MaterialTheme.colorScheme.surface
+
+    val uniqueWifiPeers = remember(discoveredDevices) {
+        discoveredDevices
+            .filter { !it.ip.startsWith("192.168.77.") }
+            .distinctBy { it.fingerprint }
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("root_auto_connect_card"),
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.2.dp, accentColor.copy(alpha = if (isConnected) 0.5f else 0.3f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Brush.verticalGradient(listOf(gradientStart, gradientEnd)))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(accentColor.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (autoState.isConfiguring && !isConnected) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.4.dp,
+                            color = accentColor
+                        )
+                    } else {
+                        val statusIcon = when (autoState.mode) {
+                            AutoLinkMode.DUAL_PATH -> Icons.Rounded.Bolt
+                            AutoLinkMode.USB_DIRECT -> Icons.Rounded.Cable
+                            AutoLinkMode.WIFI_ONLY -> Icons.Rounded.Wifi
+                            AutoLinkMode.NO_ROOT -> Icons.Rounded.Warning
+                            AutoLinkMode.SEARCHING -> Icons.Rounded.RocketLaunch
+                        }
+                        Icon(
+                            imageVector = statusIcon,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (manualOverride) "Manual Connection Override" else autoState.statusHeadline,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = autoState.statusDetail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onReconnect,
+                    enabled = !isBusy,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("root_auto_reconnect_button"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    if (autoState.isConfiguring) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Reconnect", modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+
+            if (rootStatus.isRootGranted) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (autoState.usbReady) {
+                        AutoStatusPill(
+                            icon = Icons.Rounded.Cable,
+                            label = autoState.usbSpeedBadge ?: "Direct USB",
+                            active = true
+                        )
+                    }
+                    if (autoState.wifiReady) {
+                        AutoStatusPill(
+                            icon = Icons.Rounded.Wifi,
+                            label = "Wi-Fi Ready",
+                            active = true
+                        )
+                    }
+                    if (autoState.kernelTurboReady) {
+                        AutoStatusPill(
+                            icon = Icons.Rounded.Speed,
+                            label = "Turbo Auto-Tuned",
+                            active = true
+                        )
+                    }
+                    if (autoState.receiversArmed) {
+                        AutoStatusPill(
+                            icon = Icons.Rounded.CheckCircle,
+                            label = "Auto-Receive Ready",
+                            active = true
+                        )
+                    }
+                    if (rootStatus.usbDirectNcmActive && !isBusy) {
+                        AssistChip(
+                            onClick = onRestoreUsbMtp,
+                            label = { Text("Restore USB MTP") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Cable, contentDescription = null, modifier = Modifier.size(15.dp))
+                            },
+                            modifier = Modifier.testTag("auto_restore_usb_mtp_chip")
+                        )
+                    }
+                }
+            }
+
+            // If 2+ devices are found on Wi-Fi, let user tap a clean device name (no raw IPs)
+            if (uniqueWifiPeers.size > 1) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Switch 2nd Phone",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(uniqueWifiPeers, key = { it.fingerprint }) { peer ->
+                            val isSelected = autoState.peerName == peer.alias ||
+                                autoState.primaryIp == peer.ip ||
+                                autoState.secondaryIp == peer.ip
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = { onSelectPeer(peer) },
+                                label = { Text(peer.alias) },
+                                leadingIcon = if (isSelected) {
+                                    { Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                } else null
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutoStatusPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    active: Boolean
+) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = if (active) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant
+        }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Medium,
+                color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SimpleCloneSelectorCard(
     rootGranted: Boolean,
     isBusy: Boolean,
-    targetIp: String,
-    onTargetIpChange: (String) -> Unit,
-    secondaryTargetIp: String,
-    onSecondaryTargetIpChange: (String) -> Unit,
-    usbTetherIp: String?,
-    wifiIp: String? = null,
-    discoveredDevices: List<DiscoveredDevice>,
+    autoState: RootAutoConnectState,
+    effectiveTargetIp: String,
+    effectiveSecondaryIp: String,
+    skipExistingFiles: Boolean,
     includeInternalStorage: Boolean,
     onIncludeInternalStorageChange: (Boolean) -> Unit,
     includeAndroidData: Boolean,
@@ -1283,12 +1551,6 @@ private fun RootCloneSenderCard(
     includeWhatsApp: Boolean,
     onIncludeWhatsAppChange: (Boolean) -> Unit,
     onOpenAppBackupTab: () -> Unit = {},
-    skipExistingFiles: Boolean,
-    onSkipExistingFilesChange: (Boolean) -> Unit,
-    compressAppData: Boolean,
-    onCompressAppDataChange: (Boolean) -> Unit,
-    parallelStreams: Int,
-    onParallelStreamsChange: (Int) -> Unit,
     selectedClonePaths: List<String>,
     onOpenPathPicker: () -> Unit,
     onClearSelectedPaths: () -> Unit,
@@ -1300,26 +1562,17 @@ private fun RootCloneSenderCard(
     onOpenStorageCleaner: () -> Unit = {},
     onStartClone: () -> Unit
 ) {
-    val canStart = rootGranted && !isBusy && targetIp.isNotBlank() &&
-        (includeInternalStorage || includeAndroidData || includeWhatsApp || selectedClonePaths.isNotEmpty())
-
-    val usbPrefix = usbTetherIp?.substringBeforeLast('.')
-    val wifiPrefix = wifiIp?.substringBeforeLast('.')
-    val orderedDevices = remember(discoveredDevices, usbPrefix) {
-        if (usbPrefix == null) {
-            discoveredDevices
-        } else {
-            discoveredDevices.sortedByDescending { it.ip.startsWith("$usbPrefix.") }
-        }
-    }
-
-    val isDualPathReady = targetIp.isNotBlank() &&
-        secondaryTargetIp.isNotBlank() &&
-        targetIp.trim() != secondaryTargetIp.trim()
+    val hasSelection = includeInternalStorage || includeAndroidData || includeWhatsApp || selectedClonePaths.isNotEmpty()
+    val canStart = rootGranted && !isBusy && effectiveTargetIp.isNotBlank() && hasSelection
+    val isDualPathReady = effectiveTargetIp.isNotBlank() &&
+        effectiveSecondaryIp.isNotBlank() &&
+        effectiveTargetIp.trim() != effectiveSecondaryIp.trim()
 
     Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("root_simple_clone_card"),
+        shape = RoundedCornerShape(22.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
@@ -1328,228 +1581,33 @@ private fun RootCloneSenderCard(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "Full Phone → Tablet Clone Sender",
+                text = "Select What to Clone",
                 style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.primary
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface
             )
-
-            OutlinedTextField(
-                value = targetIp,
-                onValueChange = onTargetIpChange,
-                label = { Text("Primary Target IP (USB 3.2 NCM/RNDIS preferred)") },
-                placeholder = { Text("e.g., 192.168.42.129") },
-                singleLine = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("root_target_ip_input")
-            )
-
-            OutlinedTextField(
-                value = secondaryTargetIp,
-                onValueChange = onSecondaryTargetIpChange,
-                label = { Text("Simultaneous 2nd Link IP (Dual-Path Wi-Fi 6 + USB)") },
-                placeholder = { Text("e.g., 192.168.1.45 — splits streams across USB + Wi-Fi") },
-                singleLine = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("root_secondary_ip_input")
-            )
-
-            // Dual-Path Multipath Streaming Status Banner
-            if (isDualPathReady || (usbTetherIp != null && wifiIp != null)) {
-                val primaryCount = if (parallelStreams >= 2) {
-                    (0 until parallelStreams).count { i ->
-                        val useSec = if (parallelStreams == 2) (i == 1) else (i % 3 == 2)
-                        !useSec
-                    }
-                } else 1
-                val secondaryCount = (parallelStreams - primaryCount).coerceAtLeast(1)
-
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("dual_path_multipath_banner")
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Bolt,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = if (isDualPathReady) {
-                                    "Dual-Path Multipath Active: ${primaryCount}x USB ($targetIp) + ${secondaryCount}x Wi-Fi ($secondaryTargetIp)"
-                                } else {
-                                    "USB ($usbTetherIp) + Wi-Fi ($wifiIp) Detected — Enter receiver's Wi-Fi IP above for Dual-Path Multipath"
-                                },
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        if (isDualPathReady && parallelStreams < 6) {
-                            TextButton(
-                                onClick = { onParallelStreamsChange(6) },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                modifier = Modifier.testTag("enable_6x_multipath_button")
-                            ) {
-                                Text("Use Recommended 6x Multipath (4 USB + 2 Wi-Fi Streams)")
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (orderedDevices.isNotEmpty()) {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(orderedDevices, key = { it.fingerprint + it.ip }) { peer ->
-                        val isUsbPeer = usbPrefix != null && peer.ip.startsWith("$usbPrefix.")
-                        val isWifiPeer = wifiPrefix != null && peer.ip.startsWith("$wifiPrefix.") && !isUsbPeer
-                        AssistChip(
-                            onClick = {
-                                if (targetIp.isBlank() || targetIp == peer.ip || isUsbPeer) {
-                                    onTargetIpChange(peer.ip)
-                                } else {
-                                    onSecondaryTargetIpChange(peer.ip)
-                                    if (parallelStreams < 4) onParallelStreamsChange(6)
-                                }
-                            },
-                            label = {
-                                Text(
-                                    when {
-                                        isUsbPeer -> "${peer.alias} (${peer.ip} • USB)"
-                                        isWifiPeer -> "${peer.alias} (${peer.ip} • Wi-Fi)"
-                                        else -> "${peer.alias} (${peer.ip})"
-                                    }
-                                )
-                            }
-                        )
-                    }
-                }
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
 
             CloneOptionCheckboxRow(
                 checked = includeInternalStorage,
                 onCheckedChange = onIncludeInternalStorageChange,
-                title = "Whole Internal Storage (/data/media/0)",
-                subtitle = "Photos, Download, Documents, Movies & all user folders (zero FUSE)",
+                title = "Internal Storage (Photos, Downloads & Files)",
+                subtitle = "All user folders — skips system caches & thumbnails automatically",
                 testTag = "checkbox_clone_storage"
-            )
-            CloneOptionCheckboxRow(
-                checked = includeAndroidData,
-                onCheckedChange = onIncludeAndroidDataChange,
-                title = "Include Full Android/data & Android/obb (Optional)",
-                subtitle = "Only enable if you want the entire Android folder. For selective app data + SSAID, use the App Backup tab.",
-                testTag = "checkbox_clone_android_data"
             )
             CloneOptionCheckboxRow(
                 checked = includeWhatsApp,
                 onCheckedChange = onIncludeWhatsAppChange,
-                title = "WhatsApp Media & Local Databases",
-                subtitle = "Clones WhatsApp msgstore Databases & Media folders cleanly into /LocalPulse",
+                title = "WhatsApp Media & Local Backups",
+                subtitle = "Clones WhatsApp chats, databases & media cleanly into LocalPulse/",
                 testTag = "checkbox_clone_whatsapp"
             )
-
-            // Selective App Backups (with Android folder + SSAID) live in the dedicated App Backup tab
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text(
-                            text = "Selective App + Android Data + SSAID Backup",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer
-                        )
-                        Text(
-                            text = "Back up individual apps with their Android/data, OBB, media & SSAID directly to your 2nd phone without copying the whole Android folder.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
-                        )
-                    }
-                    FilledTonalButton(
-                        onClick = onOpenAppBackupTab,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("clone_jump_to_app_backup_button")
-                    ) {
-                        Text("App Backup")
-                    }
-                }
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-
-            // 2. Incremental / "Sync Only New or Changed Files" Mode for Phone Clone (Delta Sync)
             CloneOptionCheckboxRow(
-                checked = skipExistingFiles,
-                onCheckedChange = onSkipExistingFilesChange,
-                title = "Skip Existing Identical Files (Delta Sync Mode)",
-                subtitle = "Compares file path + size + timestamp against receiver's LocalPulse/ folder and sends only new or modified files",
-                testTag = "checkbox_skip_existing"
+                checked = includeAndroidData,
+                onCheckedChange = onIncludeAndroidDataChange,
+                title = "Full Android/data & OBB (Optional)",
+                subtitle = "Only check if you need the entire Android folder; for single apps use App Backup",
+                testTag = "checkbox_clone_android_data"
             )
-            CloneOptionCheckboxRow(
-                checked = compressAppData,
-                onCheckedChange = onCompressAppDataChange,
-                title = "Fast Compression (App Data & DBs)",
-                subtitle = "Adaptive native Deflate on SQLite/XML chunks (media stays raw)",
-                testTag = "checkbox_compress_data"
-            )
-
-            // 3. Dual-Path Multipath Stream Count Picker (up to 6x streams across USB + Wi-Fi)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = if (isDualPathReady) {
-                        "Dual-Path Multipath Streams ($parallelStreams total across USB + Wi-Fi)"
-                    } else {
-                        "Parallel TCP Streams ($parallelStreams active)"
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    listOf(1, 2, 3, 4, 6).forEach { count ->
-                        val label = when {
-                            count == 6 && isDualPathReady -> "6x (4 USB + 2 Wi-Fi)"
-                            count == 4 && isDualPathReady -> "4x (3 USB + 1 Wi-Fi)"
-                            else -> "${count}x Stream${if (count > 1) "s" else ""}"
-                        }
-                        FilterChip(
-                            selected = parallelStreams == count,
-                            onClick = { onParallelStreamsChange(count) },
-                            label = { Text(label) },
-                            modifier = Modifier.testTag("root_streams_${count}_chip")
-                        )
-                    }
-                }
-            }
 
             OutlinedButton(
                 onClick = onOpenPathPicker,
@@ -1563,8 +1621,8 @@ private fun RootCloneSenderCard(
                 Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    if (selectedClonePaths.isNotEmpty()) "Selected Files & Folders (${selectedClonePaths.size} queued)"
-                    else "Select Specific Files & Folders to Clone"
+                    if (selectedClonePaths.isNotEmpty()) "Picked Folders & Files (${selectedClonePaths.size})"
+                    else "Pick Specific Folders or Files"
                 )
             }
 
@@ -1593,7 +1651,7 @@ private fun RootCloneSenderCard(
                             }
                             if (selectedClonePaths.size > 3) {
                                 Text(
-                                    text = "+${selectedClonePaths.size - 3} more path(s) → LocalPulse/",
+                                    text = "+${selectedClonePaths.size - 3} more item(s)",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -1609,152 +1667,158 @@ private fun RootCloneSenderCard(
                 }
             }
 
-            // 4. Built-In Storage Analyzer & Duplicate Cleaner Before Cloning
-            FilledTonalButton(
-                onClick = onOpenStorageCleaner,
-                enabled = rootGranted && !isBusy,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .testTag("open_storage_cleaner_button"),
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Icon(Icons.Rounded.Warning, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                val cleanerBadge = if (storageCleanupResult != null && storageCleanupResult.items.isNotEmpty()) {
-                    "Clean Up Before Clone (${storageCleanupResult.items.size} items • ${NetworkUtils.formatBytes(storageCleanupResult.totalReclaimableBytes)})"
-                } else if (isScanningCleanup) {
-                    "Scanning Storage for Junk & Duplicates..."
-                } else {
-                    "Clean Up Before Clone (>500 MB, .apk, Caches, Duplicates)"
-                }
-                Text(cleanerBadge)
-            }
-
-            // Pre-Clone Size Breakdown & Receiver Free-Space Check
+            // Selective App Backups (with Android folder + SSAID) live in the dedicated App Backup tab
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("pre_clone_size_breakdown_box")
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.3f)),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Storage,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = "Pre-Clone Size Breakdown & Free-Space Check",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        if (isCalculatingSize) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                        }
-                    }
-
-                    if (sizeBreakdown != null) {
-                        if (includeInternalStorage) {
-                            Text(
-                                text = "• Internal Storage: ${NetworkUtils.formatBytes(sizeBreakdown.internalStorageBytes)}",
-                                style = MonoMetricStyle,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        if (includeAndroidData) {
-                            Text(
-                                text = "• Android/data & OBB: ${NetworkUtils.formatBytes(sizeBreakdown.androidDataObbBytes)}",
-                                style = MonoMetricStyle,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        if (includeWhatsApp) {
-                            Text(
-                                text = "• WhatsApp & Backups: ${NetworkUtils.formatBytes(sizeBreakdown.whatsAppBytes)}",
-                                style = MonoMetricStyle,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        if (selectedClonePaths.isNotEmpty()) {
-                            Text(
-                                text = "• Selected Files/Folders (${selectedClonePaths.size}): ${NetworkUtils.formatBytes(sizeBreakdown.selectedPathsBytes)}",
-                                style = MonoMetricStyle,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        if (includeWhatsApp && sizeBreakdown.selectedAppsBytes > 0L) {
-                            Text(
-                                text = "• WhatsApp Data: ${NetworkUtils.formatBytes(sizeBreakdown.selectedAppsBytes)}",
-                                style = MonoMetricStyle,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                         Text(
-                            text = "Estimated Total to Clone: ${NetworkUtils.formatBytes(sizeBreakdown.totalSelectedBytes)}",
+                            text = "Need Specific Apps + SSAID?",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Text(
+                            text = "Stream or restore individual apps with their data & SSAID in App Backup.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = onOpenAppBackupTab,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("clone_jump_to_app_backup_button")
+                    ) {
+                        Text("App Backup")
+                    }
+                }
+            }
+
+            // Compact Utility Actions Row (Cleaner + Size Check)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onOpenStorageCleaner,
+                    enabled = rootGranted && !isBusy,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("open_storage_cleaner_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                ) {
+                    Icon(Icons.Rounded.Warning, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    val cleanerLabel = when {
+                        isScanningCleanup -> "Scanning..."
+                        storageCleanupResult != null && storageCleanupResult.items.isNotEmpty() ->
+                            "Clean (${NetworkUtils.formatBytes(storageCleanupResult.totalReclaimableBytes)})"
+                        else -> "Clean Junk"
+                    }
+                    Text(cleanerLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+
+                FilledTonalButton(
+                    onClick = onCalculateSizeAndSpace,
+                    enabled = rootGranted && !isBusy && !isCalculatingSize,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("calculate_pre_clone_size_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                ) {
+                    if (isCalculatingSize) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Rounded.Storage, contentDescription = null, modifier = Modifier.size(16.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (isCalculatingSize) "Checking..." else "Check Size",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // Compact Pre-Clone Size Breakdown (only shown once calculated)
+            if (sizeBreakdown != null) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pre_clone_size_breakdown_box")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Estimated Total: ${NetworkUtils.formatBytes(sizeBreakdown.totalSelectedBytes)}",
                             style = MonoHeaderStyle,
                             color = MaterialTheme.colorScheme.primary
                         )
+                        if (includeInternalStorage) {
+                            Text("• Internal Storage: ${NetworkUtils.formatBytes(sizeBreakdown.internalStorageBytes)}", style = MonoMetricStyle)
+                        }
+                        if (includeWhatsApp) {
+                            Text("• WhatsApp: ${NetworkUtils.formatBytes(sizeBreakdown.whatsAppBytes + sizeBreakdown.selectedAppsBytes)}", style = MonoMetricStyle)
+                        }
+                        if (includeAndroidData) {
+                            Text("• Android/data & OBB: ${NetworkUtils.formatBytes(sizeBreakdown.androidDataObbBytes)}", style = MonoMetricStyle)
+                        }
+                        if (selectedClonePaths.isNotEmpty()) {
+                            Text("• Picked Paths (${selectedClonePaths.size}): ${NetworkUtils.formatBytes(sizeBreakdown.selectedPathsBytes)}", style = MonoMetricStyle)
+                        }
                         val rxFree = sizeBreakdown.receiverFreeSpaceBytes
                         if (rxFree != null && rxFree > 0L) {
                             val enough = sizeBreakdown.hasEnoughReceiverSpace
                             Text(
                                 text = if (enough) {
-                                    "✓ Receiver (${sizeBreakdown.receiverIpChecked ?: "Peer"}) Free Space: ${NetworkUtils.formatBytes(rxFree)} — Sufficient space"
+                                    "✓ 2nd Phone Free Space: ${NetworkUtils.formatBytes(rxFree)} — Plenty of room"
                                 } else {
-                                    "⚠ Receiver (${sizeBreakdown.receiverIpChecked ?: "Peer"}) Free Space: ${NetworkUtils.formatBytes(rxFree)} — Low storage for ${NetworkUtils.formatBytes(sizeBreakdown.totalSelectedBytes)}"
+                                    "⚠ 2nd Phone Free Space: ${NetworkUtils.formatBytes(rxFree)} — Not enough space"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (enough) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                             )
-                        } else {
-                            Text(
-                                text = "Local Free Space: ${NetworkUtils.formatBytes(sizeBreakdown.localFreeSpaceBytes)} (Arm receiver & tap Check below to verify receiver free space)",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
                         }
-                    } else {
-                        Text(
-                            text = "Calculate estimated size per category (Internal Storage, Android/data, WhatsApp) and check receiver free space before cloning.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
+                }
+            }
 
-                    FilledTonalButton(
-                        onClick = onCalculateSizeAndSpace,
-                        enabled = rootGranted && !isBusy && !isCalculatingSize,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 44.dp)
-                            .testTag("calculate_pre_clone_size_button"),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.Rounded.Storage, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            if (isCalculatingSize) "Calculating Category Sizes & Probing Receiver..."
-                            else "Check Category Sizes & Receiver Free Space"
-                        )
-                    }
+            if (skipExistingFiles) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FastForward,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Delta Sync ON — skips already-copied files if resumed or repeated",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
 
@@ -1763,17 +1827,254 @@ private fun RootCloneSenderCard(
                 enabled = canStart,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 52.dp)
+                    .heightIn(min = 54.dp)
                     .testTag("start_root_clone_button"),
-                shape = RoundedCornerShape(14.dp)
+                shape = RoundedCornerShape(16.dp)
             ) {
                 Icon(Icons.Rounded.RocketLaunch, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
-                Text(
-                    if (isDualPathReady) "Start Dual-Path Root Turbo Clone"
-                    else if (skipExistingFiles) "Start Root Turbo Clone (Delta Sync)"
-                    else "Start Root Turbo Clone"
+                val ctaLabel = when {
+                    !rootGranted -> "Grant Root Access to Clone"
+                    !hasSelection -> "Select Folders or Files Above"
+                    effectiveTargetIp.isBlank() -> "Waiting for 2nd Phone..."
+                    isDualPathReady -> "Start Cloning (USB + Wi-Fi Dual-Path)"
+                    autoState.mode == AutoLinkMode.USB_DIRECT -> "Start Cloning (Direct USB)"
+                    autoState.mode == AutoLinkMode.WIFI_ONLY -> "Start Cloning (Wi-Fi)"
+                    else -> "Start Cloning"
+                }
+                Text(ctaLabel, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AdvancedRootSettingsDrawer(
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    rootStatus: RootEnvironmentStatus,
+    isCheckingRoot: Boolean,
+    transferState: RootTurboTransferState,
+    targetIp: String,
+    secondaryTargetIp: String,
+    manualOverride: Boolean,
+    onTargetIpChange: (String) -> Unit,
+    onSecondaryTargetIpChange: (String) -> Unit,
+    onResetToAuto: () -> Unit,
+    skipExistingFiles: Boolean,
+    onSkipExistingFilesChange: (Boolean) -> Unit,
+    compressAppData: Boolean,
+    onCompressAppDataChange: (Boolean) -> Unit,
+    parallelStreams: Int,
+    onParallelStreamsChange: (Int) -> Unit,
+    rootTurboBuffersEnabled: Boolean,
+    useRootInNormalMode: Boolean,
+    onUpdateRootTurboEnabled: (Boolean) -> Unit,
+    onUpdateUseRootInNormalMode: (Boolean) -> Unit,
+    onRefreshDiagnostics: () -> Unit,
+    onApplyKernelTurbo: () -> Unit,
+    onToggleUsbTethering: (Boolean) -> Unit,
+    onToggleDirectUsbNcm: (Boolean, Boolean) -> Unit,
+    onToggleReceiver: () -> Unit,
+    onOpenGuide: () -> Unit,
+    showRestoreCardInside: Boolean,
+    localPulseRestoreStatus: LocalPulseFolderStatus,
+    isRestoringLocalPulse: Boolean,
+    onRefreshLocalPulseRestoreStatus: () -> Unit,
+    onRestoreFromLocalPulse: (Boolean, Boolean, Boolean, Boolean) -> Unit
+) {
+    val isDualPathReady = targetIp.isNotBlank() &&
+        secondaryTargetIp.isNotBlank() &&
+        targetIp.trim() != secondaryTargetIp.trim()
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("root_advanced_settings_toggle"),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleExpanded)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Tune,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Advanced Settings & Diagnostics",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Manual IPs, USB .1/.2 override, streams, Kernel Turbo & Receiver toggle",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "Collapse advanced settings" else "Expand advanced settings",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                // Manual IP & Stream Override Card
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Manual Link & Stream Override",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            if (manualOverride) {
+                                TextButton(
+                                    onClick = onResetToAuto,
+                                    modifier = Modifier.testTag("reset_auto_connect_button")
+                                ) {
+                                    Text("Reset to Auto")
+                                }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = targetIp,
+                            onValueChange = onTargetIpChange,
+                            label = { Text("Primary Target IP (Auto-filled)") },
+                            placeholder = { Text("e.g., 192.168.77.2") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("root_target_ip_input")
+                        )
+
+                        OutlinedTextField(
+                            value = secondaryTargetIp,
+                            onValueChange = onSecondaryTargetIpChange,
+                            label = { Text("2nd Link IP for Dual-Path (Optional)") },
+                            placeholder = { Text("e.g., 192.168.1.45") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("root_secondary_ip_input")
+                        )
+
+                        CloneOptionCheckboxRow(
+                            checked = skipExistingFiles,
+                            onCheckedChange = onSkipExistingFilesChange,
+                            title = "Skip Existing Identical Files (Delta Sync)",
+                            subtitle = "Resumes cancelled transfers & skips unchanged files",
+                            testTag = "checkbox_skip_existing"
+                        )
+                        CloneOptionCheckboxRow(
+                            checked = compressAppData,
+                            onCheckedChange = onCompressAppDataChange,
+                            title = "Fast Compression (App Data & DBs)",
+                            subtitle = "Deflate on SQLite/XML only (photos/videos stay raw)",
+                            testTag = "checkbox_compress_data"
+                        )
+
+                        Text(
+                            text = if (isDualPathReady) {
+                                "Dual-Path Streams ($parallelStreams total)"
+                            } else {
+                                "Parallel TCP Streams ($parallelStreams active)"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            listOf(1, 2, 3, 4, 6).forEach { count ->
+                                val label = when {
+                                    count == 6 && isDualPathReady -> "6x (4 USB + 2 Wi-Fi)"
+                                    count == 4 && isDualPathReady -> "4x (3 USB + 1 Wi-Fi)"
+                                    else -> "${count}x"
+                                }
+                                FilterChip(
+                                    selected = parallelStreams == count,
+                                    onClick = { onParallelStreamsChange(count) },
+                                    label = { Text(label) },
+                                    modifier = Modifier.testTag("root_streams_${count}_chip")
+                                )
+                            }
+                        }
+                    }
+                }
+
+                RootDiagnosticsCard(
+                    status = rootStatus,
+                    isChecking = isCheckingRoot,
+                    onRefresh = onRefreshDiagnostics,
+                    onApplyKernelTurbo = onApplyKernelTurbo,
+                    onToggleUsbTethering = onToggleUsbTethering,
+                    onToggleDirectUsbNcm = onToggleDirectUsbNcm,
+                    onOpenGuide = onOpenGuide
+                )
+
+                RootReceiverCard(
+                    status = rootStatus,
+                    transferState = transferState,
+                    onToggleReceiver = onToggleReceiver
+                )
+
+                RootTransferOptionsCard(
+                    rootTurboBuffersEnabled = rootTurboBuffersEnabled,
+                    useRootInNormalMode = useRootInNormalMode,
+                    onUpdateRootTurboEnabled = onUpdateRootTurboEnabled,
+                    onUpdateUseRootInNormalMode = onUpdateUseRootInNormalMode
+                )
+
+                if (showRestoreCardInside) {
+                    LocalPulseRestoreCard(
+                        rootGranted = rootStatus.isRootGranted,
+                        folderStatus = localPulseRestoreStatus,
+                        isRestoring = isRestoringLocalPulse,
+                        onRefreshStatus = onRefreshLocalPulseRestoreStatus,
+                        onRestore = onRestoreFromLocalPulse
+                    )
+                }
             }
         }
     }

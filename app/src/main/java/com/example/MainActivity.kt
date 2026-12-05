@@ -229,8 +229,12 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     val isLoadingSsaidBackups by viewModel.isLoadingSsaidBackups.collectAsStateWithLifecycle()
     val appSsaidJobState by viewModel.appSsaidJobState.collectAsStateWithLifecycle()
     val directAppStreamState by viewModel.directAppStreamState.collectAsStateWithLifecycle()
+    val remotePeerBackups by viewModel.remotePeerBackups.collectAsStateWithLifecycle()
+    val isLoadingRemotePeerBackups by viewModel.isLoadingRemotePeerBackups.collectAsStateWithLifecycle()
+    val remotePeerBackupsSourceIp by viewModel.remotePeerBackupsSourceIp.collectAsStateWithLifecycle()
     val rootTurboState by viewModel.rootTurboTransferState.collectAsStateWithLifecycle()
     val pendingRootCheckpoint by viewModel.pendingRootCloneCheckpoint.collectAsStateWithLifecycle()
+    val rootAutoConnectState by viewModel.rootAutoConnectState.collectAsStateWithLifecycle()
     val wifiDirectState by viewModel.wifiDirectState.collectAsStateWithLifecycle()
     val benchmarkProgress by viewModel.benchmarkProgress.collectAsStateWithLifecycle()
     val benchmarkResult by viewModel.benchmarkResult.collectAsStateWithLifecycle()
@@ -600,6 +604,9 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             onResumeCheckpoint = viewModel::resumeRootCloneCheckpoint,
                             onDiscardCheckpoint = viewModel::discardRootCloneCheckpoint,
                             onRefreshDiagnostics = viewModel::refreshRootDiagnostics,
+                            autoConnectState = rootAutoConnectState,
+                            onAutoConnect = { viewModel.autoConnectRootEnvironment(userTriggered = true) },
+                            onSelectAutoPeer = viewModel::selectAutoConnectPeer,
                             onApplyKernelTurbo = viewModel::applyKernelTurbo,
                             onToggleUsbTethering = viewModel::toggleUsbTethering,
                             onToggleDirectUsbNcm = viewModel::toggleDirectUsbNcm,
@@ -613,15 +620,21 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             isLoadingSsaidBackups = isLoadingSsaidBackups,
                             appSsaidJobState = appSsaidJobState,
                             directAppStreamState = directAppStreamState,
+                            remotePeerBackups = remotePeerBackups,
+                            isLoadingRemotePeerBackups = isLoadingRemotePeerBackups,
+                            remotePeerBackupsSourceIp = remotePeerBackupsSourceIp,
                             onRefreshSsaidApps = viewModel::loadSsaidInstalledApps,
                             onRefreshSsaidBackups = viewModel::loadSsaidBackups,
                             onStartAppSsaidBackup = viewModel::startAppSsaidBackup,
                             onStartAppSsaidBackupAndSend = viewModel::startAppSsaidBackupAndSend,
                             onStartZeroTempDirectAppStream = viewModel::startZeroTempDirectAppStream,
+                            onFetchRemotePeerBackups = viewModel::fetchRemoteAppBackupsFromPeer,
+                            onPullAndRestoreRemoteBackups = viewModel::pullAndRestoreRemoteAppBackups,
+                            onPushSavedBackupsAndRestoreOnPeer = viewModel::pushSavedBackupsAndRestoreOnPeer,
                             onCancelDirectAppStream = viewModel::cancelDirectAppStream,
                             onToggleDirectAppStreamReceiver = viewModel::toggleDirectAppStreamReceiver,
                             onSendSsaidBackupsToDevice = viewModel::sendSelectedSsaidBackupsToDevice,
-                            onStartAppSsaidRestore = viewModel::startAppSsaidRestore,
+                            onStartAppSsaidRestore = { list, opts -> viewModel.startAppSsaidRestore(list, opts) },
                             onCancelAppSsaidJob = viewModel::cancelAppSsaidJob,
                             onDeleteAppSsaidBackup = viewModel::deleteAppSsaidBackup,
                             onQueueSsaidBackupsToSend = {

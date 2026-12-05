@@ -12,6 +12,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
@@ -23,6 +24,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
@@ -210,6 +212,11 @@ class RootTurboStreamEngine(
         private const val DIRECT_BATCH_MAX_FILES = 120
         private const val DIRECT_BATCH_MAX_BYTES = 32L * 1024L * 1024L
         private const val DIRECT_COMPRESS_MAX_FILE_BYTES = 4L * 1024L * 1024L
+        // Small files (<512 KB, e.g. 40k+ WhatsApp images/stickers/voice notes) stream ~20x faster via
+        // parallel Zero-FUSE tar batches directly under /data/media/0 instead of per-file FUSE open/close.
+        private const val SMALL_FILE_TAR_THRESHOLD_BYTES = 512L * 1024L
+        private const val SMALL_TAR_BATCH_MAX_FILES = 900
+        private const val SMALL_TAR_BATCH_MAX_BYTES = 64L * 1024L * 1024L
 
         private const val SECTION_INTERNAL_STORAGE: Byte = 1
         private const val SECTION_ANDROID_DATA: Byte = 2
@@ -236,7 +243,8 @@ class RootTurboStreamEngine(
             "mp4", "mkv", "mov", "webm", "m4v", "avi", "3gp", "ts",
             "mp3", "aac", "m4a", "ogg", "opus", "flac", "wma",
             "zip", "7z", "rar", "gz", "tgz", "bz2", "xz", "zst", "lz4",
-            "apk", "apks", "xapk", "aab", "obb", "jar", "pdf", "iso", "dmg", "webp"
+            "apk", "apks", "xapk", "aab", "obb", "jar", "pdf", "iso", "dmg",
+            "crypt12", "crypt14", "crypt15", "enc"
         )
 
         internal fun isPreCompressedFile(path: String): Boolean {
@@ -259,7 +267,8 @@ class RootTurboStreamEngine(
     private var activeServerSocket: ServerSocket? = null
     private val activeSockets = CopyOnWriteArrayList<Socket>()
     private val activeProcesses = CopyOnWriteArrayList<Process>()
-    private val cancelFlag = AtomicBoolean(false)
+    private val senderCancelFlag = AtomicBoolean(false)
+    private val receiverStopFlag = AtomicBoolean(false)
 
     private val receiveSessions = ConcurrentHashMap<String, ReceiveCloneContext>()
 
@@ -270,6 +279,7 @@ class RootTurboStreamEngine(
         val sessionId: String,
         val handshake: RootTurboHandshakeDto,
         val startedAtMs: Long,
+        val cancelled: AtomicBoolean = AtomicBoolean(false),
         val totalReceivedBytes: AtomicLong = AtomicLong(0L),
         val totalPlannedBytes: AtomicLong = AtomicLong(0L),
         val totalPlannedFiles: AtomicInteger = AtomicInteger(0),
@@ -364,7 +374,7 @@ class RootTurboStreamEngine(
 
     fun startReceiver() {
         if (receiverJob?.isActive == true) return
-        cancelFlag.set(false)
+        receiverStopFlag.set(false)
         receiverJob = scope.launch(Dispatchers.IO) {
             try {
                 val server = ServerSocket().apply {
@@ -393,7 +403,7 @@ class RootTurboStreamEngine(
                     }
                 }
             } catch (e: Exception) {
-                if (!cancelFlag.get()) {
+                if (!receiverStopFlag.get()) {
                     _state.value = _state.value.copy(
                         isRunning = false,
                         isReceiverArmed = false,
@@ -404,7 +414,7 @@ class RootTurboStreamEngine(
             } finally {
                 runCatching { activeServerSocket?.close() }
                 activeServerSocket = null
-                if (!cancelFlag.get() && _state.value.phase == RootClonePhase.LISTENING) {
+                if (!receiverStopFlag.get() && _state.value.phase == RootClonePhase.LISTENING) {
                     _state.value = _state.value.copy(isReceiverArmed = false, phase = RootClonePhase.IDLE)
                 }
             }
@@ -412,7 +422,8 @@ class RootTurboStreamEngine(
     }
 
     fun stopReceiver() {
-        cancelFlag.set(true)
+        receiverStopFlag.set(true)
+        receiveSessions.values.forEach { it.cancelled.set(true) }
         activeProcesses.forEach { runCatching { it.destroyForcibly() } }
         activeProcesses.clear()
         activeSockets.forEach { runCatching { it.close() } }
@@ -431,8 +442,10 @@ class RootTurboStreamEngine(
     }
 
     fun cancelActiveTransfer() {
-        cancelFlag.set(true)
-        clearCheckpoint()
+        senderCancelFlag.set(true)
+        // Cancel any active receive session WITHOUT poisoning future incoming sessions on an armed receiver,
+        // and KEEP the saved checkpoint on disk so the user can resume via Delta Sync immediately.
+        receiveSessions.values.forEach { it.cancelled.set(true) }
         activeProcesses.forEach { runCatching { it.destroyForcibly() } }
         activeProcesses.clear()
         activeSockets.forEach { runCatching { it.close() } }
@@ -445,7 +458,11 @@ class RootTurboStreamEngine(
             boostActive = false,
             phase = if (_state.value.isReceiverArmed) RootClonePhase.LISTENING else RootClonePhase.CANCELLED,
             bytesPerSecond = 0L,
-            currentSectionLabel = "Transfer cancelled"
+            currentSectionLabel = if (_state.value.isReceiverArmed) {
+                "Transfer cancelled — receiver still armed for Delta Sync resume"
+            } else {
+                "Transfer cancelled — tap Resume or Start Clone (Delta Sync) to continue where you left off"
+            }
         )
     }
 
@@ -456,7 +473,7 @@ class RootTurboStreamEngine(
     ) {
         if (senderJob?.isActive == true) return
         if (!options.hasAnythingSelected) return
-        cancelFlag.set(false)
+        senderCancelFlag.set(false)
 
         val primaryIp = targetIp.trim()
         val secondaryIp = options.secondaryTargetIp.trim().takeIf { it.isNotEmpty() && it != primaryIp }
@@ -718,6 +735,25 @@ class RootTurboStreamEngine(
                     )
                 }
 
+                // Enqueue AppBundle tasks (e.g. com.whatsapp /data/data + APKs) BEFORE bulk media tail so one worker
+                // runs them in parallel alongside the other workers instead of causing a single-threaded stall at 90%.
+                if (allPackages.isNotEmpty()) {
+                    reportProgress(0L, RootClonePhase.INDEXING, "Measuring ${allPackages.size} selected app(s)...", true)
+                    val appBytes = estimateSelectedPackagesBytes(allPackages)
+                    if (appBytes > 0L) {
+                        totalPlannedBytes.addAndGet(appBytes)
+                    }
+                    totalPlannedFiles.addAndGet(allPackages.size)
+                    for (pkg in allPackages) {
+                        taskQueue.trySend(
+                            CloneWorkTask.AppBundle(
+                                packageName = pkg,
+                                allowCompression = options.compressAppData
+                            )
+                        )
+                    }
+                }
+
                 if (options.includeWhatsAppFull) {
                     enqueueDirectoryWork(
                         scopeId = SCOPE_WHATSAPP_MEDIA,
@@ -726,7 +762,8 @@ class RootTurboStreamEngine(
                         phase = RootClonePhase.CLONING_WHATSAPP,
                         displayName = "WhatsApp Backups & Media",
                         skipExisting = options.skipExistingFiles,
-                        allowCompression = options.compressAppData,
+                        // WhatsApp photos/videos/voice notes/crypt14-15 backups are already compressed/encrypted
+                        allowCompression = false,
                         ctrlOut = ctrlOut,
                         ctrlInp = ctrlInp,
                         taskQueue = taskQueue,
@@ -751,24 +788,6 @@ class RootTurboStreamEngine(
                         skippedFilesCount = skippedFilesCount,
                         skippedBytesSaved = skippedBytesSaved,
                         reportProgress = ::reportProgress
-                    )
-                }
-
-                if (allPackages.isNotEmpty()) {
-                    reportProgress(0L, RootClonePhase.INDEXING, "Measuring ${allPackages.size} selected app(s)...", true)
-                    val appBytes = estimateSelectedPackagesBytes(allPackages)
-                    if (appBytes > 0L) {
-                        totalPlannedBytes.addAndGet(appBytes)
-                    }
-                    totalPlannedFiles.addAndGet(allPackages.size)
-                }
-
-                for (pkg in allPackages) {
-                    taskQueue.trySend(
-                        CloneWorkTask.AppBundle(
-                            packageName = pkg,
-                            allowCompression = options.compressAppData
-                        )
                     )
                 }
                 taskQueue.close()
@@ -911,10 +930,10 @@ class RootTurboStreamEngine(
                     isRunning = false,
                     isSending = false,
                     boostActive = false,
-                    phase = if (cancelFlag.get()) RootClonePhase.CANCELLED else RootClonePhase.FAILED,
+                    phase = if (senderCancelFlag.get()) RootClonePhase.CANCELLED else RootClonePhase.FAILED,
                     bytesPerSecond = 0L,
-                    errorMessage = if (cancelFlag.get()) null else msg,
-                    currentSectionLabel = if (cancelFlag.get()) "Clone cancelled" else "Failed: $msg"
+                    errorMessage = if (senderCancelFlag.get()) null else msg,
+                    currentSectionLabel = if (senderCancelFlag.get()) "Clone cancelled" else "Failed: $msg"
                 )
                 appendLog("Error: $msg")
             } finally {
@@ -1059,7 +1078,7 @@ class RootTurboStreamEngine(
 
         for (entry in localEntries) {
             val remote = remoteMap[entry.relativePath]
-            if (remote != null && remote.first == entry.size && abs(remote.second - entry.mtimeSec) <= 2L) {
+            if (isRemoteFileUnchanged(entry, remote)) {
                 localSkipped++
                 localSavedBytes += entry.size
             } else {
@@ -1074,10 +1093,10 @@ class RootTurboStreamEngine(
         if (localSkipped > 0) {
             skippedFilesCount.addAndGet(localSkipped)
             skippedBytesSaved.addAndGet(localSavedBytes)
-            reportProgress(0L, RootClonePhase.INDEXING, "Skipped $localSkipped unchanged files in $displayName", true)
-            appendLog("$displayName: skipping $localSkipped unchanged (${NetworkUtils.formatBytes(localSavedBytes)}), queuing ${toTransfer.size} file(s) (${NetworkUtils.formatBytes(plannedScopeBytes)}) for zero-fork direct streaming")
+            reportProgress(0L, RootClonePhase.INDEXING, "Delta Sync skipped $localSkipped unchanged files in $displayName", true)
+            appendLog("$displayName: receiver has ${remoteMap.size} file(s) • skipping $localSkipped identical (${NetworkUtils.formatBytes(localSavedBytes)}), sending ${toTransfer.size} remaining (${NetworkUtils.formatBytes(plannedScopeBytes)})")
         } else {
-            appendLog("$displayName: queuing ${toTransfer.size} file(s) (${NetworkUtils.formatBytes(plannedScopeBytes)}) for zero-fork direct streaming")
+            appendLog("$displayName: receiver has ${remoteMap.size} file(s) • queuing ${toTransfer.size} file(s) (${NetworkUtils.formatBytes(plannedScopeBytes)}) for zero-fork direct streaming")
         }
 
         if (toTransfer.isEmpty()) return
@@ -1102,13 +1121,29 @@ class RootTurboStreamEngine(
         allowCompression: Boolean,
         taskQueue: Channel<CloneWorkTask>
     ) {
-        // Largest files first so parallel workers saturate USB 3.2 + Wi-Fi 6 immediately without tail stalls
-        val sorted = entries.sortedByDescending { it.size }
+        val cleanEntries = entries.filter { !it.relativePath.contains('\n') && !it.relativePath.contains('\r') }
+        // Hybrid Turbo Split:
+        // - Large files (>= 512 KB) in normal storage -> Zero-Fork Direct Binary (largest first)
+        // - Small files (< 512 KB, e.g. tens of thousands of WhatsApp stickers/images/voice notes) OR protected
+        //   Android/data paths -> Parallel Zero-FUSE TarBatch directly under /data/media/0 (eliminates FUSE open/close
+        //   latency and prevents per-file `su cat` forks).
+        val useZeroFuseTarForAll = sectionType == SECTION_ANDROID_DATA
+        val largeDirectEntries = mutableListOf<IndexedFileEntry>()
+        val smallZeroFuseEntries = mutableListOf<IndexedFileEntry>()
+        for (entry in cleanEntries) {
+            if (!useZeroFuseTarForAll && entry.size >= SMALL_FILE_TAR_THRESHOLD_BYTES) {
+                largeDirectEntries.add(entry)
+            } else {
+                smallZeroFuseEntries.add(entry)
+            }
+        }
+
+        // 1) Enqueue large files largest-first for immediate line-rate saturation
+        val sortedLarge = largeDirectEntries.sortedByDescending { it.size }
         var currentBatch = mutableListOf<IndexedFileEntry>()
         var currentBytes = 0L
         var batchIdx = 1
-        for (entry in sorted) {
-            if (entry.relativePath.contains('\n') || entry.relativePath.contains('\r')) continue
+        for (entry in sortedLarge) {
             currentBatch.add(entry)
             currentBytes += entry.size
             if (currentBatch.size >= DIRECT_BATCH_MAX_FILES || currentBytes >= DIRECT_BATCH_MAX_BYTES) {
@@ -1138,6 +1173,48 @@ class RootTurboStreamEngine(
                     allowCompression = allowCompression
                 )
             )
+        }
+
+        // 2) Enqueue small files & restricted Android/data files in parallel Zero-FUSE tar batches
+        //    (raw uncompressed for WhatsApp media so CPU never bottlenecks on already-compressed media)
+        if (smallZeroFuseEntries.isNotEmpty()) {
+            val tarAllowCompress = allowCompression && sectionType != SECTION_WHATSAPP_MEDIA
+            var tarPaths = mutableListOf<String>()
+            var tarBytes = 0L
+            var tarBatchIdx = 1
+            for (entry in smallZeroFuseEntries) {
+                tarPaths.add(entry.relativePath)
+                tarBytes += entry.size
+                if (tarPaths.size >= SMALL_TAR_BATCH_MAX_FILES || tarBytes >= SMALL_TAR_BATCH_MAX_BYTES) {
+                    taskQueue.trySend(
+                        CloneWorkTask.TarBatch(
+                            sectionType = sectionType,
+                            baseDir = baseDir,
+                            phase = phase,
+                            label = "Zero-FUSE turbo batch $displayName (#$tarBatchIdx • ${tarPaths.size} files)...",
+                            relativePaths = tarPaths,
+                            allowCompression = tarAllowCompress,
+                            fileCount = tarPaths.size
+                        )
+                    )
+                    tarBatchIdx++
+                    tarPaths = mutableListOf()
+                    tarBytes = 0L
+                }
+            }
+            if (tarPaths.isNotEmpty()) {
+                taskQueue.trySend(
+                    CloneWorkTask.TarBatch(
+                        sectionType = sectionType,
+                        baseDir = baseDir,
+                        phase = phase,
+                        label = "Zero-FUSE turbo batch $displayName (#$tarBatchIdx • ${tarPaths.size} files)...",
+                        relativePaths = tarPaths,
+                        allowCompression = tarAllowCompress,
+                        fileCount = tarPaths.size
+                    )
+                )
+            }
         }
     }
 
@@ -1230,7 +1307,7 @@ class RootTurboStreamEngine(
             val toTransfer = mutableListOf<IndexedFileEntry>()
             for (entry in entries) {
                 val remote = remoteMap[entry.relativePath]
-                if (remote != null && remote.first == entry.size && abs(remote.second - entry.mtimeSec) <= 2L) {
+                if (isRemoteFileUnchanged(entry, remote)) {
                     totalSkipped++
                     totalSaved += entry.size
                 } else {
@@ -1257,9 +1334,33 @@ class RootTurboStreamEngine(
         }
     }
 
+    /**
+     * Determines whether an existing file on the receiver matches the sender's file for Delta Sync.
+     * - Primary check: identical byte size and mtime within 2 seconds.
+     * - Android FUSE fallback: Android 11+ FUSE blocks non-root `File.setLastModified()`, so files
+     *   written by earlier runs may carry the transfer timestamp (newer than sender's mtime) while
+     *   having the exact final byte size. Because incomplete transfers either have a smaller size or
+     *   stay inside `.lp_part` temp files (excluded from indexing), an identical non-zero byte size
+     *   with `remoteMtime >= senderMtime - 2s` confirms the file was already copied intact and has
+     *   NOT been modified on the sender since.
+     */
+    private fun isRemoteFileUnchanged(
+        entry: IndexedFileEntry,
+        remote: Pair<Long, Long>?
+    ): Boolean {
+        if (remote == null) return false
+        val (remoteSize, remoteMtime) = remote
+        if (remoteSize != entry.size) return false
+        if (abs(remoteMtime - entry.mtimeSec) <= 2L) return true
+        if (entry.size > 0L && entry.mtimeSec > 0L && remoteMtime >= entry.mtimeSec - 2L) {
+            return true
+        }
+        return false
+    }
+
     private suspend fun scanLocalIndexForScope(scopeId: Byte): List<IndexedFileEntry> {
         val cmd = buildIndexShellCommand(scopeId, rootBaseDir = SENDER_STORAGE_ROOT)
-        val res = rootManager.runRootCommand(cmd, timeoutSeconds = 90)
+        val res = rootManager.runRootCommand(cmd, timeoutSeconds = 180)
         if (!res.isSuccess && res.stdout.isBlank()) return emptyList()
         return parseRawIndexLines(res.stdout)
     }
@@ -1269,7 +1370,7 @@ class RootTurboStreamEngine(
         return when (scopeId) {
             SCOPE_INTERNAL_STORAGE -> """
                 cd $qBase 2>/dev/null || exit 0
-                find . -type f ! -path './Android/data/*' ! -path './Android/obb/*' ! -path './Android/media/com.whatsapp/*' ! -path './.trashed*' ! -path './.thumbnails/*' -print0 2>/dev/null | xargs -0 stat -c '%s|%Y|%n' 2>/dev/null || true
+                find . -type f ! -name '*.lp_part' ! -path './Android/data/*' ! -path './Android/obb/*' ! -path './Android/media/com.whatsapp/*' ! -path './WhatsApp/*' ! -path './.trashed*' ! -path './.thumbnails/*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
             """.trimIndent()
 
             SCOPE_ANDROID_DATA -> """
@@ -1278,13 +1379,13 @@ class RootTurboStreamEngine(
                 [ -d "Android/data" ] && TARGETS="${'$'}TARGETS Android/data"
                 [ -d "Android/obb" ] && TARGETS="${'$'}TARGETS Android/obb"
                 if [ -n "${'$'}TARGETS" ]; then
-                    find ${'$'}TARGETS -type f -print0 2>/dev/null | xargs -0 stat -c '%s|%Y|%n' 2>/dev/null || true
+                    find ${'$'}TARGETS -type f ! -name '*.lp_part' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
                 fi
             """.trimIndent()
 
             SCOPE_SELECTED_ENTRIES -> """
                 cd $qBase 2>/dev/null || exit 0
-                find . -type f ! -path './.trashed*' ! -path './.thumbnails*' -print0 2>/dev/null | xargs -0 stat -c '%s|%Y|%n' 2>/dev/null || true
+                find . -type f ! -name '*.lp_part' ! -path './.trashed*' ! -path './.thumbnails*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
             """.trimIndent()
 
             else -> """
@@ -1293,7 +1394,7 @@ class RootTurboStreamEngine(
                 [ -d "Android/media/com.whatsapp" ] && TARGETS="${'$'}TARGETS Android/media/com.whatsapp"
                 [ -d "WhatsApp" ] && TARGETS="${'$'}TARGETS WhatsApp"
                 if [ -n "${'$'}TARGETS" ]; then
-                    find ${'$'}TARGETS -type f -print0 2>/dev/null | xargs -0 stat -c '%s|%Y|%n' 2>/dev/null || true
+                    find ${'$'}TARGETS -type f ! -name '*.lp_part' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
                 fi
             """.trimIndent()
         }
@@ -1635,17 +1736,20 @@ class RootTurboStreamEngine(
                 else -> throw IllegalStateException("Unsupported Root Turbo protocol magic")
             }
         } catch (e: Exception) {
-            if (!cancelFlag.get() && e !is EOFException) {
+            val isExpectedDisconnect = receiverStopFlag.get() ||
+                e is EOFException ||
+                e is CancellationException
+            if (!isExpectedDisconnect) {
                 val msg = e.message ?: "Root Turbo receive interrupted"
                 _state.value = _state.value.copy(
                     isRunning = false,
                     boostActive = false,
-                    phase = RootClonePhase.FAILED,
+                    phase = if (_state.value.isReceiverArmed) RootClonePhase.LISTENING else RootClonePhase.FAILED,
                     bytesPerSecond = 0L,
                     errorMessage = msg,
-                    currentSectionLabel = "Receive failed: $msg"
+                    currentSectionLabel = "Receive interrupted ($msg) — receiver ready for Delta Sync resume"
                 )
-                appendLog("Receive error: $msg")
+                appendLog("Receive interrupted: $msg")
             }
         } finally {
             untrackSocket(client)
@@ -1699,7 +1803,7 @@ class RootTurboStreamEngine(
         out.flush()
 
         try {
-            while (coroutineContext.isActive && !cancelFlag.get()) {
+            while (coroutineContext.isActive && !receiverStopFlag.get() && !ctx.cancelled.get()) {
                 val cmd = try {
                     inp.readByte()
                 } catch (_: EOFException) {
@@ -1711,8 +1815,10 @@ class RootTurboStreamEngine(
                         reportReceiveProgress(ctx, 0L, RootClonePhase.INDEXING, "Scanning LocalPulse index for incremental resume...", true)
                         val rawStdout = rootManager.runRootCommand(
                             buildIndexShellCommand(scopeId, rootBaseDir = RECEIVER_CLONE_ROOT),
-                            timeoutSeconds = 90
+                            timeoutSeconds = 180
                         ).stdout
+                        val indexedCount = rawStdout.lineSequence().count { it.isNotBlank() }
+                        appendLog("Delta Sync index (scope $scopeId): found $indexedCount existing file(s) in LocalPulse/")
                         val compressed = compressIndexBytes(rawStdout)
                         out.writeInt(compressed.size)
                         if (compressed.isNotEmpty()) out.write(compressed)
@@ -1787,7 +1893,7 @@ class RootTurboStreamEngine(
 
         val inflater = Inflater(true)
         try {
-            while (coroutineContext.isActive && !cancelFlag.get()) {
+            while (coroutineContext.isActive && !receiverStopFlag.get() && !ctx.cancelled.get()) {
                 val sectionType = try {
                     inp.readByte()
                 } catch (_: EOFException) {
@@ -1846,7 +1952,7 @@ class RootTurboStreamEngine(
         )
         appendLog("Accepted Root Turbo stream from ${handshake.senderAlias} ($remoteIp)")
 
-        while (coroutineContext.isActive && !cancelFlag.get()) {
+        while (coroutineContext.isActive && !receiverStopFlag.get() && !ctx.cancelled.get()) {
             val sectionType = try {
                 inp.readByte()
             } catch (_: EOFException) {
@@ -1924,6 +2030,7 @@ class RootTurboStreamEngine(
                     isV2Chunked = isV2Chunked,
                     inflater = inflater,
                     compressionSavedBytes = ctx.compressionSavedBytes,
+                    sessionCancelled = ctx.cancelled,
                     onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.STREAMING_STORAGE, "Dumping Internal Storage → LocalPulse/...", false) }
                 )
             }
@@ -1937,6 +2044,7 @@ class RootTurboStreamEngine(
                     isV2Chunked = isV2Chunked,
                     inflater = inflater,
                     compressionSavedBytes = ctx.compressionSavedBytes,
+                    sessionCancelled = ctx.cancelled,
                     onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.STREAMING_ANDROID_DATA, "Dumping Android/data & OBB → LocalPulse/...", false) }
                 )
             }
@@ -1950,6 +2058,7 @@ class RootTurboStreamEngine(
                     isV2Chunked = isV2Chunked,
                     inflater = inflater,
                     compressionSavedBytes = ctx.compressionSavedBytes,
+                    sessionCancelled = ctx.cancelled,
                     onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.STREAMING_SELECTED, "Dumping selected files & folders → LocalPulse/...", false) }
                 )
             }
@@ -1963,6 +2072,7 @@ class RootTurboStreamEngine(
                     isV2Chunked = isV2Chunked,
                     inflater = inflater,
                     compressionSavedBytes = ctx.compressionSavedBytes,
+                    sessionCancelled = ctx.cancelled,
                     onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.CLONING_WHATSAPP, "Dumping WhatsApp Media & Backups → LocalPulse/...", false) }
                 )
             }
@@ -2062,9 +2172,10 @@ class RootTurboStreamEngine(
 
     /**
      * Zero-Fork Receiver for `SECTION_DIRECT_FILES`:
-     * Writes incoming framed files directly into `/storage/emulated/0/LocalPulse/...` using 2 MB buffered
-     * FileOutputStream (zero `su` forks, zero `tar`, zero mid-transfer `sync` stalls), falling back to a
-     * root pipe only if the app lacks direct write permission to the target directory.
+     * Writes incoming framed files atomically via `.lp_part` staging into `/storage/emulated/0/LocalPulse/...`
+     * (so cancelling mid-file NEVER leaves a partial file at the final path), and batch-restores exact UTC
+     * modification timestamps via root `touch -t` on `/data/media/0/LocalPulse` whenever Android FUSE blocks
+     * `File.setLastModified()` so Delta Sync reliably skips already-transferred files after any cancel/resume.
      */
     private suspend fun receiveDirectFilesSection(
         ctx: ReceiveCloneContext,
@@ -2076,78 +2187,153 @@ class RootTurboStreamEngine(
         runCatching { emulatedCloneRoot.mkdirs() }
         val ioBuf = ByteArray(CHUNK_BUF_BYTES)
         val outBuf = ByteArray(CHUNK_BUF_BYTES)
+        val pendingMtimeFixes = ArrayList<Pair<String, Long>>(DIRECT_BATCH_MAX_FILES)
 
         reportReceiveProgress(ctx, 0L, RootClonePhase.STREAMING_STORAGE, sectionLabel, true)
 
-        while (coroutineContext.isActive && !cancelFlag.get()) {
-            val relLen = inp.readInt()
-            if (relLen <= 0) break
-            val relBytes = ByteArray(relLen.coerceAtMost(8192))
-            inp.readFully(relBytes)
-            val relPath = String(relBytes, Charsets.UTF_8).trimStart('/')
-            val mtimeSec = inp.readLong()
-            val originalSize = inp.readLong().coerceAtLeast(0L)
-            val flags = inp.readByte()
-            val payloadSize = inp.readLong().coerceAtLeast(0L)
+        try {
+            while (coroutineContext.isActive && !receiverStopFlag.get() && !ctx.cancelled.get()) {
+                val relLen = inp.readInt()
+                if (relLen <= 0) break
+                val relBytes = ByteArray(relLen.coerceAtMost(8192))
+                inp.readFully(relBytes)
+                val relPath = String(relBytes, Charsets.UTF_8).trimStart('/')
+                val mtimeSec = inp.readLong()
+                val originalSize = inp.readLong().coerceAtLeast(0L)
+                val flags = inp.readByte()
+                val payloadSize = inp.readLong().coerceAtLeast(0L)
 
-            if (relPath.isEmpty() || relPath.contains("..")) {
-                skipDataInput(inp, payloadSize, ioBuf)
-                continue
-            }
-
-            val destFile = File(emulatedCloneRoot, relPath)
-            val directOut = runCatching {
-                destFile.parentFile?.mkdirs()
-                BufferedOutputStream(java.io.FileOutputStream(destFile), CHUNK_BUF_BYTES)
-            }.getOrNull()
-
-            if (directOut != null) {
-                directOut.use { sink ->
-                    writeIncomingDirectPayload(
-                        inp = inp,
-                        sink = sink,
-                        flags = flags,
-                        payloadSize = payloadSize,
-                        inflater = inflater,
-                        ioBuf = ioBuf,
-                        outBuf = outBuf,
-                        compressionSavedBytes = ctx.compressionSavedBytes,
-                        onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.STREAMING_STORAGE, sectionLabel, false) }
-                    )
-                    sink.flush()
+                if (relPath.isEmpty() || relPath.contains("..")) {
+                    skipDataInput(inp, payloadSize, ioBuf)
+                    continue
                 }
-                if (mtimeSec > 0L) {
-                    runCatching { destFile.setLastModified(mtimeSec * 1000L) }
-                }
-            } else {
-                // Root fallback when receiver lacks MANAGE_EXTERNAL_STORAGE
-                val rootDest = "$RECEIVER_CLONE_ROOT/$relPath"
-                val parentRoot = rootDest.substringBeforeLast('/')
-                val qParent = rootManager.shellQuote(parentRoot)
-                val qDest = rootManager.shellQuote(rootDest)
-                val cmd = "mkdir -p $qParent && cat > $qDest"
-                val proc = rootManager.buildRootProcess(cmd).start()
-                trackProcess(proc)
-                try {
-                    BufferedOutputStream(proc.outputStream, CHUNK_BUF_BYTES).use { sink ->
-                        writeIncomingDirectPayload(
-                            inp = inp,
-                            sink = sink,
-                            flags = flags,
-                            payloadSize = payloadSize,
-                            inflater = inflater,
-                            ioBuf = ioBuf,
-                            outBuf = outBuf,
-                            compressionSavedBytes = ctx.compressionSavedBytes,
-                            onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.STREAMING_STORAGE, sectionLabel, false) }
-                        )
-                        sink.flush()
+
+                val destFile = File(emulatedCloneRoot, relPath)
+                val partFile = File(destFile.parentFile, "${destFile.name}.lp_part")
+                val directOut = runCatching {
+                    destFile.parentFile?.mkdirs()
+                    val rawFos = java.io.FileOutputStream(partFile)
+                    // Avoid allocating a 2 MB BufferedOutputStream per small file (prevents GC thrashing!)
+                    if (originalSize <= CHUNK_BUF_BYTES.toLong()) {
+                        rawFos
+                    } else {
+                        BufferedOutputStream(rawFos, 256 * 1024)
                     }
-                    runCatching { proc.waitFor() }
-                } finally {
-                    untrackProcess(proc)
-                    runCatching { proc.destroyForcibly() }
+                }.getOrNull()
+
+                if (directOut != null) {
+                    var writeCompleted = false
+                    try {
+                        directOut.use { sink ->
+                            writeIncomingDirectPayload(
+                                inp = inp,
+                                sink = sink,
+                                flags = flags,
+                                payloadSize = payloadSize,
+                                inflater = inflater,
+                                ioBuf = ioBuf,
+                                outBuf = outBuf,
+                                compressionSavedBytes = ctx.compressionSavedBytes,
+                                onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.STREAMING_STORAGE, sectionLabel, false) }
+                            )
+                            sink.flush()
+                        }
+                        writeCompleted = true
+                    } finally {
+                        if (!writeCompleted) {
+                            runCatching { partFile.delete() }
+                        }
+                    }
+                    if (writeCompleted) {
+                        if (destFile.exists()) runCatching { destFile.delete() }
+                        val renamed = runCatching { partFile.renameTo(destFile) }.getOrDefault(false)
+                        if (!renamed) {
+                            // Cross-dir or FUSE rename edge fallback via root mv
+                            val qPart = rootManager.shellQuote("$RECEIVER_CLONE_ROOT/${relPath}.lp_part")
+                            val qDest = rootManager.shellQuote("$RECEIVER_CLONE_ROOT/$relPath")
+                            rootManager.runRootCommand("mv -f $qPart $qDest >/dev/null 2>&1 || true", timeoutSeconds = 10)
+                        }
+                        if (mtimeSec > 0L) {
+                            val applied = runCatching { destFile.setLastModified(mtimeSec * 1000L) }.getOrDefault(false)
+                            if (!applied) {
+                                pendingMtimeFixes.add(relPath to mtimeSec)
+                            }
+                        }
+                    }
+                } else {
+                    // Root fallback when receiver lacks MANAGE_EXTERNAL_STORAGE (atomic .lp_part -> mv)
+                    val rootDest = "$RECEIVER_CLONE_ROOT/$relPath"
+                    val rootPart = "$rootDest.lp_part"
+                    val parentRoot = rootDest.substringBeforeLast('/')
+                    val qParent = rootManager.shellQuote(parentRoot)
+                    val qPart = rootManager.shellQuote(rootPart)
+                    val qDest = rootManager.shellQuote(rootDest)
+                    val cmd = "mkdir -p $qParent && cat > $qPart"
+                    val proc = rootManager.buildRootProcess(cmd).start()
+                    trackProcess(proc)
+                    var rootWriteCompleted = false
+                    try {
+                        BufferedOutputStream(proc.outputStream, CHUNK_BUF_BYTES).use { sink ->
+                            writeIncomingDirectPayload(
+                                inp = inp,
+                                sink = sink,
+                                flags = flags,
+                                payloadSize = payloadSize,
+                                inflater = inflater,
+                                ioBuf = ioBuf,
+                                outBuf = outBuf,
+                                compressionSavedBytes = ctx.compressionSavedBytes,
+                                onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.STREAMING_STORAGE, sectionLabel, false) }
+                            )
+                            sink.flush()
+                        }
+                        val exit = runCatching { proc.waitFor() }.getOrDefault(-1)
+                        rootWriteCompleted = (exit == 0)
+                    } finally {
+                        untrackProcess(proc)
+                        runCatching { proc.destroyForcibly() }
+                        if (rootWriteCompleted) {
+                            rootManager.runRootCommand("mv -f $qPart $qDest >/dev/null 2>&1 || true", timeoutSeconds = 10)
+                            if (mtimeSec > 0L) {
+                                pendingMtimeFixes.add(relPath to mtimeSec)
+                            }
+                        } else {
+                            rootManager.runRootCommand("rm -f $qPart >/dev/null 2>&1 || true", timeoutSeconds = 5)
+                        }
+                    }
                 }
+            }
+        } finally {
+            // Even if cancelled mid-batch, flush exact UTC mtimes for all files that ALREADY completed
+            if (pendingMtimeFixes.isNotEmpty()) {
+                withContext(NonCancellable) {
+                    applyBatchedRootMtimes(pendingMtimeFixes)
+                }
+            }
+        }
+    }
+
+    /**
+     * Applies original sender mtimes directly on `/data/media/0/LocalPulse/...` in a single batched
+     * root shell call using POSIX/toybox `TZ=UTC touch -t YYYYMMDDHHMM.SS` so Android FUSE restrictions
+     * never break Delta Sync timestamp matching.
+     */
+    private suspend fun applyBatchedRootMtimes(entries: List<Pair<String, Long>>) {
+        if (entries.isEmpty()) return
+        val fmt = java.text.SimpleDateFormat("yyyyMMddHHmm.ss", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }
+        val script = buildString(entries.size * 72) {
+            for ((relPath, mtimeSec) in entries) {
+                if (mtimeSec <= 0L) continue
+                val stamp = fmt.format(java.util.Date(mtimeSec * 1000L))
+                val qPath = rootManager.shellQuote("$RECEIVER_CLONE_ROOT/$relPath")
+                append("TZ=UTC touch -t ").append(stamp).append(' ').append(qPath).append(" 2>/dev/null || true\n")
+            }
+        }
+        if (script.isNotBlank()) {
+            runCatching {
+                rootManager.runRootCommand(script, timeoutSeconds = 20)
             }
         }
     }
@@ -2316,6 +2502,7 @@ class RootTurboStreamEngine(
         isV2Chunked: Boolean,
         inflater: Inflater?,
         compressionSavedBytes: AtomicLong,
+        sessionCancelled: AtomicBoolean? = null,
         onBytes: (Long) -> Unit
     ): Long {
         val proc = rootManager.buildRootProcess(rootCommand).start()
@@ -2327,7 +2514,7 @@ class RootTurboStreamEngine(
             val procOut: OutputStream = BufferedOutputStream(proc.outputStream, CHUNK_BUF_BYTES)
             procOut.use { sink ->
                 while (true) {
-                    if (cancelFlag.get() || !coroutineContext.isActive) {
+                    if (receiverStopFlag.get() || sessionCancelled?.get() == true || !coroutineContext.isActive) {
                         throw CancellationException("Cancelled")
                     }
                     val chunkLen = inp.readInt()
@@ -2391,7 +2578,7 @@ class RootTurboStreamEngine(
         raw.filter { it.isLetterOrDigit() || it == '.' || it == '_' }.ifBlank { "unknown.app" }
 
     private suspend fun ensureActiveTransfer() {
-        if (cancelFlag.get() || !coroutineContext.isActive) {
+        if (senderCancelFlag.get() || !coroutineContext.isActive) {
             throw CancellationException("Root Turbo transfer cancelled")
         }
     }
