@@ -59,7 +59,6 @@ import com.example.network.NetworkUtils
 import com.example.ui.components.ActiveTransferCard
 import com.example.ui.components.RadarBeaconCanvas
 import com.example.ui.components.StatusPill
-import com.example.ui.components.UsbTetheringDetectedBanner
 import com.example.ui.theme.LocalPulseColors
 import com.example.ui.theme.MonoMetricStyle
 
@@ -172,19 +171,6 @@ fun ReceiveScreen(
                             )
                         }
                     }
-                }
-            }
-
-            // Auto-Detect USB Banner (opens Guided Non-Root USB Wizard)
-            if (usbCablePlugged || usbTetherEnabled || !usbTetherIp.isNullOrBlank()) {
-                item {
-                    UsbTetheringDetectedBanner(
-                        usbCablePlugged = usbCablePlugged,
-                        usbTetherEnabled = usbTetherEnabled,
-                        usbTetherIp = usbTetherIp,
-                        isBusy = isUsbActionBusy,
-                        onEnableOrScanUsb = onOpenUsbWizard
-                    )
                 }
             }
 

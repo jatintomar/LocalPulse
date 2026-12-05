@@ -29,9 +29,11 @@ data class InstalledAppSsaidInfo(
     val dataBytes: Long = 0L,
     val extDataBytes: Long = 0L,
     val obbBytes: Long = 0L,
+    val extMediaBytes: Long = 0L,
     val hasExistingBackup: Boolean = false
 ) {
-    val totalBytes: Long get() = apkBytes + dataBytes + extDataBytes + obbBytes
+    val totalBytes: Long get() = apkBytes + dataBytes + extDataBytes + obbBytes + extMediaBytes
+    val androidFolderBytes: Long get() = extDataBytes + obbBytes + extMediaBytes
 }
 
 data class AppSsaidBackupRecord(
@@ -48,6 +50,7 @@ data class AppSsaidBackupRecord(
     val hasDeData: Boolean = false,
     val hasExternalData: Boolean = false,
     val hasObb: Boolean = false,
+    val hasExternalMedia: Boolean = false,
     val backupDirPath: String
 )
 
@@ -360,7 +363,11 @@ class RootAppSsaidBackupManager(
                 if [ -d "/data/media/0/Android/obb/${'$'}pkg" ]; then
                     OBB_KB=${'$'}(du -sk "/data/media/0/Android/obb/${'$'}pkg" 2>/dev/null | awk '{print $1}')
                 fi
-                echo "${'$'}pkg|${'$'}{APK_KB:-0}|${'$'}{DATA_KB:-0}|${'$'}{EXT_KB:-0}|${'$'}{OBB_KB:-0}"
+                MEDIA_KB=0
+                if [ -d "/data/media/0/Android/media/${'$'}pkg" ]; then
+                    MEDIA_KB=${'$'}(du -sk "/data/media/0/Android/media/${'$'}pkg" 2>/dev/null | awk '{print $1}')
+                fi
+                echo "${'$'}pkg|${'$'}{APK_KB:-0}|${'$'}{DATA_KB:-0}|${'$'}{EXT_KB:-0}|${'$'}{OBB_KB:-0}|${'$'}{MEDIA_KB:-0}"
             done
         """.trimIndent()
 
@@ -369,7 +376,7 @@ class RootAppSsaidBackupManager(
 
         res.stdout.lineSequence().forEach { rawLine ->
             val parts = rawLine.trim().split('|')
-            if (parts.size < 5) return@forEach
+            if (parts.size < 6) return@forEach
             val pkg = parts[0].trim()
             if (pkg.isBlank() || pkg == context.packageName) return@forEach
 
@@ -377,6 +384,7 @@ class RootAppSsaidBackupManager(
             val dataBytes = (parts[2].toLongOrNull() ?: 0L) * 1024L
             val extBytes = (parts[3].toLongOrNull() ?: 0L) * 1024L
             val obbBytes = (parts[4].toLongOrNull() ?: 0L) * 1024L
+            val extMediaBytes = (parts[5].toLongOrNull() ?: 0L) * 1024L
 
             var label = pkg.substringAfterLast('.').replaceFirstChar { it.uppercaseChar() }
             var versionName = "1.0"
@@ -412,6 +420,7 @@ class RootAppSsaidBackupManager(
                     dataBytes = dataBytes,
                     extDataBytes = extBytes,
                     obbBytes = obbBytes,
+                    extMediaBytes = extMediaBytes,
                     hasExistingBackup = existingBackupPkgs.contains(pkg)
                 )
             )
@@ -424,35 +433,40 @@ class RootAppSsaidBackupManager(
     }
 
     /**
-     * Scans `/data/media/0/LocalPulse/AppBackups/` for saved app+SSAID backups.
+     * Scans `/data/media/0/LocalPulse/AppBackups/` plus received Normal-Mode folders
+     * (`/Download/LocalPulse/AppBackups` and `/Download/AppBackups`) so app backups sent
+     * from the first phone appear automatically on the second phone ready to restore.
      */
     suspend fun listAvailableBackups(): List<AppSsaidBackupRecord> = withContext(Dispatchers.IO) {
         val script = """
-            if [ ! -d "$APP_BACKUPS_ROOT" ]; then exit 0; fi
-            for dir in "$APP_BACKUPS_ROOT"/*; do
-                [ -d "${'$'}dir" ] || continue
-                PKG=${'$'}(basename "${'$'}dir")
-                SZ_KB=${'$'}(du -sk "${'$'}dir" 2>/dev/null | awk '{print $1}')
-                B64=""
-                if [ -f "${'$'}dir/manifest.json" ]; then
-                    B64=${'$'}(base64 "${'$'}dir/manifest.json" 2>/dev/null | tr -d '\n\r')
-                fi
-                HAS_APK=${'$'}([ -d "${'$'}dir/apks" ] && [ -n "${'$'}(ls "${'$'}dir/apks"/*.apk 2>/dev/null)" ] && echo 1 || echo 0)
-                HAS_DATA=${'$'}(( [ -f "${'$'}dir/data.tar.gz" ] || [ -f "${'$'}dir/data.tar" ] ) && echo 1 || echo 0)
-                HAS_DE=${'$'}(( [ -f "${'$'}dir/data_de.tar.gz" ] || [ -f "${'$'}dir/data_de.tar" ] ) && echo 1 || echo 0)
-                HAS_EXT=${'$'}(( [ -f "${'$'}dir/ext_data.tar.gz" ] || [ -f "${'$'}dir/ext_data.tar" ] ) && echo 1 || echo 0)
-                HAS_OBB=${'$'}(( [ -f "${'$'}dir/obb.tar.gz" ] || [ -f "${'$'}dir/obb.tar" ] ) && echo 1 || echo 0)
-                echo "BK|${'$'}PKG|${'$'}{SZ_KB:-0}|${'$'}HAS_APK|${'$'}HAS_DATA|${'$'}HAS_DE|${'$'}HAS_EXT|${'$'}HAS_OBB|${'$'}B64"
+            for ROOT_DIR in "$APP_BACKUPS_ROOT" "/data/media/0/Download/LocalPulse/AppBackups" "/data/media/0/Download/AppBackups"; do
+                [ -d "${'$'}ROOT_DIR" ] || continue
+                for dir in "${'$'}ROOT_DIR"/*; do
+                    [ -d "${'$'}dir" ] || continue
+                    PKG=${'$'}(basename "${'$'}dir")
+                    SZ_KB=${'$'}(du -sk "${'$'}dir" 2>/dev/null | awk '{print $1}')
+                    B64=""
+                    if [ -f "${'$'}dir/manifest.json" ]; then
+                        B64=${'$'}(base64 "${'$'}dir/manifest.json" 2>/dev/null | tr -d '\n\r')
+                    fi
+                    HAS_APK=${'$'}([ -d "${'$'}dir/apks" ] && [ -n "${'$'}(ls "${'$'}dir/apks"/*.apk 2>/dev/null)" ] && echo 1 || echo 0)
+                    HAS_DATA=${'$'}(( [ -f "${'$'}dir/data.tar.gz" ] || [ -f "${'$'}dir/data.tar" ] ) && echo 1 || echo 0)
+                    HAS_DE=${'$'}(( [ -f "${'$'}dir/data_de.tar.gz" ] || [ -f "${'$'}dir/data_de.tar" ] ) && echo 1 || echo 0)
+                    HAS_EXT=${'$'}(( [ -f "${'$'}dir/ext_data.tar.gz" ] || [ -f "${'$'}dir/ext_data.tar" ] ) && echo 1 || echo 0)
+                    HAS_OBB=${'$'}(( [ -f "${'$'}dir/obb.tar.gz" ] || [ -f "${'$'}dir/obb.tar" ] ) && echo 1 || echo 0)
+                    HAS_MEDIA=${'$'}(( [ -f "${'$'}dir/ext_media.tar.gz" ] || [ -f "${'$'}dir/ext_media.tar" ] ) && echo 1 || echo 0)
+                    echo "BK|${'$'}PKG|${'$'}{SZ_KB:-0}|${'$'}HAS_APK|${'$'}HAS_DATA|${'$'}HAS_DE|${'$'}HAS_EXT|${'$'}HAS_OBB|${'$'}HAS_MEDIA|${'$'}dir|${'$'}B64"
+                done
             done
         """.trimIndent()
 
         val res = rootManager.runRootCommand(script, timeoutSeconds = 20)
-        val records = mutableListOf<AppSsaidBackupRecord>()
+        val byPkg = LinkedHashMap<String, AppSsaidBackupRecord>()
 
         res.stdout.lineSequence().forEach { line ->
             if (!line.startsWith("BK|")) return@forEach
-            val parts = line.split('|', limit = 9)
-            if (parts.size < 9) return@forEach
+            val parts = line.split('|', limit = 11)
+            if (parts.size < 11) return@forEach
             val pkg = parts[1].trim()
             if (pkg.isBlank()) return@forEach
             val totalBytes = (parts[2].toLongOrNull() ?: 0L) * 1024L
@@ -461,7 +475,9 @@ class RootAppSsaidBackupManager(
             val hasDe = parts[5] == "1"
             val hasExt = parts[6] == "1"
             val hasObb = parts[7] == "1"
-            val b64 = parts[8].trim()
+            val hasExtMedia = parts[8] == "1"
+            val dirPath = parts[9].trim().ifBlank { "$APP_BACKUPS_ROOT/$pkg" }
+            val b64 = parts[10].trim()
 
             var label = pkg.substringAfterLast('.').replaceFirstChar { it.uppercaseChar() }
             var versionName = "1.0"
@@ -483,29 +499,32 @@ class RootAppSsaidBackupManager(
                 }
             }
 
-            if (hasApk || hasData || hasExt || hasObb || ssaid != null) {
-                records.add(
-                    AppSsaidBackupRecord(
-                        packageName = pkg,
-                        label = label,
-                        versionName = versionName,
-                        versionCode = versionCode,
-                        ssaid = ssaid,
-                        backedUpAtMs = backedUpAtMs,
-                        totalBytes = totalBytes,
-                        apkCount = apkCount,
-                        hasApk = hasApk,
-                        hasUserData = hasData,
-                        hasDeData = hasDe,
-                        hasExternalData = hasExt,
-                        hasObb = hasObb,
-                        backupDirPath = "$APP_BACKUPS_ROOT/$pkg"
-                    )
+            if (hasApk || hasData || hasExt || hasObb || hasExtMedia || ssaid != null) {
+                val candidate = AppSsaidBackupRecord(
+                    packageName = pkg,
+                    label = label,
+                    versionName = versionName,
+                    versionCode = versionCode,
+                    ssaid = ssaid,
+                    backedUpAtMs = backedUpAtMs,
+                    totalBytes = totalBytes,
+                    apkCount = apkCount,
+                    hasApk = hasApk,
+                    hasUserData = hasData,
+                    hasDeData = hasDe,
+                    hasExternalData = hasExt,
+                    hasObb = hasObb,
+                    hasExternalMedia = hasExtMedia,
+                    backupDirPath = dirPath
                 )
+                val existing = byPkg[pkg]
+                if (existing == null || candidate.backedUpAtMs > existing.backedUpAtMs) {
+                    byPkg[pkg] = candidate
+                }
             }
         }
 
-        records.sortedByDescending { it.backedUpAtMs }
+        byPkg.values.sortedByDescending { it.backedUpAtMs }
     }
 
     /**
@@ -556,7 +575,7 @@ class RootAppSsaidBackupManager(
                     val backupScript = buildString {
                         appendLine("set -e")
                         appendLine("mkdir -p $destQ")
-                        appendLine("rm -rf $destQ/apks $destQ/data.tar $destQ/data.tar.gz $destQ/data_de.tar $destQ/data_de.tar.gz $destQ/ext_data.tar $destQ/ext_data.tar.gz $destQ/obb.tar $destQ/obb.tar.gz")
+                        appendLine("rm -rf $destQ/apks $destQ/data.tar $destQ/data.tar.gz $destQ/data_de.tar $destQ/data_de.tar.gz $destQ/ext_data.tar $destQ/ext_data.tar.gz $destQ/obb.tar $destQ/obb.tar.gz $destQ/ext_media.tar $destQ/ext_media.tar.gz")
                         appendLine("am force-stop $pkgQ >/dev/null 2>&1 || true")
 
                         if (options.includeApk) {
@@ -586,6 +605,9 @@ class RootAppSsaidBackupManager(
                             appendLine("fi")
                             appendLine("if [ -d \"/data/media/0/Android/obb/$pkg\" ]; then")
                             appendLine("  tar -$tarFlags $destQ/obb.$tarExt -C \"/data/media/0/Android/obb/$pkg\" . 2>/dev/null || true")
+                            appendLine("fi")
+                            appendLine("if [ -d \"/data/media/0/Android/media/$pkg\" ]; then")
+                            appendLine("  tar -$tarFlags $destQ/ext_media.$tarExt -C \"/data/media/0/Android/media/$pkg\" . 2>/dev/null || true")
                             appendLine("fi")
                         }
 
@@ -791,6 +813,17 @@ class RootAppSsaidBackupManager(
                             appendLine("  chown -R media_rw:obb \"/data/media/0/Android/obb/$pkg\" >/dev/null 2>&1 || chown -R media_rw:media_rw \"/data/media/0/Android/obb/$pkg\" >/dev/null 2>&1 || true")
                             appendLine("  restorecon -RF \"/data/media/0/Android/obb/$pkg\" >/dev/null 2>&1 || true")
                             appendLine("fi")
+
+                            appendLine("if [ -f $srcQ/ext_media.tar.gz ] || [ -f $srcQ/ext_media.tar ]; then")
+                            appendLine("  mkdir -p \"/data/media/0/Android/media/$pkg\"")
+                            appendLine("  if [ -f $srcQ/ext_media.tar.gz ]; then")
+                            appendLine("    tar -xzf $srcQ/ext_media.tar.gz -C \"/data/media/0/Android/media/$pkg\" 2>/dev/null || true")
+                            appendLine("  else")
+                            appendLine("    tar -xf $srcQ/ext_media.tar -C \"/data/media/0/Android/media/$pkg\" 2>/dev/null || true")
+                            appendLine("  fi")
+                            appendLine("  chown -R media_rw:media_rw \"/data/media/0/Android/media/$pkg\" >/dev/null 2>&1 || true")
+                            appendLine("  restorecon -RF \"/data/media/0/Android/media/$pkg\" >/dev/null 2>&1 || true")
+                            appendLine("fi")
                         }
 
                         appendLine("am force-stop $pkgQ >/dev/null 2>&1 || true")
@@ -881,8 +914,12 @@ class RootAppSsaidBackupManager(
         if (packageName.isBlank() || packageName.contains("/") || packageName.contains("..")) {
             return@withContext false
         }
-        val target = "$APP_BACKUPS_ROOT/$packageName"
-        val res = rootManager.runRootCommand("rm -rf ${rootManager.shellQuote(target)} && sync", timeoutSeconds = 15)
+        val targets = listOf(
+            "$APP_BACKUPS_ROOT/$packageName",
+            "/data/media/0/Download/LocalPulse/AppBackups/$packageName",
+            "/data/media/0/Download/AppBackups/$packageName"
+        ).joinToString(" ") { rootManager.shellQuote(it) }
+        val res = rootManager.runRootCommand("rm -rf $targets && sync", timeoutSeconds = 15)
         res.isSuccess
     }
 
@@ -892,4 +929,7 @@ class RootAppSsaidBackupManager(
     }
 
     fun getAppBackupsDirectory(): File = File(APP_BACKUPS_SDCARD_PATH)
+
+    fun getAppBackupDirectoryForPackage(packageName: String): File =
+        File(APP_BACKUPS_SDCARD_PATH, packageName)
 }

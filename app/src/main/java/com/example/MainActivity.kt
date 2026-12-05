@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -128,6 +129,10 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     private fun dispatchIncomingShareIntent(intent: Intent?) {
         if (intent == null) return
+        if (intent.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED) {
+            transferViewModel.connectDirectUsbAoa()
+            return
+        }
         if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) return
 
         val collectedUris = LinkedHashSet<Uri>()
@@ -223,6 +228,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     val isLoadingSsaidApps by viewModel.isLoadingSsaidApps.collectAsStateWithLifecycle()
     val isLoadingSsaidBackups by viewModel.isLoadingSsaidBackups.collectAsStateWithLifecycle()
     val appSsaidJobState by viewModel.appSsaidJobState.collectAsStateWithLifecycle()
+    val directAppStreamState by viewModel.directAppStreamState.collectAsStateWithLifecycle()
     val rootTurboState by viewModel.rootTurboTransferState.collectAsStateWithLifecycle()
     val pendingRootCheckpoint by viewModel.pendingRootCloneCheckpoint.collectAsStateWithLifecycle()
     val wifiDirectState by viewModel.wifiDirectState.collectAsStateWithLifecycle()
@@ -233,6 +239,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     val externalVolumes by viewModel.externalVolumes.collectAsStateWithLifecycle()
     val externalCopyState by viewModel.externalCopyState.collectAsStateWithLifecycle()
     val storageXRayState by viewModel.storageXRayState.collectAsStateWithLifecycle()
+    val usbAoaState by viewModel.usbAoaState.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(PulseTab.RECEIVE) }
     var showManualConnectDialog by rememberSaveable { mutableStateOf(false) }
@@ -251,7 +258,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
 
     val usbTetherIp = remember(rootStatus.usbTetherIp, localIps) {
         rootStatus.usbTetherIp ?: localIps.firstOrNull {
-            it.startsWith("192.168.42.") || it.startsWith("192.168.47.") ||
+            it.startsWith("192.168.77.") || it.startsWith("192.168.42.") || it.startsWith("192.168.47.") ||
                 it.startsWith("192.168.48.") || it.startsWith("192.168.50.")
         }
     }
@@ -259,6 +266,8 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
         val prefix = usbTetherIp?.substringBeforeLast('.')
         discoveredDevices.filter { dev ->
             (prefix != null && dev.ip.startsWith("$prefix.")) ||
+                dev.ip == "127.0.0.1" ||
+                dev.ip.startsWith("192.168.77.") ||
                 dev.ip.startsWith("192.168.42.") ||
                 dev.ip.startsWith("192.168.47.") ||
                 dev.ip.startsWith("192.168.48.") ||
@@ -291,11 +300,12 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
         }
     }
 
-    // Keep the device screen on while any transfer (standard or Root Turbo) is actively in progress
+    // Keep the device screen on while any transfer (standard, Root Turbo, or Zero-Temp App Stream) is active
     val isTransferInProgress = remember(
         activeSendSession?.status,
         activeReceiveSession?.status,
-        rootTurboState.isRunning
+        rootTurboState.isRunning,
+        directAppStreamState.isRunning
     ) {
         val inProgressStates = setOf(
             SessionStatus.ACTIVE,
@@ -305,7 +315,8 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
         )
         (activeSendSession?.status in inProgressStates) ||
             (activeReceiveSession?.status in inProgressStates) ||
-            rootTurboState.isRunning
+            rootTurboState.isRunning ||
+            directAppStreamState.isRunning
     }
 
     DisposableEffect(context, isTransferInProgress) {
@@ -591,6 +602,7 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             onRefreshDiagnostics = viewModel::refreshRootDiagnostics,
                             onApplyKernelTurbo = viewModel::applyKernelTurbo,
                             onToggleUsbTethering = viewModel::toggleUsbTethering,
+                            onToggleDirectUsbNcm = viewModel::toggleDirectUsbNcm,
                             onToggleReceiver = viewModel::toggleRootReceiver,
                             onLoadInstalledApps = viewModel::loadInstalledApps,
                             onStartCloneSend = viewModel::startRootCloneSend,
@@ -600,9 +612,15 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             isLoadingSsaidApps = isLoadingSsaidApps,
                             isLoadingSsaidBackups = isLoadingSsaidBackups,
                             appSsaidJobState = appSsaidJobState,
+                            directAppStreamState = directAppStreamState,
                             onRefreshSsaidApps = viewModel::loadSsaidInstalledApps,
                             onRefreshSsaidBackups = viewModel::loadSsaidBackups,
                             onStartAppSsaidBackup = viewModel::startAppSsaidBackup,
+                            onStartAppSsaidBackupAndSend = viewModel::startAppSsaidBackupAndSend,
+                            onStartZeroTempDirectAppStream = viewModel::startZeroTempDirectAppStream,
+                            onCancelDirectAppStream = viewModel::cancelDirectAppStream,
+                            onToggleDirectAppStreamReceiver = viewModel::toggleDirectAppStreamReceiver,
+                            onSendSsaidBackupsToDevice = viewModel::sendSelectedSsaidBackupsToDevice,
                             onStartAppSsaidRestore = viewModel::startAppSsaidRestore,
                             onCancelAppSsaidJob = viewModel::cancelAppSsaidJob,
                             onDeleteAppSsaidBackup = viewModel::deleteAppSsaidBackup,
@@ -705,7 +723,16 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
             discoveredUsbPeers = discoveredUsbPeers,
             isRootGranted = rootStatus.isRootGranted,
             isBusy = isCheckingRoot,
+            usbAoaState = usbAoaState,
+            onConnectDirectUsbAoa = viewModel::connectDirectUsbAoa,
+            onDisconnectDirectUsbAoa = viewModel::disconnectDirectUsbAoa,
+            onEnableDirectUsbNcmViaRoot = { viewModel.toggleDirectUsbNcm(true, true) },
+            onOpenWifiDirect = {
+                showUsbWizardDialog = false
+                showWifiDirectDialog = true
+            },
             onRefreshAndScanUsb = {
+                viewModel.refreshDirectUsbAoaProbe()
                 viewModel.refreshNetworkInterfaces()
                 viewModel.scanForDevices()
             },

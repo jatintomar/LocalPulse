@@ -42,6 +42,9 @@ data class RootEnvironmentStatus(
     val usbTetherEnabled: Boolean = false,
     val usbNegotiatedSpeedLabel: String? = null,
     val usbIsSuperSpeed: Boolean? = null,
+    val usbDirectNcmActive: Boolean = false,
+    val usbLinkMtu: Int = 0,
+    val usbLinkModeLabel: String? = null,
     val wifiInterface: String? = null,
     val wifiIp: String? = null,
     val wifiLinkSummary: String? = null,
@@ -299,12 +302,21 @@ class RootTurboManager(private val context: Context) {
                 done
             fi
             echo "USB_SPEED=${'$'}UDC_SPD"
+            USB_NET_MTU=0
+            for cand in ncm0 usb0 usb1 rndis0 ecm0 eth0; do
+                if [ -r "/sys/class/net/${'$'}cand/mtu" ]; then
+                    USB_NET_MTU=$(cat "/sys/class/net/${'$'}cand/mtu" 2>/dev/null || echo 0)
+                    break
+                fi
+            done
+            echo "USB_MTU=${'$'}USB_NET_MTU"
+            echo "DIRECT_NCM=$([ -f /data/local/tmp/lp_direct_ncm_active ] && echo 1 || echo 0)"
             WIFI_IFACES=""
             IW_ALL=""
             for net in /sys/class/net/*; do
                 IFACE=$(basename "${'$'}net")
                 case "${'$'}IFACE" in
-                    wlan*|swlan*|ap*|wifi*|softap*)
+                    wlan*|swlan*|ap*|wifi*|softap*|p2p*)
                         if [ -z "${'$'}WIFI_IFACES" ]; then WIFI_IFACES="${'$'}IFACE"; else WIFI_IFACES="${'$'}WIFI_IFACES,${'$'}IFACE"; fi
                         if command -v iw >/dev/null 2>&1; then
                             LINK=$(iw dev "${'$'}IFACE" link 2>/dev/null | grep -E 'tx bitrate|freq' | tr '\n' ' ' | sed 's/  */ /g')
@@ -337,6 +349,8 @@ class RootTurboManager(private val context: Context) {
         val iwSummary = map["IW"]?.takeIf { it.isNotBlank() }
         val usbCfg = map["USB_CFG"].orEmpty().lowercase(Locale.US)
         val usbState = map["USB_STATE"].orEmpty().uppercase(Locale.US)
+        val usbMtu = map["USB_MTU"]?.toIntOrNull() ?: 0
+        val directNcmActive = map["DIRECT_NCM"] == "1" || usbIface?.ipAddress?.startsWith("192.168.77.") == true
         val usbTetherEnabled = usbIface != null || usbCfg.contains("ncm") || usbCfg.contains("rndis")
         val (usbSpeedLabel, usbIsSuper) = parseUsbNegotiatedSpeed(map["USB_SPEED"])
         val usbCablePlugged = batteryUsbPlugged ||
@@ -348,6 +362,14 @@ class RootTurboManager(private val context: Context) {
             .split(',')
             .map { it.trim() }
             .filter { it.isNotEmpty() }
+        val usbModeLabel = when {
+            directNcmActive && usbMtu > 0 -> "Direct ConfigFS NCM (No Tethering) • MTU $usbMtu"
+            directNcmActive -> "Direct ConfigFS NCM (No Tethering)"
+            usbIface != null && usbCfg.contains("ncm") -> "USB NCM • MTU ${if (usbMtu > 0) usbMtu else 1500}"
+            usbIface != null && usbCfg.contains("rndis") -> "USB RNDIS • MTU ${if (usbMtu > 0) usbMtu else 1500}"
+            usbIface != null -> "USB Link (${usbIface.name}) • MTU ${if (usbMtu > 0) usbMtu else 1500}"
+            else -> null
+        }
 
         RootEnvironmentStatus(
             checked = true,
@@ -366,6 +388,9 @@ class RootTurboManager(private val context: Context) {
             usbTetherEnabled = usbTetherEnabled,
             usbNegotiatedSpeedLabel = usbSpeedLabel,
             usbIsSuperSpeed = usbIsSuper,
+            usbDirectNcmActive = directNcmActive,
+            usbLinkMtu = usbMtu,
+            usbLinkModeLabel = usbModeLabel,
             wifiInterface = wifiIface?.name ?: wifiIfacesList.firstOrNull(),
             wifiIp = wifiIface?.ipAddress,
             wifiLinkSummary = iwSummary,
@@ -496,31 +521,205 @@ class RootTurboManager(private val context: Context) {
     }
 
     /**
-     * Tunes Linux kernel TCP buffers to a crash-safe 16 MB window, enables BBR congestion control
-     * (if compiled in kernel), raises netdev backlog safely, and disables power-save on ALL active
-     * Wi-Fi/Hotspot interfaces. All sysctl changes are non-persistent and reset cleanly on reboot.
+     * Enables a pure tether-free Direct USB 3.2 ConfigFS NCM Point-to-Point Link (`192.168.77.1/30` ↔
+     * `192.168.77.2/30`) with Jumbo Frames (MTU up to 9000/16384), `txqueuelen 10000`, and dedicated
+     * per-interface `ip rule` table 177 — NEVER enables Android USB Tethering or mobile data NAT.
+     */
+    suspend fun enableDirectUsbNcmLink(isPrimaryEndpoint: Boolean = true): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val localIp = if (isPrimaryEndpoint) "192.168.77.1" else "192.168.77.2"
+        val peerIp = if (isPrimaryEndpoint) "192.168.77.2" else "192.168.77.1"
+        val script = """
+            # Save previous USB config once for clean restore
+            if [ ! -f /data/local/tmp/lp_prev_usb_cfg ]; then
+                getprop sys.usb.config > /data/local/tmp/lp_prev_usb_cfg 2>/dev/null || echo "mtp" > /data/local/tmp/lp_prev_usb_cfg
+            fi
+
+            # Bring up pure NCM USB gadget function WITHOUT starting Android TetheringManager / NAT
+            USB_IF=""
+            for cand in ncm0 usb0 usb1 ecm0 rndis0 eth0; do
+                if [ -d "/sys/class/net/${'$'}cand" ]; then
+                    USB_IF="${'$'}cand"
+                    break
+                fi
+            done
+
+            if [ -z "${'$'}USB_IF" ]; then
+                # Switch gadget directly to NCM (preferred) via sys.usb.config / configfs (no tethering daemon)
+                if [ -d /config/usb_gadget/g1/functions/ncm.gs6 ] || [ -d /config/usb_gadget/g1/functions/ncm.gs0 ]; then
+                    setprop sys.usb.config ncm,adb >/dev/null 2>&1 || svc usb setFunctions ncm >/dev/null 2>&1 || true
+                else
+                    svc usb setFunctions ncm >/dev/null 2>&1 || setprop sys.usb.config ncm,adb >/dev/null 2>&1 || true
+                fi
+                sleep 1
+                for cand in ncm0 usb0 usb1 ecm0 rndis0 eth0; do
+                    if [ -d "/sys/class/net/${'$'}cand" ]; then
+                        USB_IF="${'$'}cand"
+                        break
+                    fi
+                done
+            fi
+
+            if [ -z "${'$'}USB_IF" ]; then
+                echo "DIRECT_NCM_FAIL:No USB network gadget (ncm0/usb0/usb1) detected — connect USB-C cable first"
+                exit 0
+            fi
+
+            # Configure isolated private P2P subnet 192.168.77.0/30 + Jumbo Frames + deep TX queue
+            ip link set "${'$'}USB_IF" up >/dev/null 2>&1 || ifconfig "${'$'}USB_IF" up >/dev/null 2>&1 || true
+            ip link set dev "${'$'}USB_IF" txqueuelen 10000 >/dev/null 2>&1 || true
+
+            NEG_MTU=1500
+            for try_mtu in 16384 9000 4096 1500; do
+                if ip link set dev "${'$'}USB_IF" mtu "${'$'}try_mtu" >/dev/null 2>&1; then
+                    NEG_MTU="${'$'}try_mtu"
+                    break
+                fi
+            done
+
+            if command -v ethtool >/dev/null 2>&1; then
+                ethtool -K "${'$'}USB_IF" gso on gro on tso on tx on rx on >/dev/null 2>&1 || true
+            fi
+
+            ip -4 addr flush dev "${'$'}USB_IF" >/dev/null 2>&1 || true
+            ip addr add "$localIp/30" brd 192.168.77.3 dev "${'$'}USB_IF" >/dev/null 2>&1 || \
+                ifconfig "${'$'}USB_IF" "$localIp" netmask 255.255.255.252 up >/dev/null 2>&1 || true
+
+            # Dedicated policy routing table 177 so Android netd never collides with simultaneous Wi-Fi 6
+            ip rule del from 192.168.77.0/30 lookup 177 >/dev/null 2>&1 || true
+            ip rule del to 192.168.77.0/30 lookup 177 >/dev/null 2>&1 || true
+            ip route flush table 177 >/dev/null 2>&1 || true
+            ip route add 192.168.77.0/30 dev "${'$'}USB_IF" proto kernel scope link src "$localIp" table 177 >/dev/null 2>&1 || true
+            ip route replace 192.168.77.0/30 dev "${'$'}USB_IF" proto kernel scope link src "$localIp" table main >/dev/null 2>&1 || true
+            ip route replace 192.168.77.0/30 dev "${'$'}USB_IF" proto kernel scope link src "$localIp" table local_network >/dev/null 2>&1 || true
+            ip rule add from "$localIp/32" lookup 177 pref 100 >/dev/null 2>&1 || true
+            ip rule add to 192.168.77.0/30 lookup 177 pref 101 >/dev/null 2>&1 || true
+
+            touch /data/local/tmp/lp_direct_ncm_active
+            echo "DIRECT_NCM_OK:${'$'}USB_IF:$localIp:$peerIp:${'$'}NEG_MTU"
+        """.trimIndent()
+
+        val res = runRootCommand(script, timeoutSeconds = 12)
+        val okLine = res.stdout.lines().lastOrNull { it.startsWith("DIRECT_NCM_OK:") }
+        val failLine = res.stdout.lines().lastOrNull { it.startsWith("DIRECT_NCM_FAIL:") }
+        delay(350)
+        if (okLine != null) {
+            val parts = okLine.split(':')
+            val iface = parts.getOrNull(1).orEmpty()
+            val ip = parts.getOrNull(2).orEmpty()
+            val peer = parts.getOrNull(3).orEmpty()
+            val mtu = parts.getOrNull(4).orEmpty()
+            true to "Direct USB NCM active (No Tethering): $ip ($iface • MTU $mtu) ↔ Peer $peer"
+        } else {
+            false to (failLine?.removePrefix("DIRECT_NCM_FAIL:") ?: "Could not start Direct USB NCM — connect USB-C cable or use Non-Root AOA Bulk")
+        }
+    }
+
+    /**
+     * Cleanly disables the tether-free Direct USB NCM link, removes temporary policy routing rules,
+     * and restores the previous USB gadget state (e.g., MTP/charging).
+     */
+    suspend fun disableDirectUsbNcmLink(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val script = """
+            ip rule del from 192.168.77.1/32 lookup 177 >/dev/null 2>&1 || true
+            ip rule del from 192.168.77.2/32 lookup 177 >/dev/null 2>&1 || true
+            ip rule del to 192.168.77.0/30 lookup 177 >/dev/null 2>&1 || true
+            ip route flush table 177 >/dev/null 2>&1 || true
+            for cand in ncm0 usb0 usb1 ecm0 rndis0; do
+                if [ -d "/sys/class/net/${'$'}cand" ]; then
+                    ip link set dev "${'$'}cand" mtu 1500 >/dev/null 2>&1 || true
+                    ip -4 addr del 192.168.77.1/30 dev "${'$'}cand" >/dev/null 2>&1 || true
+                    ip -4 addr del 192.168.77.2/30 dev "${'$'}cand" >/dev/null 2>&1 || true
+                fi
+            done
+            PREV="mtp"
+            if [ -f /data/local/tmp/lp_prev_usb_cfg ]; then
+                PREV=${'$'}(cat /data/local/tmp/lp_prev_usb_cfg 2>/dev/null | tr -d '\r\n')
+                rm -f /data/local/tmp/lp_prev_usb_cfg
+            fi
+            rm -f /data/local/tmp/lp_direct_ncm_active
+            if [ -n "${'$'}PREV" ] && [ "${'$'}PREV" != "ncm" ] && [ "${'$'}PREV" != "ncm,adb" ]; then
+                setprop sys.usb.config "${'$'}PREV" >/dev/null 2>&1 || svc usb setFunctions mtp >/dev/null 2>&1 || true
+            else
+                svc usb setFunctions mtp >/dev/null 2>&1 || true
+            fi
+        """.trimIndent()
+        runRootCommand(script, timeoutSeconds = 10)
+        delay(500)
+        true to "Direct USB NCM disabled & restored default USB mode"
+    }
+
+    /**
+     * Installs temporary per-source-IP Linux policy routing tables (`table 177` & `table 178`)
+     * for active USB + Wi-Fi dual-path endpoints so Android's `netd` fwmark rules never funnel
+     * simultaneous USB and Wi-Fi streams down the same interface.
+     */
+    suspend fun applyDualPathPolicyRouting(primaryPeerIp: String?, secondaryPeerIp: String?) = withContext(Dispatchers.IO) {
+        val ifaces = NetworkUtils.getActiveLanInterfaces()
+        if (ifaces.isEmpty()) return@withContext
+        val sb = StringBuilder()
+        var tableId = 177
+        var pref = 110
+        val targets = listOfNotNull(primaryPeerIp?.trim()?.takeIf { it.isNotEmpty() }, secondaryPeerIp?.trim()?.takeIf { it.isNotEmpty() }).distinct()
+        for (peer in targets) {
+            val local = ifaces.firstOrNull { iface ->
+                val p24 = peer.substringBeforeLast('.', "")
+                p24.isNotEmpty() && iface.ipAddress.startsWith("$p24.")
+            } ?: continue
+            val subnet = "${local.ipAddress.substringBeforeLast('.')}.0/${local.prefixLength.coerceIn(8, 30)}"
+            sb.appendLine("ip rule del from ${local.ipAddress}/32 lookup $tableId >/dev/null 2>&1 || true")
+            sb.appendLine("ip rule del to $peer/32 lookup $tableId >/dev/null 2>&1 || true")
+            sb.appendLine("ip route flush table $tableId >/dev/null 2>&1 || true")
+            sb.appendLine("ip route replace $subnet dev ${local.name} proto kernel scope link src ${local.ipAddress} table $tableId >/dev/null 2>&1 || true")
+            sb.appendLine("ip route replace $peer/32 dev ${local.name} scope link src ${local.ipAddress} table $tableId >/dev/null 2>&1 || true")
+            sb.appendLine("ip rule add from ${local.ipAddress}/32 lookup $tableId pref $pref >/dev/null 2>&1 || true")
+            sb.appendLine("ip rule add to $peer/32 lookup $tableId pref ${pref + 1} >/dev/null 2>&1 || true")
+            sb.appendLine("ip link set dev ${local.name} txqueuelen 10000 >/dev/null 2>&1 || true")
+            tableId++
+            pref += 2
+        }
+        if (sb.isNotEmpty()) {
+            runRootCommand(sb.toString(), timeoutSeconds = 8)
+        }
+    }
+
+    /**
+     * Tunes Linux kernel TCP buffers to a crash-safe 16 MB window, raises default socket buffers to 4 MB,
+     * enables BBR congestion control (if compiled in kernel), raises netdev backlog & USB txqueuelen,
+     * and disables power-save on ALL active Wi-Fi/Hotspot/Wi-Fi Direct (`p2p*`) interfaces.
+     * All sysctl changes are non-persistent and reset cleanly on reboot.
      */
     suspend fun applyKernelTurbo(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val tuneScript = """
             sysctl -w net.core.rmem_max=16777216 >/dev/null 2>&1 || echo 16777216 > /proc/sys/net/core/rmem_max
             sysctl -w net.core.wmem_max=16777216 >/dev/null 2>&1 || echo 16777216 > /proc/sys/net/core/wmem_max
-            sysctl -w net.core.rmem_default=1048576 >/dev/null 2>&1 || true
-            sysctl -w net.core.wmem_default=1048576 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_rmem="4096 262144 16777216" >/dev/null 2>&1 || echo "4096 262144 16777216" > /proc/sys/net/ipv4/tcp_rmem
-            sysctl -w net.ipv4.tcp_wmem="4096 262144 16777216" >/dev/null 2>&1 || echo "4096 262144 16777216" > /proc/sys/net/ipv4/tcp_wmem
-            sysctl -w net.core.netdev_max_backlog=16384 >/dev/null 2>&1 || true
+            sysctl -w net.core.rmem_default=4194304 >/dev/null 2>&1 || true
+            sysctl -w net.core.wmem_default=4194304 >/dev/null 2>&1 || true
+            sysctl -w net.ipv4.tcp_rmem="4096 1048576 16777216" >/dev/null 2>&1 || echo "4096 1048576 16777216" > /proc/sys/net/ipv4/tcp_rmem
+            sysctl -w net.ipv4.tcp_wmem="4096 1048576 16777216" >/dev/null 2>&1 || echo "4096 1048576 16777216" > /proc/sys/net/ipv4/tcp_wmem
+            sysctl -w net.core.netdev_max_backlog=32768 >/dev/null 2>&1 || true
+            sysctl -w net.core.netdev_budget=600 >/dev/null 2>&1 || true
             sysctl -w net.ipv4.tcp_window_scaling=1 >/dev/null 2>&1 || true
             sysctl -w net.ipv4.tcp_sack=1 >/dev/null 2>&1 || true
             sysctl -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null 2>&1 || true
+            sysctl -w net.ipv4.tcp_no_metrics_save=1 >/dev/null 2>&1 || true
             if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
                 sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || echo bbr > /proc/sys/net/ipv4/tcp_congestion_control
+                sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
             fi
+            for usb_if in ncm0 usb0 usb1 rndis0 ecm0; do
+                if [ -d "/sys/class/net/${'$'}usb_if" ]; then
+                    ip link set dev "${'$'}usb_if" txqueuelen 10000 >/dev/null 2>&1 || true
+                    if command -v ethtool >/dev/null 2>&1; then
+                        ethtool -K "${'$'}usb_if" gso on gro on tso on tx on rx on >/dev/null 2>&1 || true
+                    fi
+                fi
+            done
             TUNED_WIFI=""
             if command -v iw >/dev/null 2>&1; then
                 for net in /sys/class/net/*; do
                     IFACE=$(basename "${'$'}net")
                     case "${'$'}IFACE" in
-                        wlan*|swlan*|ap*|wifi*|softap*)
+                        wlan*|swlan*|ap*|wifi*|softap*|p2p*)
                             if iw dev "${'$'}IFACE" set power_save off >/dev/null 2>&1; then
                                 TUNED_WIFI="${'$'}TUNED_WIFI ${'$'}IFACE"
                             fi
@@ -541,7 +740,7 @@ class RootTurboManager(private val context: Context) {
         val cc = parts.getOrNull(2).orEmpty().ifBlank { "cubic" }.uppercase(Locale.US)
         val tunedIfaces = parts.getOrNull(3).orEmpty().trim()
         val wifiSuffix = if (tunedIfaces.isNotEmpty()) " • Power-save off ($tunedIfaces)" else " • Wi-Fi power-save off"
-        true to "Kernel Turbo active: ${rmemMb} MB TCP buffers • $cc$wifiSuffix"
+        true to "Kernel Turbo active: ${rmemMb} MB TCP buffers • $cc • TXQ 10k$wifiSuffix"
     }
 
     /**

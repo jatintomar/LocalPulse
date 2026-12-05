@@ -89,6 +89,7 @@ object NetworkUtils {
                         val broadcast = ifaceAddr.broadcast?.hostAddress
                             ?: computeDirectedBroadcast(ip, prefix)
                         val usbMatch = isUsbTether || isTypicalUsbTetherIp(ip)
+                        val isDirectNcm = ip.startsWith("192.168.77.")
                         val hotspotMatch = isHotspot || isTypicalHotspotIp(ip)
                         result.add(
                             LanInterfaceInfo(
@@ -99,6 +100,7 @@ object NetworkUtils {
                                 prefixLength = prefix,
                                 isHotspot = hotspotMatch,
                                 priority = when {
+                                    isDirectNcm -> -2
                                     usbMatch -> -1
                                     hotspotMatch -> 0
                                     else -> priority
@@ -116,7 +118,8 @@ object NetworkUtils {
     }
 
     private fun isTypicalUsbTetherIp(ip: String): Boolean {
-        return ip.startsWith("192.168.42.") ||
+        return ip.startsWith("192.168.77.") ||
+            ip.startsWith("192.168.42.") ||
             ip.startsWith("192.168.47.") ||
             ip.startsWith("192.168.48.") ||
             ip.startsWith("192.168.50.")

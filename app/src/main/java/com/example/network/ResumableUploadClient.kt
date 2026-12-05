@@ -24,6 +24,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
@@ -75,7 +76,7 @@ class ResumableUploadClient(
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(120, TimeUnit.SECONDS)
             .writeTimeout(120, TimeUnit.SECONDS)
-            .connectionPool(ConnectionPool(10, 60, TimeUnit.SECONDS))
+            .connectionPool(ConnectionPool(16, 60, TimeUnit.SECONDS))
             .retryOnConnectionFailure(false)
     ).build()
 
@@ -129,14 +130,22 @@ class ResumableUploadClient(
         val orderedIds = items.map { it.id }
         val progressMap = ConcurrentHashMap<String, FileProgressItem>()
         val fileSpeeds = ConcurrentHashMap<String, Long>()
+        val primaryLinkSpeeds = ConcurrentHashMap<String, Long>()
+        val secondaryLinkSpeeds = ConcurrentHashMap<String, Long>()
+        val primaryLinkLabel = TlsCertManager.classifyPeerLinkLabel(target.ip)
+        val secondaryLinkLabel = cleanSecondaryIp?.let { TlsCertManager.classifyPeerLinkLabel(it) }
         val shaCache = ConcurrentHashMap<String, String>()
         val quickHashCache = ConcurrentHashMap<String, String>()
         val lastUiEmitMs = AtomicLong(0L)
         val fatalErrorRef = AtomicReference<String?>(null)
         val networkPausedRef = AtomicBoolean(false)
         val transportLabelRef = AtomicReference<String?>(
-            if (cleanSecondaryIp != null) "Dual-Path: USB + Wi-Fi" else null
+            if (cleanSecondaryIp != null) "Dual-Path: $primaryLinkLabel + $secondaryLinkLabel" else primaryLinkLabel
         )
+
+        if (cleanSecondaryIp != null && rootManager != null) {
+            runCatching { rootManager.applyDualPathPolicyRouting(target.ip, cleanSecondaryIp) }
+        }
 
         val speedHistoryLock = Any()
         val speedHistory = ArrayDeque<Long>(42)
@@ -163,6 +172,8 @@ class ResumableUploadClient(
             banner: String? = null
         ): ActiveTransferSession {
             val currentSpeed = fileSpeeds.values.sum()
+            val primarySpeed = primaryLinkSpeeds.values.sum()
+            val secondarySpeed = secondaryLinkSpeeds.values.sum()
             val historySnapshot: List<Long>
             val peakSnapshot: Long
             synchronized(speedHistoryLock) {
@@ -199,7 +210,11 @@ class ResumableUploadClient(
                 completedAtMs = completedAtMs,
                 speedHistory = historySnapshot,
                 peakBytesPerSecond = peakSnapshot,
-                transportSummary = transportLabelRef.get()
+                transportSummary = transportLabelRef.get(),
+                primaryLinkSpeedBps = if (primarySpeed > 0L) primarySpeed else if (cleanSecondaryIp == null) currentSpeed else 0L,
+                secondaryLinkSpeedBps = secondarySpeed,
+                primaryLinkLabel = primaryLinkLabel,
+                secondaryLinkLabel = secondaryLinkLabel
             )
         }
 
@@ -508,6 +523,8 @@ class ResumableUploadClient(
                                         maxRetries = if (settings.autoRetryBackoff) 5 else 1,
                                         progressMap = progressMap,
                                         fileSpeeds = fileSpeeds,
+                                        primaryLinkSpeeds = primaryLinkSpeeds,
+                                        secondaryLinkSpeeds = secondaryLinkSpeeds,
                                         onEmit = { st, banner, force -> emitThrottled(st, banner, force) },
                                         onPersist = { st -> persistCheckpoint(st) },
                                         onFileCompleted = onFileCompleted
@@ -1184,8 +1201,9 @@ class ResumableUploadClient(
 
     /**
      * Multi-Stream Parallel Chunk Upload for Single Large Files (>50 MB):
-     * Splits the file into byte ranges and streams across 4–6 parallel TCP sockets
-     * (and across both USB + Wi-Fi when Dual-Path Multipath is active!).
+     * Uses a Dynamic Work-Stealing Queue (`Channel<Int>`) across 4–6 persistent workers
+     * pinned to USB (Primary) and Wi-Fi (Secondary) with automatic failover so fast USB
+     * is never blocked by slower Wi-Fi and both pipes report live per-link speeds!
      */
     private suspend fun uploadLargeFileChunked(
         target: DiscoveredDevice,
@@ -1200,6 +1218,8 @@ class ResumableUploadClient(
         maxRetries: Int,
         progressMap: ConcurrentHashMap<String, FileProgressItem>,
         fileSpeeds: ConcurrentHashMap<String, Long>,
+        primaryLinkSpeeds: ConcurrentHashMap<String, Long>,
+        secondaryLinkSpeeds: ConcurrentHashMap<String, Long>,
         onEmit: (SessionStatus, String?, Boolean) -> Unit,
         onPersist: (SessionStatus) -> Unit,
         onFileCompleted: (CompletedTransferRecord) -> Unit
@@ -1216,79 +1236,111 @@ class ResumableUploadClient(
         val totalSentAtomic = AtomicLong(initialBytesDone)
         val chunkSpeeds = ConcurrentHashMap<Int, Long>()
         val failedFlag = AtomicBoolean(false)
-        val workerSem = Semaphore(workerCount.coerceIn(2, 6))
+        val effectiveWorkers = workerCount.coerceIn(2, 6)
 
         progressMap[item.id] = progressMap[item.id]!!.copy(
             bytesTransferred = initialBytesDone,
             resumedFromBytes = maxOf(progressMap[item.id]!!.resumedFromBytes, initialBytesDone),
             status = FileTransferStatus.TRANSFERRING,
-            stageLabel = if (secondaryIp != null) "Dual-Path (${workerCount}x)" else "Multi-Stream (${workerCount}x)",
+            stageLabel = if (secondaryIp != null) "Dual-Path (${effectiveWorkers}x)" else "Multi-Stream (${effectiveWorkers}x)",
             errorMessage = null
         )
         onEmit(SessionStatus.ACTIVE, null, true)
 
-        val pendingChunkIndices = (0 until totalChunks).filter { !alreadyDoneChunks.contains(it) }
+        val chunkQueue = Channel<Int>(Channel.UNLIMITED)
+        for (idx in 0 until totalChunks) {
+            if (!alreadyDoneChunks.contains(idx)) {
+                chunkQueue.trySend(idx)
+            }
+        }
+        chunkQueue.close()
+
+        // Assign 2/3 workers to primary (USB) and 1/3 workers to secondary (Wi-Fi) for dynamic work-stealing
+        val workerIps = (0 until effectiveWorkers).map { wIdx ->
+            val useSec = secondaryIp != null && (if (effectiveWorkers == 2) wIdx == 1 else wIdx % 3 == 2)
+            (if (useSec) secondaryIp!! else target.ip) to useSec
+        }
 
         try {
             coroutineScope {
-                pendingChunkIndices.map { chunkIdx ->
+                workerIps.mapIndexed { workerIdx, (initialIp, initialIsSec) ->
                     async(Dispatchers.IO) {
-                        workerSem.withPermit {
-                            if (failedFlag.get()) return@withPermit
-                            ensureNotStopped(item.id)
-                            val chunkOffset = chunkIdx.toLong() * adaptiveChunkSize
-                            val chunkLen = minOf(adaptiveChunkSize, (item.size - chunkOffset).coerceAtLeast(0L))
-                            // Weighted dual-path: 2/3 chunks over USB primary IP, 1/3 over Wi-Fi secondary IP
-                            val routeIp = if (secondaryIp != null && chunkIdx % 3 == 2) secondaryIp else target.ip
-
-                            var attempt = 0
-                            var chunkOk = false
-                            while (attempt <= maxRetries && !chunkOk && !failedFlag.get()) {
+                        var currentIp = initialIp
+                        var isSec = initialIsSec
+                        val workerSpeedKey = "${item.id}_w$workerIdx"
+                        try {
+                            for (chunkIdx in chunkQueue) {
+                                if (failedFlag.get()) break
                                 ensureNotStopped(item.id)
-                                val uploaded = uploadSingleChunkAttempt(
-                                    targetIp = routeIp,
-                                    targetPort = target.port,
-                                    scheme = scheme,
-                                    sessionId = sessionId,
-                                    item = item,
-                                    token = token,
-                                    chunkIndex = chunkIdx,
-                                    chunkOffset = chunkOffset,
-                                    chunkLength = chunkLen,
-                                    chunkSize = adaptiveChunkSize,
-                                    totalChunks = totalChunks,
-                                    onDeltaBytes = { delta, chunkBps ->
-                                        val sentNow = totalSentAtomic.addAndGet(delta).coerceAtMost(item.size)
-                                        chunkSpeeds[chunkIdx] = chunkBps
-                                        val aggregateSpeed = chunkSpeeds.values.sum()
-                                        fileSpeeds[item.id] = aggregateSpeed
-                                        progressMap[item.id] = progressMap[item.id]!!.copy(
-                                            bytesTransferred = sentNow,
-                                            bytesPerSecond = aggregateSpeed,
-                                            stageLabel = if (secondaryIp != null) {
-                                                "Dual-Path (${chunkSpeeds.size}x)"
+                                val chunkOffset = chunkIdx.toLong() * adaptiveChunkSize
+                                val chunkLen = minOf(adaptiveChunkSize, (item.size - chunkOffset).coerceAtLeast(0L))
+
+                                var attempt = 0
+                                var chunkOk = false
+                                while (attempt <= maxRetries && !chunkOk && !failedFlag.get()) {
+                                    ensureNotStopped(item.id)
+                                    val uploaded = uploadSingleChunkAttempt(
+                                        targetIp = currentIp,
+                                        targetPort = target.port,
+                                        scheme = scheme,
+                                        sessionId = sessionId,
+                                        item = item,
+                                        token = token,
+                                        chunkIndex = chunkIdx,
+                                        chunkOffset = chunkOffset,
+                                        chunkLength = chunkLen,
+                                        chunkSize = adaptiveChunkSize,
+                                        totalChunks = totalChunks,
+                                        onDeltaBytes = { delta, chunkBps ->
+                                            val sentNow = totalSentAtomic.addAndGet(delta).coerceAtMost(item.size)
+                                            chunkSpeeds[chunkIdx] = chunkBps
+                                            if (isSec) {
+                                                secondaryLinkSpeeds[workerSpeedKey] = chunkBps
+                                                primaryLinkSpeeds.remove(workerSpeedKey)
                                             } else {
-                                                "Multi-Stream (${chunkSpeeds.size}x)"
-                                            },
-                                            status = FileTransferStatus.TRANSFERRING
-                                        )
-                                        onEmit(SessionStatus.ACTIVE, null, false)
-                                    }
-                                )
-                                chunkSpeeds.remove(chunkIdx)
-                                fileSpeeds[item.id] = chunkSpeeds.values.sum()
-                                if (uploaded) {
-                                    chunkOk = true
-                                } else {
-                                    attempt++
-                                    if (attempt <= maxRetries) {
-                                        delay(backoffSeconds(attempt) * 1000L)
+                                                primaryLinkSpeeds[workerSpeedKey] = chunkBps
+                                                secondaryLinkSpeeds.remove(workerSpeedKey)
+                                            }
+                                            val aggregateSpeed = chunkSpeeds.values.sum()
+                                            fileSpeeds[item.id] = aggregateSpeed
+                                            progressMap[item.id] = progressMap[item.id]!!.copy(
+                                                bytesTransferred = sentNow,
+                                                bytesPerSecond = aggregateSpeed,
+                                                stageLabel = if (secondaryIp != null) {
+                                                    "Dual-Path (${chunkSpeeds.size}x)"
+                                                } else {
+                                                    "Multi-Stream (${chunkSpeeds.size}x)"
+                                                },
+                                                status = FileTransferStatus.TRANSFERRING
+                                            )
+                                            onEmit(SessionStatus.ACTIVE, null, false)
+                                        }
+                                    )
+                                    chunkSpeeds.remove(chunkIdx)
+                                    primaryLinkSpeeds.remove(workerSpeedKey)
+                                    secondaryLinkSpeeds.remove(workerSpeedKey)
+                                    fileSpeeds[item.id] = chunkSpeeds.values.sum()
+                                    if (uploaded) {
+                                        chunkOk = true
+                                    } else {
+                                        // Automatic failover from secondary Wi-Fi to primary USB if Wi-Fi drops
+                                        if (isSec && attempt >= 1) {
+                                            currentIp = target.ip
+                                            isSec = false
+                                        }
+                                        attempt++
+                                        if (attempt <= maxRetries) {
+                                            delay(backoffSeconds(attempt) * 1000L)
+                                        }
                                     }
                                 }
+                                if (!chunkOk) {
+                                    failedFlag.set(true)
+                                }
                             }
-                            if (!chunkOk) {
-                                failedFlag.set(true)
-                            }
+                        } finally {
+                            primaryLinkSpeeds.remove(workerSpeedKey)
+                            secondaryLinkSpeeds.remove(workerSpeedKey)
                         }
                     }
                 }.awaitAll()

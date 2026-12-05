@@ -308,7 +308,11 @@ data class ActiveTransferSession(
     val completedAtMs: Long? = null,
     val speedHistory: List<Long> = emptyList(),
     val peakBytesPerSecond: Long = 0L,
-    val transportSummary: String? = null
+    val transportSummary: String? = null,
+    val primaryLinkSpeedBps: Long = 0L,
+    val secondaryLinkSpeedBps: Long = 0L,
+    val primaryLinkLabel: String? = null,
+    val secondaryLinkLabel: String? = null
 ) {
     private val nonCancelledFiles: List<FileProgressItem>
         get() {

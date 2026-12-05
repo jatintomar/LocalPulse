@@ -98,18 +98,18 @@ fun RootTurboGuideSections(modifier: Modifier = Modifier) {
             )
             GuideStepRow(
                 step = 2,
-                title = "One-Tap USB Tethering (NCM / RNDIS)",
-                body = "Plug the USB-C cable directly between your phone and tablet, then tap \"One-Tap Enable USB 3.2 Tethering\" right inside LocalPulse's Root Turbo card (or toggle USB Tethering in Android Settings). Check the live USB badge to confirm \"USB 3.2 Gen 1 (5 Gbps)\"."
+                title = "Direct USB 3.2 NCM Link (No Android Tethering)",
+                body = "Plug the USB-C cable directly between your phone and tablet, then tap \"Direct NCM (.1)\" on Phone and \"Direct NCM (.2)\" on Tablet inside Root Hub. LocalPulse configures a private 192.168.77.x NCM link with Jumbo MTU (up to 16 KB) without touching Android Tethering or interrupting Wi-Fi."
             )
             GuideStepRow(
                 step = 3,
                 title = "Apply Kernel Turbo on Both Devices",
-                body = "Open LocalPulse → Root Turbo on both devices, grant Magisk / KernelSU / APatch root access, and tap \"Apply Kernel Turbo\". This raises Linux TCP windows to 16 MB, enables BBR (if supported), and disables power-save across active Wi-Fi interfaces without forcing unsafe CPU thermal overrides."
+                body = "Open LocalPulse → Root Hub on both devices, grant Magisk / KernelSU / APatch root access, and tap \"Apply Kernel Turbo\". This raises Linux TCP windows to 16 MB, enables BBR + fq pacing, and disables Wi-Fi power-save without forcing unsafe CPU thermal overrides."
             )
             GuideStepRow(
                 step = 4,
-                title = "Arm Receiver, Choose Folders or Full Clone & Start",
-                body = "On the Tablet, tap \"Arm Root Turbo Receiver\". All cloned files & folders are dumped cleanly into Internal Storage/LocalPulse on the receiver. On the Phone, pick Whole Storage, specific Files & Folders, or Apps, keep \"Incremental Sync\" ON, and start."
+                title = "Arm Receiver, Choose Storage or Folders & Start",
+                body = "On the Tablet, tap \"Arm Root Turbo Receiver\". All cloned files & folders stream with the Zero-Fork direct binary engine into Internal Storage/LocalPulse on the receiver."
             )
         }
 
@@ -136,26 +136,26 @@ fun RootTurboGuideSections(modifier: Modifier = Modifier) {
             )
         }
 
-        // Method 3: Full Phone Clone + Selected Paths + Apps + WhatsApp
+        // Method 3: Storage Clone vs. Selective App Backup (Android Folder + SSAID)
         GuideSectionCard(
             icon = Icons.Rounded.PhoneAndroid,
-            title = "Method 3: Full Clone, Selected Folders & WhatsApp",
-            subtitle = "Everything dumped cleanly into Internal Storage/LocalPulse on receiver"
+            title = "Method 3: Storage Clone & Selective App Backups",
+            subtitle = "Clone storage folders cleanly, and send selective app data + SSAID to your 2nd phone"
         ) {
             GuideStepRow(
                 step = 1,
-                title = "What Gets Cloned & Where It Lands",
-                body = "• Whole Internal Storage, Android/data, Android/obb, WhatsApp Media, and custom Selected Files & Folders all dump cleanly into Internal Storage/LocalPulse/ on the receiver device with original subfolder structure intact.\n• Selected User Apps install via serialized pm install-create (with APK backups saved under LocalPulse/Apps/) plus /data/data/<pkg> with automatic UID & SELinux repair."
+                title = "Clone Tab (Storage, Media & Custom Folders)",
+                body = "Use the Clone tab to stream Internal Storage, WhatsApp media/databases, or specific folders into Internal Storage/LocalPulse/ on the receiver without copying the whole Android folder."
             )
             GuideStepRow(
                 step = 2,
-                title = "Preparing WhatsApp Before Cloning",
-                body = "Open WhatsApp on your phone → Settings → Chats → Chat backup → tap \"Back up\" so your latest local encrypted database (msgstore.db.crypt14/15) is freshly written in Android/media/com.whatsapp/WhatsApp/Databases/."
+                title = "App Backup Tab (Selective Apps + Android Folder + SSAID)",
+                body = "Use the App Backup tab to pick only the apps you want — LocalPulse packages each app's APKs, /data/data, Android/data, Android/obb, Android/media, and exact SSAID, then sends them straight to your 2nd phone where the Restore tab detects them automatically."
             )
             GuideStepRow(
                 step = 3,
                 title = "Reboot-Safe Checkpoint Resume",
-                body = "LocalPulse saves a persistent clone checkpoint automatically before streaming. If either device restarts mid-transfer, reopen Root Turbo & Device Clone and tap \"Resume (Skip Existing)\" — files already saved in LocalPulse/ are skipped."
+                body = "LocalPulse saves a persistent clone checkpoint automatically before streaming. If either device restarts mid-transfer, reopen Root Hub and tap \"Resume (Skip Existing)\" — files already saved in LocalPulse/ are skipped."
             )
         }
 

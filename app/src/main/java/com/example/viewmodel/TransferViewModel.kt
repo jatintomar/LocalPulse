@@ -44,6 +44,8 @@ import com.example.network.NetworkUtils
 import com.example.network.RemoteBrowseClient
 import com.example.network.ResumableUploadClient
 import com.example.network.TlsCertManager
+import com.example.network.UsbAoaBulkTransport
+import com.example.network.UsbAoaLinkState
 import com.example.network.WifiDirectManager
 import com.example.network.WifiDirectState
 import com.example.root.AppSsaidBackupOptions
@@ -52,6 +54,8 @@ import com.example.root.AppSsaidJobState
 import com.example.root.AppSsaidRestoreOptions
 import com.example.root.CloneSizeBreakdown
 import com.example.root.CloneVerificationReport
+import com.example.root.DirectAppStreamEngine
+import com.example.root.DirectAppStreamState
 import com.example.root.InstalledAppItem
 import com.example.root.InstalledAppSsaidInfo
 import com.example.root.LocalPulseFolderStatus
@@ -92,6 +96,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private val reconnectMonitor = NetworkReconnectMonitor(appContext)
     private val rootTurboEngine = RootTurboStreamEngine(appContext, viewModelScope, rootTurboManager)
     private val appSsaidBackupManager = RootAppSsaidBackupManager(appContext, viewModelScope, rootTurboManager)
+    private val directAppStreamEngine = DirectAppStreamEngine(appContext, viewModelScope, rootTurboManager, appSsaidBackupManager)
 
     private val uploadClient = ResumableUploadClient(
         context = appContext,
@@ -121,6 +126,22 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     val wifiDirectState: StateFlow<WifiDirectState> = wifiDirectManager.state
+
+    private val usbAoaTransport = UsbAoaBulkTransport(
+        context = appContext,
+        scope = viewModelScope,
+        localServerPortProvider = { server.boundPort.value },
+        onPeerReady = { bridgePort, peerLabel ->
+            viewModelScope.launch {
+                delay(300)
+                connectManualPeer("127.0.0.1", bridgePort) { ok, msg ->
+                    emitMessage(if (ok) "USB-C Direct Bulk ready: $peerLabel" else "USB-C Direct bridge active ($msg)")
+                }
+            }
+        }
+    )
+
+    val usbAoaState: StateFlow<UsbAoaLinkState> = usbAoaTransport.state
 
     private val _benchmarkProgress = MutableStateFlow(LinkBenchmarkProgress())
     val benchmarkProgress: StateFlow<LinkBenchmarkProgress> = _benchmarkProgress.asStateFlow()
@@ -245,6 +266,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     val isLoadingSsaidBackups: StateFlow<Boolean> = _isLoadingSsaidBackups.asStateFlow()
 
     val appSsaidJobState: StateFlow<AppSsaidJobState> = appSsaidBackupManager.state
+    val directAppStreamState: StateFlow<DirectAppStreamState> = directAppStreamEngine.state
 
     val rootTurboTransferState: StateFlow<RootTurboTransferState> = rootTurboEngine.state
     val pendingRootCloneCheckpoint: StateFlow<RootCloneCheckpoint?> = rootTurboEngine.pendingCheckpoint
@@ -297,6 +319,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private var userManuallyPausedSend: Boolean = false
 
     init {
+        TlsCertManager.init(appContext)
+        usbAoaTransport.register()
+
         TransferForegroundService.onPauseRequested = {
             pauseActiveSend()
             emitMessage("Transfer paused from notification — checkpoint saved")
@@ -1308,9 +1333,45 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         TlsCertManager.rootTurboEnabled = enabled
         if (enabled) {
             refreshRootDiagnostics()
-            emitMessage("Root Turbo 4 MB socket buffers enabled")
+            emitMessage("Root Turbo 8 MB socket buffers enabled")
         } else {
-            emitMessage("Standard 1 MB socket buffers active")
+            emitMessage("Standard 2 MB socket buffers active")
+        }
+    }
+
+    fun connectDirectUsbAoa() {
+        usbAoaTransport.autoConnectDirectUsb()
+    }
+
+    fun disconnectDirectUsbAoa() {
+        usbAoaTransport.disconnect()
+        emitMessage("Direct USB-C Bulk link disconnected")
+    }
+
+    fun refreshDirectUsbAoaProbe() {
+        usbAoaTransport.refreshHardwareProbe()
+    }
+
+    fun toggleDirectUsbNcm(enable: Boolean, isPrimaryEndpoint: Boolean = true) {
+        viewModelScope.launch {
+            _isCheckingRoot.value = true
+            val (ok, msg) = if (enable) {
+                rootTurboManager.enableDirectUsbNcmLink(isPrimaryEndpoint)
+            } else {
+                rootTurboManager.disableDirectUsbNcmLink()
+            }
+            _localIps.value = NetworkUtils.getLocalIpv4Addresses()
+            if (ok && enable) {
+                discoveryManager.triggerImmediateScan()
+                val peerIp = if (isPrimaryEndpoint) "192.168.77.2" else "192.168.77.1"
+                delay(350)
+                connectManualPeer(peerIp, _settings.value.port) { _, _ -> }
+            }
+            val status = rootTurboManager.inspectEnvironment()
+            _rootStatus.value = status
+            _usbCablePlugged.value = status.usbCablePlugged || rootTurboManager.detectAndroidUsbPlugged()
+            _isCheckingRoot.value = false
+            emitMessage(msg)
         }
     }
 
@@ -1318,6 +1379,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             _isCheckingRoot.value = true
             _localIps.value = NetworkUtils.getLocalIpv4Addresses()
+            usbAoaTransport.refreshHardwareProbe()
             val status = rootTurboManager.inspectEnvironment()
             _rootStatus.value = status
             _usbCablePlugged.value = status.usbCablePlugged || rootTurboManager.detectAndroidUsbPlugged()
@@ -1325,6 +1387,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 _localPulseRestoreStatus.value = rootTurboManager.inspectLocalPulseRestoreFolder(
                     previousSummary = _localPulseRestoreStatus.value.lastRestoreSummary
                 )
+                ensureDirectAppStreamReceiverArmed()
             }
             _isCheckingRoot.value = false
         }
@@ -1559,6 +1622,79 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun ensureDirectAppStreamReceiverArmed() {
+        if (!directAppStreamState.value.isReceiverArmed) {
+            directAppStreamEngine.startReceiver { receivedPackages, autoRestore, senderAlias ->
+                viewModelScope.launch {
+                    val freshBackups = appSsaidBackupManager.listAvailableBackups()
+                    _ssaidBackups.value = freshBackups
+                    emitMessage(
+                        if (autoRestore) {
+                            "Received ${receivedPackages.size} app(s) from $senderAlias — auto-restoring..."
+                        } else {
+                            "Received ${receivedPackages.size} app backup(s) from $senderAlias in Restore tab"
+                        }
+                    )
+                    if (autoRestore && receivedPackages.isNotEmpty()) {
+                        val pkgSet = receivedPackages.toSet()
+                        val toRestore = freshBackups.filter { pkgSet.contains(it.packageName) }
+                        if (toRestore.isNotEmpty()) {
+                            startAppSsaidRestore(
+                                backups = toRestore,
+                                options = AppSsaidRestoreOptions(
+                                    restoreApk = true,
+                                    restoreUserData = true,
+                                    restoreExternalDataAndObb = true,
+                                    restoreSsaid = true
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun toggleDirectAppStreamReceiver() {
+        if (directAppStreamState.value.isReceiverArmed) {
+            directAppStreamEngine.stopReceiver()
+            emitMessage("Direct App Stream receiver stopped")
+        } else {
+            ensureDirectAppStreamReceiverArmed()
+            emitMessage("Direct App Stream receiver listening on Port ${DirectAppStreamEngine.DIRECT_APP_STREAM_PORT}")
+        }
+    }
+
+    fun startZeroTempDirectAppStream(
+        targetIp: String,
+        peerLabel: String,
+        apps: List<InstalledAppSsaidInfo>,
+        options: AppSsaidBackupOptions,
+        autoRestoreOnReceiver: Boolean
+    ) {
+        val cleanIp = targetIp.trim()
+        if (cleanIp.isEmpty()) {
+            emitMessage("Select your 2nd phone or enter its IP first")
+            return
+        }
+        if (apps.isEmpty()) return
+        directAppStreamEngine.startDirectStreamSend(
+            targetIp = cleanIp,
+            peerLabel = peerLabel.ifBlank { cleanIp },
+            senderAlias = _settings.value.alias,
+            apps = apps,
+            options = options,
+            autoRestoreOnReceiver = autoRestoreOnReceiver
+        ) { _, summary ->
+            emitMessage(summary)
+        }
+    }
+
+    fun cancelDirectAppStream() {
+        directAppStreamEngine.cancelActiveStream()
+        emitMessage("Zero-Temp direct app stream cancelled")
+    }
+
     fun startAppSsaidBackup(
         apps: List<InstalledAppSsaidInfo>,
         options: AppSsaidBackupOptions
@@ -1568,6 +1704,104 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             emitMessage(summary)
             loadSsaidBackups()
             loadSsaidInstalledApps()
+        }
+    }
+
+    /**
+     * Backs up selected apps (APKs + /data/data + Android/data + Android/obb + Android/media + SSAID)
+     * and immediately streams those selective app backup packages straight to the chosen 2nd phone
+     * (preserving `AppBackups/<packageName>/...` so the 2nd phone's App Backup tab detects them automatically).
+     */
+    fun startAppSsaidBackupAndSend(
+        apps: List<InstalledAppSsaidInfo>,
+        options: AppSsaidBackupOptions,
+        targetDevice: DiscoveredDevice?
+    ) {
+        if (apps.isEmpty()) return
+        appSsaidBackupManager.startBackup(apps, options) { ok, summary ->
+            loadSsaidBackups()
+            loadSsaidInstalledApps()
+            val dirs = apps.map { appSsaidBackupManager.getAppBackupDirectoryForPackage(it.packageName) }
+            if (targetDevice != null) {
+                sendAppBackupDirectoriesToDevice(dirs, targetDevice, summary)
+            } else {
+                queueAppBackupDirectoriesForSend(dirs, if (ok) "$summary — pick your 2nd phone to send" else summary)
+            }
+        }
+    }
+
+    fun sendSelectedSsaidBackupsToDevice(
+        backups: List<AppSsaidBackupRecord>,
+        targetDevice: DiscoveredDevice?
+    ) {
+        val dirs = if (backups.isNotEmpty()) {
+            backups.map { File(rootTurboManager.toEmulatedStoragePath(it.backupDirPath)) }
+        } else {
+            listOf(appSsaidBackupManager.getAppBackupsDirectory())
+        }
+        if (targetDevice != null) {
+            sendAppBackupDirectoriesToDevice(
+                dirs = dirs,
+                targetDevice = targetDevice,
+                prefixMessage = "Sending ${if (backups.isNotEmpty()) "${backups.size} app backup(s)" else "AppBackups"} to ${targetDevice.alias}..."
+            )
+        } else {
+            queueAppBackupDirectoriesForSend(dirs, "Queued app backup(s) — pick your 2nd phone to send")
+        }
+    }
+
+    private suspend fun resolveAppBackupItems(dirs: List<File>): List<SelectedTransferItem> {
+        val rawItems = fileResolver.resolveLocalEntries(
+            entries = dirs,
+            maxFiles = 10_000,
+            useRootFallback = true
+        )
+        return rawItems.map { item ->
+            val rel = item.relativePath?.trimStart('/').orEmpty()
+            val normalizedRel = when {
+                rel.startsWith("AppBackups/", ignoreCase = true) -> rel
+                rel.isNotBlank() -> "AppBackups/$rel"
+                else -> "AppBackups/${item.fileName}"
+            }
+            item.copy(relativePath = normalizedRel)
+        }
+    }
+
+    private fun sendAppBackupDirectoriesToDevice(
+        dirs: List<File>,
+        targetDevice: DiscoveredDevice,
+        prefixMessage: String
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isResolvingSelection.value = true
+            val items = resolveAppBackupItems(dirs)
+            _isResolvingSelection.value = false
+            if (items.isEmpty()) {
+                emitMessage("No backup files found to send to ${targetDevice.alias}")
+                return@launch
+            }
+            _selectedItems.value = items
+            _navigateToSendTab.value = true
+            emitMessage("$prefixMessage (${items.size} file(s) → ${targetDevice.alias})")
+            startUploadJob(targetDevice, items, pin = null, existingSessionId = null)
+        }
+    }
+
+    private fun queueAppBackupDirectoriesForSend(
+        dirs: List<File>,
+        message: String
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isResolvingSelection.value = true
+            val items = resolveAppBackupItems(dirs)
+            _isResolvingSelection.value = false
+            if (items.isEmpty()) {
+                emitMessage("No backup files found in /LocalPulse/AppBackups")
+                return@launch
+            }
+            _selectedItems.value = items
+            _navigateToSendTab.value = true
+            emitMessage(message)
         }
     }
 
@@ -1601,9 +1835,10 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun queueSsaidBackupsToSend() {
-        val dir = appSsaidBackupManager.getAppBackupsDirectory()
-        addLocalEntries(listOf(dir))
-        _navigateToSendTab.value = true
+        queueAppBackupDirectoriesForSend(
+            dirs = listOf(appSsaidBackupManager.getAppBackupsDirectory()),
+            message = "Queued AppBackups folder — pick your 2nd phone to send"
+        )
     }
 
     fun rebootDeviceForSsaid() {
@@ -1684,6 +1919,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         storageScanJob?.cancel()
         syncPreviewJob?.cancel()
         wifiDirectManager.release()
+        usbAoaTransport.unregister()
+        directAppStreamEngine.cancelActiveStream()
+        directAppStreamEngine.stopReceiver()
         rootTurboEngine.stopReceiver()
         reconnectMonitor.stop()
         TransferForegroundService.onPauseRequested = null

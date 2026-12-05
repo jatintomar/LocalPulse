@@ -1,9 +1,5 @@
 package com.example.ui.components
 
-import android.content.ComponentName
-import android.content.Context
-import android.content.Intent
-import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -12,23 +8,22 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Cable
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Radar
-import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Usb
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -45,7 +40,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -55,15 +49,16 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.model.DiscoveredDevice
+import com.example.network.NetworkUtils
+import com.example.network.UsbAoaLinkState
 import com.example.ui.theme.LocalPulseColors
 import com.example.ui.theme.MonoMetricStyle
 
 /**
- * Guided Non-Root USB Cable Transfer Wizard:
- * 1) Detects live USB cable connection
- * 2) Opens Android's native USB Tethering Settings in one tap (zero root needed)
- * 3) Auto-refreshes network interfaces on ON_RESUME and scans for the peer over USB
- *    (with an optional one-tap root shortcut shown only when root is already granted).
+ * Direct USB-C Transfer Dialog (Tether-Free):
+ * - Direct USB-C Raw Bulk via Android Open Accessory 2.0 (zero tethering, zero root, zero Wi-Fi conflict)
+ * - Root Direct USB 3.2 NCM with Jumbo MTU when root is granted
+ * - One-tap Wi-Fi Direct 5 GHz pairing for combined Dual-Path speed
  */
 @Composable
 fun UsbTransferWizardDialog(
@@ -72,19 +67,18 @@ fun UsbTransferWizardDialog(
     discoveredUsbPeers: List<DiscoveredDevice>,
     isRootGranted: Boolean,
     isBusy: Boolean,
+    usbAoaState: UsbAoaLinkState = UsbAoaLinkState(),
+    onConnectDirectUsbAoa: () -> Unit = {},
+    onDisconnectDirectUsbAoa: () -> Unit = {},
+    onEnableDirectUsbNcmViaRoot: () -> Unit = {},
+    onOpenWifiDirect: () -> Unit = {},
     onRefreshAndScanUsb: () -> Unit,
-    onEnableUsbViaRoot: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onEnableUsbViaRoot: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val pulseColors = LocalPulseColors.current
 
-    val step1Done = usbCablePlugged || !usbTetherIp.isNullOrBlank() || discoveredUsbPeers.isNotEmpty()
-    val step2Done = !usbTetherIp.isNullOrBlank() || discoveredUsbPeers.isNotEmpty()
-    val step3Done = discoveredUsbPeers.isNotEmpty()
-
-    // Auto-detect USB link immediately when returning from Android System Tethering Settings
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -142,12 +136,12 @@ fun UsbTransferWizardDialog(
                         }
                         Column {
                             Text(
-                                text = "USB Cable Transfer",
+                                text = "Direct USB-C Transfer",
                                 style = MaterialTheme.typography.titleLarge,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "High-speed offline link • No root required",
+                                text = "Direct cable link • No USB Tethering required",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -157,222 +151,202 @@ fun UsbTransferWizardDialog(
                         onClick = onDismiss,
                         modifier = Modifier.testTag("usb_wizard_close_button")
                     ) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Close USB wizard")
+                        Icon(Icons.Rounded.Close, contentDescription = "Close USB dialog")
                     }
                 }
 
-                // Step 1: Plug Cable
-                UsbWizardStepCard(
-                    stepNumber = 1,
-                    title = "Connect both devices with a USB-C cable",
-                    subtitle = if (step1Done) {
-                        "USB cable connection detected."
+                // Direct USB-C Bulk (AOA 2.0 — No Tethering, No Root, No Wi-Fi Conflict)
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (usbAoaState.isConnected) {
+                        pulseColors.verifiedContainer.copy(alpha = 0.55f)
                     } else {
-                        "Plug a USB-C to USB-C (or OTG) cable between your two phones or tablet."
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
                     },
-                    completed = step1Done
-                )
-
-                // Step 2: Open System Tethering Settings
-                UsbWizardStepCard(
-                    stepNumber = 2,
-                    title = "Turn ON \"USB Tethering\" on ONE phone",
-                    subtitle = if (step2Done) {
-                        "USB network active (${usbTetherIp ?: "USB peer linked"})."
-                    } else {
-                        "Open Android Tethering Settings and toggle USB Tethering ON. LocalPulse will auto-detect it the moment you come back."
-                    },
-                    completed = step2Done
+                    border = BorderStroke(
+                        1.dp,
+                        if (usbAoaState.isConnected) pulseColors.verified.copy(alpha = 0.5f)
+                        else MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Spacer(Modifier.height(10.dp))
-                    Button(
-                        onClick = { openAndroidTetheringSettings(context) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("usb_wizard_open_settings_button")
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Open Android Tethering Settings")
-                    }
-                    if (isRootGranted && !step2Done) {
-                        Spacer(Modifier.height(8.dp))
-                        OutlinedButton(
-                            onClick = onEnableUsbViaRoot,
-                            enabled = !isBusy,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Usb,
+                                contentDescription = null,
+                                tint = if (usbAoaState.isConnected) pulseColors.verified else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Direct USB-C Bulk (No Root)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = usbAoaState.statusText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        if (usbAoaState.isConnected && usbAoaState.bytesPerSecond > 0L) {
+                            Text(
+                                text = "Live USB-C Bulk Rate: ${NetworkUtils.formatSpeed(usbAoaState.bytesPerSecond)}",
+                                style = MonoMetricStyle,
+                                color = pulseColors.verified
+                            )
+                        }
+
+                        if (!usbAoaState.errorMessage.isNullOrBlank()) {
+                            Text(
+                                text = usbAoaState.errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+
+                        Button(
+                            onClick = {
+                                if (usbAoaState.isConnected) onDisconnectDirectUsbAoa()
+                                else onConnectDirectUsbAoa()
+                            },
+                            enabled = !usbAoaState.isConnecting,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag("usb_wizard_root_toggle_button")
+                                .heightIn(min = 48.dp)
+                                .testTag("usb_wizard_aoa_connect_button")
                         ) {
-                            if (isBusy) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            if (usbAoaState.isConnecting) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Negotiating Direct USB-C Bulk...")
                             } else {
-                                Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    if (usbAoaState.isConnected) "Disconnect Direct USB-C Bulk"
+                                    else "Connect Direct USB-C Bulk"
+                                )
                             }
+                        }
+
+                        if (isRootGranted) {
+                            FilledTonalButton(
+                                onClick = onEnableDirectUsbNcmViaRoot,
+                                enabled = !isBusy,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("usb_wizard_root_ncm_button")
+                            ) {
+                                Icon(Icons.Rounded.Cable, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Root Direct USB 3.2 NCM (Jumbo MTU)")
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = onOpenWifiDirect,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("usb_wizard_wifi_direct_button")
+                        ) {
+                            Icon(Icons.Rounded.Wifi, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Or Enable Directly via Root")
+                            Text("Pair Wi-Fi Direct 5 GHz for Dual-Path Boost")
                         }
                     }
                 }
 
-                // Step 3: Auto-Pair over USB
-                UsbWizardStepCard(
-                    stepNumber = 3,
-                    title = "Pair & transfer at full cable speed",
-                    subtitle = if (step3Done) {
-                        "${discoveredUsbPeers.size} USB peer(s) ready! Close this window and tap Send."
-                    } else if (step2Done) {
-                        "Open LocalPulse on the other phone and tap Scan to pair over USB."
-                    } else {
-                        "Once USB Tethering is ON, both phones discover each other automatically without Wi-Fi."
-                    },
-                    completed = step3Done
+                // Live USB Link & Discovered Peers
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    if (discoveredUsbPeers.isNotEmpty()) {
-                        Spacer(Modifier.height(8.dp))
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            discoveredUsbPeers.forEach { peer ->
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = pulseColors.verifiedContainer,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        val statusSummary = when {
+                            usbAoaState.isConnected -> "Direct USB-C Bulk linked — peer ready in Send tab."
+                            !usbTetherIp.isNullOrBlank() -> "USB interface active ($usbTetherIp)."
+                            usbCablePlugged -> "USB-C cable detected — tap Connect Direct USB-C Bulk above."
+                            else -> "Plug a USB-C data cable between both phones and tap Connect above."
+                        }
+                        Text(
+                            text = statusSummary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        if (discoveredUsbPeers.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                discoveredUsbPeers.forEach { peer ->
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = pulseColors.verifiedContainer,
+                                        modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.PhoneAndroid,
-                                            contentDescription = null,
-                                            tint = pulseColors.verified,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = peer.alias,
-                                                style = MaterialTheme.typography.titleSmall,
-                                                color = pulseColors.verified
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.PhoneAndroid,
+                                                contentDescription = null,
+                                                tint = pulseColors.verified,
+                                                modifier = Modifier.size(18.dp)
                                             )
-                                            Text(
-                                                text = "${peer.ip}:${peer.port} • USB Link Ready",
-                                                style = MonoMetricStyle,
-                                                color = pulseColors.verified
-                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = peer.alias,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = pulseColors.verified
+                                                )
+                                                Text(
+                                                    text = "${peer.ip}:${peer.port} • USB Link Ready",
+                                                    style = MonoMetricStyle,
+                                                    color = pulseColors.verified
+                                                )
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    Spacer(Modifier.height(10.dp))
-                    FilledTonalButton(
-                        onClick = onRefreshAndScanUsb,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("usb_wizard_scan_button")
-                    ) {
-                        Icon(Icons.Rounded.Radar, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Check USB Link & Scan Peers")
+                        FilledTonalButton(
+                            onClick = onRefreshAndScanUsb,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("usb_wizard_scan_button")
+                        ) {
+                            Icon(Icons.Rounded.Radar, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Refresh USB Link & Scan Peers")
+                        }
                     }
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun UsbWizardStepCard(
-    stepNumber: Int,
-    title: String,
-    subtitle: String,
-    completed: Boolean,
-    extraContent: (@Composable () -> Unit)? = null
-) {
-    val pulseColors = LocalPulseColors.current
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = if (completed) {
-            pulseColors.verifiedContainer.copy(alpha = 0.45f)
-        } else {
-            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
-        },
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (completed) pulseColors.verified.copy(alpha = 0.45f)
-            else MaterialTheme.colorScheme.outlineVariant
-        ),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (completed) pulseColors.verified else MaterialTheme.colorScheme.primary
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (completed) {
-                        Icon(
-                            imageVector = Icons.Rounded.CheckCircle,
-                            contentDescription = "Completed",
-                            tint = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    } else {
-                        Text(
-                            text = stepNumber.toString(),
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onPrimary
-                        )
-                    }
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            if (extraContent != null) {
-                extraContent()
-            }
-        }
-    }
-}
-
-/**
- * Opens Android's USB Tethering Settings screen across Pixel/AOSP, Samsung OneUI,
- * Xiaomi MIUI/HyperOS, and OnePlus OxygenOS with graceful fallbacks — zero root required.
- */
-fun openAndroidTetheringSettings(context: Context) {
-    val intents = listOf(
-        Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.TetherSettings")),
-        Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.Settings\$TetherSettingsActivity")),
-        Intent(Settings.ACTION_WIRELESS_SETTINGS),
-        Intent(Settings.ACTION_SETTINGS)
-    )
-    for (candidate in intents) {
-        val launched = runCatching {
-            candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(candidate)
-        }.isSuccess
-        if (launched) return
     }
 }

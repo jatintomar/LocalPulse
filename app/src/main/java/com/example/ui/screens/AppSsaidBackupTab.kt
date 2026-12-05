@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,14 +26,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Backup
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Warning
@@ -56,6 +60,7 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -76,12 +81,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.model.DiscoveredDevice
 import com.example.network.NetworkUtils
 import com.example.root.AppSsaidBackupOptions
 import com.example.root.AppSsaidBackupRecord
 import com.example.root.AppSsaidJobOperation
 import com.example.root.AppSsaidJobState
 import com.example.root.AppSsaidRestoreOptions
+import com.example.root.DirectAppStreamEngine
+import com.example.root.DirectAppStreamState
 import com.example.root.InstalledAppSsaidInfo
 import com.example.root.RootAppSsaidBackupManager
 import com.example.ui.theme.MonoHeaderStyle
@@ -99,9 +107,17 @@ fun AppSsaidBackupTabSection(
     isLoadingApps: Boolean,
     isLoadingBackups: Boolean,
     jobState: AppSsaidJobState,
+    directStreamState: DirectAppStreamState = DirectAppStreamState(),
+    localUsbIp: String? = null,
+    discoveredDevices: List<DiscoveredDevice> = emptyList(),
     onRefreshApps: () -> Unit,
     onRefreshBackups: () -> Unit,
     onStartBackup: (List<InstalledAppSsaidInfo>, AppSsaidBackupOptions) -> Unit,
+    onStartBackupAndSend: (List<InstalledAppSsaidInfo>, AppSsaidBackupOptions, DiscoveredDevice?) -> Unit = { apps, opts, _ -> onStartBackup(apps, opts) },
+    onStartZeroTempDirectStream: (String, String, List<InstalledAppSsaidInfo>, AppSsaidBackupOptions, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onCancelDirectStream: () -> Unit = {},
+    onToggleDirectStreamReceiver: () -> Unit = {},
+    onSendBackupsToDevice: (List<AppSsaidBackupRecord>, DiscoveredDevice?) -> Unit = { _, _ -> },
     onStartRestore: (List<AppSsaidBackupRecord>, AppSsaidRestoreOptions) -> Unit,
     onCancelJob: () -> Unit,
     onDeleteBackup: (String) -> Unit,
@@ -111,6 +127,23 @@ fun AppSsaidBackupTabSection(
     val context = LocalContext.current
     var modeTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Backup, 1 = Restore
     var searchQuery by rememberSaveable { mutableStateOf("") }
+    var targetPeerIp by rememberSaveable { mutableStateOf("") }
+    var autoRestoreOnReceiver by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(discoveredDevices, localUsbIp) {
+        if (targetPeerIp.isBlank()) {
+            val directNcmPeer = when (localUsbIp) {
+                "192.168.77.1" -> "192.168.77.2"
+                "192.168.77.2" -> "192.168.77.1"
+                else -> null
+            }
+            targetPeerIp = directNcmPeer ?: discoveredDevices.firstOrNull()?.ip.orEmpty()
+        }
+    }
+
+    val selectedTargetDevice = remember(discoveredDevices, targetPeerIp) {
+        discoveredDevices.firstOrNull { it.ip == targetPeerIp.trim() } ?: discoveredDevices.firstOrNull()
+    }
 
     // Backup options
     var bkIncludeApk by rememberSaveable { mutableStateOf(true) }
@@ -169,13 +202,13 @@ fun AppSsaidBackupTabSection(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "App Backup & Restore (Same SSAID)",
+                            text = "Selective App Backup → 2nd Phone",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "Preserves split APKs, /data/data, DE data, OBB & exact Android SSAID",
+                            text = "Backs up APKs, /data/data, Android/data + OBB + media & exact SSAID — no need to copy the whole Android folder",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -192,15 +225,68 @@ fun AppSsaidBackupTabSection(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
-                            text = "Backup Folder: /Internal Storage/LocalPulse/AppBackups",
+                            text = "Stored in /LocalPulse/AppBackups (auto-detected on 2nd phone)",
                             style = MonoMetricStyle,
                             color = MaterialTheme.colorScheme.primary
                         )
                         Text(
-                            text = "Reads & restores per-app SSAIDs from settings_ssaid.xml (plain XML & Android 12+ ABX binary XML) with automatic backup & UID/SELinux fixes. Note: Banking/UPI hardware TEE keys cannot bypass re-login on a different physical device.",
+                            text = "Zero-Temp Direct Streaming pipes APKs, /data/data, Android/data + OBB + media & SSAID straight over USB/Wi-Fi into your 2nd phone's AppBackups folder without creating temp files on Phone 1.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                }
+
+                if (rootGranted) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (directStreamState.isReceiverArmed) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (directStreamState.isReceiverArmed) MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                            else MaterialTheme.colorScheme.outlineVariant
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (directStreamState.isReceiverArmed) {
+                                        "Zero-Temp Receiver Armed (Port ${DirectAppStreamEngine.DIRECT_APP_STREAM_PORT})"
+                                    } else {
+                                        "Zero-Temp Receiver Off"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (directStreamState.isReceiverArmed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = if (directStreamState.isReceiverArmed) {
+                                        "Ready to receive direct app streams from another phone"
+                                    } else {
+                                        "Tap Arm on your 2nd phone to receive Zero-Temp app streams"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            TextButton(
+                                onClick = onToggleDirectStreamReceiver,
+                                modifier = Modifier.testTag("toggle_direct_app_receiver_button")
+                            ) {
+                                Text(if (directStreamState.isReceiverArmed) "Stop" else "Arm")
+                            }
+                        }
                     }
                 }
 
@@ -278,6 +364,145 @@ fun AppSsaidBackupTabSection(
                         Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text("Reboot Device Now")
+                    }
+                }
+            }
+        }
+
+        // 2b) Live Zero-Temp Direct App Stream Progress Card (Sender or Receiver)
+        if (directStreamState.isRunning || directStreamState.lastSummary != null || directStreamState.lastError != null) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("direct_app_stream_progress_card"),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                ),
+                border = BorderStroke(
+                    1.dp,
+                    if (directStreamState.isRunning) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.outlineVariant
+                )
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                            modifier = Modifier.weight(1f, fill = false)
+                        ) {
+                            Text(
+                                text = when {
+                                    directStreamState.isRunning && directStreamState.isSending -> "ZERO-TEMP STREAMING"
+                                    directStreamState.isRunning -> "RECEIVING DIRECT STREAM"
+                                    directStreamState.lastError != null -> "STREAM ERROR"
+                                    else -> "ZERO-TEMP COMPLETE"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        if (directStreamState.isRunning) {
+                            Text(
+                                text = NetworkUtils.formatSpeed(directStreamState.bytesPerSecond),
+                                style = MonoMetricStyle,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    if (directStreamState.isRunning) {
+                        LinearProgressIndicator(
+                            progress = { directStreamState.progressFraction },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val totalText = if (directStreamState.expectedTotalBytes > 0L) {
+                            NetworkUtils.formatBytes(directStreamState.expectedTotalBytes)
+                        } else "Streaming..."
+                        Text(
+                            text = "${NetworkUtils.formatBytes(directStreamState.bytesTransferred)} / $totalText",
+                            style = MonoMetricStyle,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Apps: ${directStreamState.completedApps}/${directStreamState.totalApps}",
+                            style = MonoMetricStyle,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    if (directStreamState.currentStage.isNotBlank()) {
+                        Text(
+                            text = directStreamState.currentStage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (directStreamState.lastError != null && !directStreamState.isRunning) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                    }
+
+                    if (directStreamState.recentLogs.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                directStreamState.recentLogs.takeLast(5).forEach { line ->
+                                    Text(
+                                        text = line,
+                                        style = MonoMetricStyle,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (directStreamState.isRunning && directStreamState.isSending) {
+                        OutlinedButton(
+                            onClick = onCancelDirectStream,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("cancel_direct_app_stream_button")
+                        ) {
+                            Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Cancel Zero-Temp Stream")
+                        }
                     }
                 }
             }
@@ -472,7 +697,7 @@ fun AppSsaidBackupTabSection(
                         FilterChip(
                             selected = bkIncludeExtObb,
                             onClick = { bkIncludeExtObb = !bkIncludeExtObb },
-                            label = { Text("Android/data & OBB") }
+                            label = { Text("Android/data + OBB + Media") }
                         )
                         FilterChip(
                             selected = bkIncludeSsaid,
@@ -516,30 +741,122 @@ fun AppSsaidBackupTabSection(
                         }
                     }
 
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = targetPeerIp,
+                            onValueChange = { targetPeerIp = it },
+                            label = { Text("2nd Phone IP (USB 3.2 NCM or Wi-Fi 6)") },
+                            placeholder = { Text("e.g., 192.168.77.2 or 192.168.1.45") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("direct_app_target_ip_input")
+                        )
+
+                        if (discoveredDevices.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                discoveredDevices.forEach { device ->
+                                    val isChosen = targetPeerIp.trim() == device.ip
+                                    FilterChip(
+                                        selected = isChosen,
+                                        onClick = { targetPeerIp = device.ip },
+                                        leadingIcon = {
+                                            Icon(Icons.Rounded.PhoneAndroid, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        },
+                                        label = { Text("${device.alias} (${device.ip})") }
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                Text(
+                                    text = "Auto-Restore on 2nd Phone After Stream",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Automatically installs APKs, restores Android folder data & writes SSAID once received",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = autoRestoreOnReceiver,
+                                onCheckedChange = { autoRestoreOnReceiver = it },
+                                modifier = Modifier.testTag("direct_app_auto_restore_switch")
+                            )
+                        }
+                    }
+
+                    val currentBackupOptions = AppSsaidBackupOptions(
+                        includeApk = bkIncludeApk,
+                        includeUserData = bkIncludeUserData,
+                        includeExternalDataAndObb = bkIncludeExtObb,
+                        includeSsaid = bkIncludeSsaid,
+                        compressArchives = bkCompress
+                    )
+                    val isBusy = jobState.isRunning || directStreamState.isRunning
+                    val canRunBackup = rootGranted && !isBusy && chosenApps.isNotEmpty() &&
+                        (bkIncludeApk || bkIncludeUserData || bkIncludeExtObb || bkIncludeSsaid)
+                    val cleanTargetIp = targetPeerIp.trim()
+                    val targetDisplayName = selectedTargetDevice?.takeIf { it.ip == cleanTargetIp }?.alias
+                        ?: cleanTargetIp.ifBlank { "2nd Phone" }
+
                     Button(
                         onClick = {
-                            onStartBackup(
-                                chosenApps,
-                                AppSsaidBackupOptions(
-                                    includeApk = bkIncludeApk,
-                                    includeUserData = bkIncludeUserData,
-                                    includeExternalDataAndObb = bkIncludeExtObb,
-                                    includeSsaid = bkIncludeSsaid,
-                                    compressArchives = bkCompress
+                            if (cleanTargetIp.isNotEmpty()) {
+                                onStartZeroTempDirectStream(
+                                    cleanTargetIp,
+                                    targetDisplayName,
+                                    chosenApps,
+                                    currentBackupOptions,
+                                    autoRestoreOnReceiver
                                 )
-                            )
+                            } else {
+                                onStartBackupAndSend(chosenApps, currentBackupOptions, selectedTargetDevice)
+                            }
                         },
-                        enabled = rootGranted && !jobState.isRunning && chosenApps.isNotEmpty() &&
-                            (bkIncludeApk || bkIncludeUserData || bkIncludeExtObb || bkIncludeSsaid),
+                        enabled = canRunBackup,
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 50.dp)
+                            .testTag("start_zero_temp_app_stream_button")
+                    ) {
+                        Icon(Icons.Rounded.RocketLaunch, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            when {
+                                chosenApps.isEmpty() -> "Select Apps for Zero-Temp Stream → 2nd Phone"
+                                cleanTargetIp.isNotEmpty() -> "Zero-Temp Stream ${chosenApps.size} App(s) → $targetDisplayName"
+                                else -> "Enter 2nd Phone IP or Queue ${chosenApps.size} App(s)"
+                            }
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = { onStartBackup(chosenApps, currentBackupOptions) },
+                        enabled = canRunBackup,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .testTag("start_ssaid_backup_button")
                     ) {
                         Icon(Icons.Rounded.Backup, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            if (chosenApps.isEmpty()) "Select Apps to Backup with SSAID"
-                            else "Backup ${chosenApps.size} App(s) with SSAID"
+                            if (chosenApps.isEmpty()) "Backup Locally Only (This Phone)"
+                            else "Backup ${chosenApps.size} App(s) Locally Only"
                         )
                     }
 
@@ -666,8 +983,11 @@ fun AppSsaidBackupTabSection(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
+                                            val androidSuffix = if (app.androidFolderBytes > 0L) {
+                                                " • Android ${NetworkUtils.formatBytes(app.androidFolderBytes)}"
+                                            } else ""
                                             Text(
-                                                text = "Total ${NetworkUtils.formatBytes(app.totalBytes)} (APK ${NetworkUtils.formatBytes(app.apkBytes)} • Data ${NetworkUtils.formatBytes(app.dataBytes)})",
+                                                text = "Total ${NetworkUtils.formatBytes(app.totalBytes)} (APK ${NetworkUtils.formatBytes(app.apkBytes)} • Data ${NetworkUtils.formatBytes(app.dataBytes)}$androidSuffix)",
                                                 style = MonoMetricStyle,
                                                 color = MaterialTheme.colorScheme.primary,
                                                 maxLines = 1,
@@ -751,7 +1071,7 @@ fun AppSsaidBackupTabSection(
                         FilterChip(
                             selected = rsRestoreExtObb,
                             onClick = { rsRestoreExtObb = !rsRestoreExtObb },
-                            label = { Text("Android/data & OBB") }
+                            label = { Text("Android/data + OBB + Media") }
                         )
                         FilterChip(
                             selected = rsRestoreSsaid,
@@ -818,14 +1138,25 @@ fun AppSsaidBackupTabSection(
 
                     if (backups.isNotEmpty()) {
                         FilledTonalButton(
-                            onClick = onQueueBackupsToSend,
+                            onClick = {
+                                if (chosenBackups.isNotEmpty() || selectedTargetDevice != null) {
+                                    onSendBackupsToDevice(chosenBackups, selectedTargetDevice)
+                                } else {
+                                    onQueueBackupsToSend()
+                                }
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 48.dp)
                                 .testTag("queue_ssaid_backups_to_send_button")
                         ) {
                             Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Send AppBackups Folder to Another Phone")
+                            val targetName = selectedTargetDevice?.alias ?: "2nd Phone"
+                            Text(
+                                if (chosenBackups.isNotEmpty()) "Send ${chosenBackups.size} Selected Backup(s) to $targetName"
+                                else "Send All App Backups to $targetName"
+                            )
                         }
                     }
 
@@ -935,8 +1266,9 @@ fun AppSsaidBackupTabSection(
                                                 if (bk.hasApk) add("APK${if (bk.apkCount > 1) "×${bk.apkCount}" else ""}")
                                                 if (bk.hasUserData) add("Data")
                                                 if (bk.hasDeData) add("DE")
-                                                if (bk.hasExternalData) add("Ext")
+                                                if (bk.hasExternalData) add("Android/data")
                                                 if (bk.hasObb) add("OBB")
+                                                if (bk.hasExternalMedia) add("Media")
                                             }.joinToString(" • ")
                                             val dateText = if (bk.backedUpAtMs > 0L) {
                                                 " • ${dateFormatter.format(Date(bk.backedUpAtMs))}"

@@ -256,94 +256,6 @@ private fun fileSortPriority(status: FileTransferStatus): Int = when (status) {
 }
 
 @Composable
-fun UsbTetheringDetectedBanner(
-    usbCablePlugged: Boolean,
-    usbTetherEnabled: Boolean,
-    usbTetherIp: String?,
-    isBusy: Boolean = false,
-    onEnableOrScanUsb: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    if (!usbCablePlugged && !usbTetherEnabled && usbTetherIp.isNullOrBlank()) return
-
-    val pulseColors = LocalPulseColors.current
-    val isTetherReady = usbTetherEnabled && !usbTetherIp.isNullOrBlank()
-
-    Card(
-        onClick = { if (!isBusy) onEnableOrScanUsb() },
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("usb_cable_detected_banner"),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (isTetherReady) {
-                pulseColors.verifiedContainer.copy(alpha = 0.7f)
-            } else {
-                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
-            }
-        ),
-        border = BorderStroke(
-            1.dp,
-            if (isTetherReady) pulseColors.verified.copy(alpha = 0.5f)
-            else MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
-        )
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(
-                        if (isTetherReady) pulseColors.verified.copy(alpha = 0.18f)
-                        else MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Cable,
-                    contentDescription = "USB Cable",
-                    tint = if (isTetherReady) pulseColors.verified else MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (isTetherReady) {
-                        "USB Cable Link Active ($usbTetherIp)"
-                    } else {
-                        "USB Cable Detected — Fast Offline Transfer"
-                    },
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = if (isTetherReady) {
-                        "Tap to view USB status or scan peers over cable"
-                    } else {
-                        "Open 3-step USB Tethering guide (works without root)"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            FilledTonalButton(
-                onClick = onEnableOrScanUsb,
-                enabled = !isBusy,
-                modifier = Modifier.testTag("usb_banner_action_button")
-            ) {
-                Text(if (isTetherReady) "USB Peer" else "USB Setup")
-            }
-        }
-    }
-}
-
-@Composable
 fun ThroughputSparklineCanvas(
     samples: List<Long>,
     peakBytesPerSecond: Long,
@@ -735,6 +647,42 @@ fun ActiveTransferCard(
                                 .fillMaxWidth()
                                 .testTag("live_throughput_sparkline")
                         )
+                    }
+
+                    if (isActive && !session.secondaryLinkLabel.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("normal_per_link_speed_meter")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${session.primaryLinkLabel ?: "Primary"}: ${NetworkUtils.formatSpeed(session.primaryLinkSpeedBps)}",
+                                    style = MonoMetricStyle,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "${session.secondaryLinkLabel}: ${NetworkUtils.formatSpeed(session.secondaryLinkSpeedBps)}",
+                                    style = MonoMetricStyle,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                 }
             }

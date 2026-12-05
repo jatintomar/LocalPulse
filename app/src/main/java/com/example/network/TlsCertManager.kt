@@ -1,9 +1,13 @@
 package com.example.network
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import okhttp3.OkHttpClient
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.math.BigInteger
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.Socket
 import java.security.KeyPairGenerator
@@ -34,12 +38,19 @@ import javax.net.ssl.X509TrustManager
  */
 object TlsCertManager {
 
-    const val SOCKET_BUFFER_BYTES = 1024 * 1024       // 1 MB default TCP buffer
-    const val TURBO_SOCKET_BUFFER_BYTES = 4 * 1024 * 1024 // 4 MB Root Turbo TCP buffer
-    const val STREAM_BUFFER_BYTES = 512 * 1024        // 512 KB disk/stream buffer
+    const val SOCKET_BUFFER_BYTES = 2 * 1024 * 1024       // 2 MB default TCP buffer
+    const val TURBO_SOCKET_BUFFER_BYTES = 8 * 1024 * 1024 // 8 MB Root Turbo TCP buffer (matches 16 MB kernel window)
+    const val STREAM_BUFFER_BYTES = 1024 * 1024           // 1 MB disk/stream buffer
 
     @Volatile
     var rootTurboEnabled: Boolean = false
+
+    @Volatile
+    private var appContext: Context? = null
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+    }
 
     fun effectiveSocketBufferBytes(): Int =
         if (rootTurboEnabled) TURBO_SOCKET_BUFFER_BYTES else SOCKET_BUFFER_BYTES
@@ -163,6 +174,78 @@ object TlsCertManager {
         return (o0 shl 24) or (o1 shl 16) or (o2 shl 8) or o3
     }
 
+    /**
+     * Resolves the exact Android [Network] whose `LinkProperties` subnet matches [peerIp] and
+     * calls `network.bindSocket(socket)` so Android's `netd` fwmark policy routing strictly pins
+     * Wi-Fi vs Ethernet/USB dual-path sockets to their respective physical interfaces.
+     */
+    fun bindSocketToBestNetwork(socket: Socket, peerIp: String?): Boolean {
+        if (peerIp.isNullOrBlank()) return false
+        val cleanPeer = peerIp.trim()
+        if (cleanPeer == "127.0.0.1" || cleanPeer == "localhost") return false
+        val peerInt = ipv4ToInt(cleanPeer) ?: return false
+
+        val cm = appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm != null) {
+            val matchedNetwork: Network? = runCatching {
+                @Suppress("DEPRECATION")
+                cm.allNetworks.firstOrNull { net ->
+                    val lp = cm.getLinkProperties(net) ?: return@firstOrNull false
+                    lp.linkAddresses.any { linkAddr ->
+                        val addr = linkAddr.address
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            val localInt = ipv4ToInt(addr.hostAddress.orEmpty()) ?: return@any false
+                            val prefix = linkAddr.prefixLength.coerceIn(8, 30)
+                            val mask = -1 shl (32 - prefix)
+                            (peerInt and mask) == (localInt and mask)
+                        } else {
+                            false
+                        }
+                    }
+                }
+            }.getOrNull()
+
+            if (matchedNetwork != null) {
+                val bound = runCatching {
+                    matchedNetwork.bindSocket(socket)
+                    true
+                }.getOrDefault(false)
+                if (bound) return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Classifies a target IP into a human-readable link type ("USB 3.2 NCM", "USB-C AOA", "Wi-Fi / LAN")
+     * for the Live Per-Link Throughput Split Meter.
+     */
+    fun classifyPeerLinkLabel(peerIp: String?): String {
+        val clean = peerIp?.trim().orEmpty()
+        if (clean.isEmpty()) return "Link"
+        if (clean == "127.0.0.1" || clean == "localhost") return "USB-C AOA Bulk"
+        if (clean.startsWith("192.168.77.")) return "USB 3.2 Direct NCM"
+        if (clean.startsWith("192.168.49.")) return "Wi-Fi Direct 5G"
+        val interfaces = NetworkUtils.getActiveLanInterfaces()
+        val p24 = clean.substringBeforeLast('.', "")
+        val matched = interfaces.firstOrNull { iface ->
+            val peerInt = ipv4ToInt(clean)
+            val localInt = ipv4ToInt(iface.ipAddress)
+            if (peerInt != null && localInt != null) {
+                val mask = -1 shl (32 - iface.prefixLength.coerceIn(8, 30))
+                (peerInt and mask) == (localInt and mask)
+            } else {
+                p24.isNotEmpty() && iface.ipAddress.startsWith("$p24.")
+            }
+        }
+        return when {
+            matched == null -> "LAN"
+            matched.isUsbTether -> "USB (${matched.name})"
+            matched.isHotspot -> "Hotspot (${matched.name})"
+            else -> "Wi-Fi (${matched.name})"
+        }
+    }
+
     class HighThroughputSocketFactory : SocketFactory() {
         private val delegate = getDefault()
 
@@ -176,8 +259,8 @@ object TlsCertManager {
 
         /**
          * Wraps an unconnected [Socket] so that when `OkHttp` calls `socket.connect(endpoint, timeout)`,
-         * we automatically bind to the local USB Tethering / Hotspot / Wi-Fi interface on the same
-         * subnet as the destination IP before connecting.
+         * we pin the socket via `Network.bindSocket()` AND bind to the local matching subnet interface
+         * so dual-path USB + Wi-Fi streams never contend on Android's `netd` routing table.
          */
         override fun createSocket(): Socket = tune(
             object : Socket() {
@@ -185,10 +268,13 @@ object TlsCertManager {
                     val inetAddr = (endpoint as? java.net.InetSocketAddress)?.address
                     val hostIp = inetAddr?.hostAddress
                         ?: (endpoint as? java.net.InetSocketAddress)?.hostString
-                    if (!isBound && !hostIp.isNullOrBlank()) {
-                        val localBind = resolveBestLocalAddressForPeer(hostIp)
-                        if (localBind != null) {
-                            runCatching { bind(java.net.InetSocketAddress(localBind, 0)) }
+                    if (!hostIp.isNullOrBlank() && hostIp != "127.0.0.1" && hostIp != "localhost") {
+                        bindSocketToBestNetwork(this, hostIp)
+                        if (!isBound) {
+                            val localBind = resolveBestLocalAddressForPeer(hostIp)
+                            if (localBind != null) {
+                                runCatching { bind(java.net.InetSocketAddress(localBind, 0)) }
+                            }
                         }
                     }
                     super.connect(endpoint, timeout)
@@ -197,24 +283,18 @@ object TlsCertManager {
         )
 
         override fun createSocket(host: String, port: Int): Socket {
-            val localBind = resolveBestLocalAddressForPeer(host)
-            return if (localBind != null) {
-                tune(delegate.createSocket(host, port, localBind, 0))
-            } else {
-                tune(delegate.createSocket(host, port))
-            }
+            val sock = createSocket()
+            sock.connect(java.net.InetSocketAddress(host, port), 10_000)
+            return sock
         }
 
         override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
             tune(delegate.createSocket(host, port, localHost, localPort))
 
         override fun createSocket(host: InetAddress, port: Int): Socket {
-            val localBind = resolveBestLocalAddressForPeer(host.hostAddress)
-            return if (localBind != null) {
-                tune(delegate.createSocket(host, port, localBind, 0))
-            } else {
-                tune(delegate.createSocket(host, port))
-            }
+            val sock = createSocket()
+            sock.connect(java.net.InetSocketAddress(host, port), 10_000)
+            return sock
         }
 
         override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =

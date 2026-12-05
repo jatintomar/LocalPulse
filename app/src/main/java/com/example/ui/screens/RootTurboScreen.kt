@@ -103,6 +103,7 @@ import com.example.root.CleanableStorageItem
 import com.example.root.CleanupCategory
 import com.example.root.CloneSizeBreakdown
 import com.example.root.CloneVerificationReport
+import com.example.root.DirectAppStreamState
 import com.example.root.InstalledAppItem
 import com.example.root.InstalledAppSsaidInfo
 import com.example.root.LocalPulseFolderStatus
@@ -157,6 +158,7 @@ fun RootTurboScreen(
     onRefreshDiagnostics: () -> Unit,
     onApplyKernelTurbo: () -> Unit,
     onToggleUsbTethering: (Boolean) -> Unit = {},
+    onToggleDirectUsbNcm: (Boolean, Boolean) -> Unit = { _, _ -> },
     onToggleReceiver: () -> Unit,
     onLoadInstalledApps: () -> Unit,
     onStartCloneSend: (String, RootCloneOptions) -> Unit,
@@ -166,9 +168,15 @@ fun RootTurboScreen(
     isLoadingSsaidApps: Boolean = false,
     isLoadingSsaidBackups: Boolean = false,
     appSsaidJobState: AppSsaidJobState = AppSsaidJobState(),
+    directAppStreamState: DirectAppStreamState = DirectAppStreamState(),
     onRefreshSsaidApps: () -> Unit = {},
     onRefreshSsaidBackups: () -> Unit = {},
     onStartAppSsaidBackup: (List<InstalledAppSsaidInfo>, AppSsaidBackupOptions) -> Unit = { _, _ -> },
+    onStartAppSsaidBackupAndSend: (List<InstalledAppSsaidInfo>, AppSsaidBackupOptions, DiscoveredDevice?) -> Unit = { _, _, _ -> },
+    onStartZeroTempDirectAppStream: (String, String, List<InstalledAppSsaidInfo>, AppSsaidBackupOptions, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onCancelDirectAppStream: () -> Unit = {},
+    onToggleDirectAppStreamReceiver: () -> Unit = {},
+    onSendSsaidBackupsToDevice: (List<AppSsaidBackupRecord>, DiscoveredDevice?) -> Unit = { _, _ -> },
     onStartAppSsaidRestore: (List<AppSsaidBackupRecord>, AppSsaidRestoreOptions) -> Unit = { _, _ -> },
     onCancelAppSsaidJob: () -> Unit = {},
     onDeleteAppSsaidBackup: (String) -> Unit = {},
@@ -188,15 +196,12 @@ fun RootTurboScreen(
     var targetIp by rememberSaveable { mutableStateOf("") }
     var secondaryTargetIp by rememberSaveable { mutableStateOf("") }
     var includeInternalStorage by rememberSaveable { mutableStateOf(true) }
-    var includeAndroidData by rememberSaveable { mutableStateOf(true) }
+    var includeAndroidData by rememberSaveable { mutableStateOf(false) }
     var includeWhatsApp by rememberSaveable { mutableStateOf(true) }
-    var includeUserApps by rememberSaveable { mutableStateOf(false) }
     var skipExistingFiles by rememberSaveable { mutableStateOf(true) }
     var compressAppData by rememberSaveable { mutableStateOf(true) }
     var parallelStreams by rememberSaveable { mutableIntStateOf(2) }
-    var selectedPackages by remember { mutableStateOf<Set<String>>(emptySet()) }
     var selectedClonePaths by rememberSaveable { mutableStateOf(listOf<String>()) }
-    var showAppPickerDialog by remember { mutableStateOf(false) }
     var showClonePathBrowser by remember { mutableStateOf(false) }
     var showStorageCleanupDialog by remember { mutableStateOf(false) }
 
@@ -206,22 +211,36 @@ fun RootTurboScreen(
         }
     }
 
-    // Auto-prefer USB 3.2 peer IP as primary and Wi-Fi LAN IP as secondary (Dual-Path Multipath) when both are active
-    LaunchedEffect(discoveredDevices, rootStatus.usbTetherIp, rootStatus.wifiIp) {
+    // Auto-prefer Direct USB 3.2 NCM or USB peer IP as primary and Wi-Fi LAN IP as secondary (Dual-Path Multipath)
+    LaunchedEffect(discoveredDevices, rootStatus.usbTetherIp, rootStatus.usbDirectNcmActive, rootStatus.wifiIp) {
+        val usbIp = rootStatus.usbTetherIp
+        val wifiPrefix = rootStatus.wifiIp?.substringBeforeLast('.')
+        val directNcmPeerIp = when (usbIp) {
+            "192.168.77.1" -> "192.168.77.2"
+            "192.168.77.2" -> "192.168.77.1"
+            else -> null
+        }
+
+        if (directNcmPeerIp != null && targetIp.isBlank()) {
+            targetIp = directNcmPeerIp
+        }
+
         if (discoveredDevices.isNotEmpty()) {
-            val usbPrefix = rootStatus.usbTetherIp?.substringBeforeLast('.')
-            val wifiPrefix = rootStatus.wifiIp?.substringBeforeLast('.')
+            val usbPrefix = usbIp?.substringBeforeLast('.')
             val usbPeer = if (usbPrefix != null) {
                 discoveredDevices.firstOrNull { it.ip.startsWith("$usbPrefix.") }
             } else null
             val wifiPeer = if (wifiPrefix != null) {
-                discoveredDevices.firstOrNull { it.ip.startsWith("$wifiPrefix.") && it.ip != usbPeer?.ip }
+                discoveredDevices.firstOrNull {
+                    it.ip.startsWith("$wifiPrefix.") && it.ip != usbPeer?.ip && it.ip != directNcmPeerIp
+                }
             } else null
 
             if (targetIp.isBlank()) {
                 targetIp = (usbPeer ?: discoveredDevices.first()).ip
             }
-            if (usbPeer != null && wifiPeer != null && secondaryTargetIp.isBlank() && targetIp == usbPeer.ip) {
+            val primaryIsUsb = (usbPeer != null && targetIp == usbPeer.ip) || (directNcmPeerIp != null && targetIp == directNcmPeerIp)
+            if (primaryIsUsb && wifiPeer != null && secondaryTargetIp.isBlank()) {
                 secondaryTargetIp = wifiPeer.ip
                 if (parallelStreams < 4) parallelStreams = 6 // 4 streams over USB + 2 streams over Wi-Fi
             }
@@ -325,9 +344,17 @@ fun RootTurboScreen(
                             isLoadingApps = isLoadingSsaidApps,
                             isLoadingBackups = isLoadingSsaidBackups,
                             jobState = appSsaidJobState,
+                            directStreamState = directAppStreamState,
+                            localUsbIp = rootStatus.usbTetherIp,
+                            discoveredDevices = discoveredDevices,
                             onRefreshApps = onRefreshSsaidApps,
                             onRefreshBackups = onRefreshSsaidBackups,
                             onStartBackup = onStartAppSsaidBackup,
+                            onStartBackupAndSend = onStartAppSsaidBackupAndSend,
+                            onStartZeroTempDirectStream = onStartZeroTempDirectAppStream,
+                            onCancelDirectStream = onCancelDirectAppStream,
+                            onToggleDirectStreamReceiver = onToggleDirectAppStreamReceiver,
+                            onSendBackupsToDevice = onSendSsaidBackupsToDevice,
                             onStartRestore = onStartAppSsaidRestore,
                             onCancelJob = onCancelAppSsaidJob,
                             onDeleteBackup = onDeleteAppSsaidBackup,
@@ -357,6 +384,7 @@ fun RootTurboScreen(
                             onRefresh = onRefreshDiagnostics,
                             onApplyKernelTurbo = onApplyKernelTurbo,
                             onToggleUsbTethering = onToggleUsbTethering,
+                            onToggleDirectUsbNcm = onToggleDirectUsbNcm,
                             onOpenGuide = { activeTab = 2 }
                         )
                     }
@@ -404,14 +432,13 @@ fun RootTurboScreen(
                         )
                     }
 
-                    // 4) Full Phone -> Tablet Clone Sender Card
+                    // 4) Full Phone -> Tablet Clone Sender Card (Storage, Media & Folders — Apps live in App Backup tab)
                     item {
-                        val effectiveSelectedPackages = if (includeUserApps) selectedPackages.toList() else emptyList()
                         val currentOptions = RootCloneOptions(
                             includeInternalStorage = includeInternalStorage,
                             includeAndroidDataAndObb = includeAndroidData,
                             includeWhatsAppFull = includeWhatsApp,
-                            selectedAppPackages = effectiveSelectedPackages,
+                            selectedAppPackages = emptyList(),
                             selectedPaths = selectedClonePaths,
                             skipExistingFiles = skipExistingFiles,
                             compressAppData = compressAppData,
@@ -434,49 +461,13 @@ fun RootTurboScreen(
                             onIncludeAndroidDataChange = { includeAndroidData = it },
                             includeWhatsApp = includeWhatsApp,
                             onIncludeWhatsAppChange = { includeWhatsApp = it },
-                            includeUserApps = includeUserApps,
-                            onIncludeUserAppsChange = { enabled ->
-                                includeUserApps = enabled
-                                if (enabled && installedApps.isEmpty() && !isLoadingApps) {
-                                    onLoadInstalledApps()
-                                }
-                            },
-                            installedApps = installedApps,
-                            isLoadingApps = isLoadingApps,
-                            selectedPackages = selectedPackages,
-                            onTogglePackage = { pkg ->
-                                includeUserApps = true
-                                selectedPackages = if (selectedPackages.contains(pkg)) {
-                                    selectedPackages - pkg
-                                } else {
-                                    selectedPackages + pkg
-                                }
-                            },
-                            onSelectAllApps = {
-                                includeUserApps = true
-                                selectedPackages = installedApps.map { it.packageName }.toSet()
-                            },
-                            onExcludeHeavyApps = {
-                                includeUserApps = true
-                                selectedPackages = installedApps
-                                    .filter { it.totalBytes < 350L * 1024L * 1024L }
-                                    .map { it.packageName }
-                                    .toSet()
-                            },
-                            onClearSelectedApps = { selectedPackages = emptySet() },
-                            onLoadInstalledApps = onLoadInstalledApps,
+                            onOpenAppBackupTab = { activeTab = 1 },
                             skipExistingFiles = skipExistingFiles,
                             onSkipExistingFilesChange = { skipExistingFiles = it },
                             compressAppData = compressAppData,
                             onCompressAppDataChange = { compressAppData = it },
                             parallelStreams = parallelStreams,
                             onParallelStreamsChange = { parallelStreams = it },
-                            selectedAppCount = effectiveSelectedPackages.size,
-                            onOpenAppPicker = {
-                                includeUserApps = true
-                                onLoadInstalledApps()
-                                showAppPickerDialog = true
-                            },
                             selectedClonePaths = selectedClonePaths,
                             onOpenPathPicker = { showClonePathBrowser = true },
                             onClearSelectedPaths = { selectedClonePaths = emptyList() },
@@ -554,35 +545,6 @@ fun RootTurboScreen(
         ) { innerPadding ->
             contentBody(Modifier.padding(innerPadding))
         }
-    }
-
-    if (showAppPickerDialog) {
-        InstalledAppsPickerDialog(
-            apps = installedApps,
-            isLoading = isLoadingApps,
-            selectedPackages = selectedPackages,
-            onTogglePackage = { pkg ->
-                includeUserApps = true
-                selectedPackages = if (selectedPackages.contains(pkg)) {
-                    selectedPackages - pkg
-                } else {
-                    selectedPackages + pkg
-                }
-            },
-            onSelectAll = {
-                includeUserApps = true
-                selectedPackages = installedApps.map { it.packageName }.toSet()
-            },
-            onExcludeHeavy = {
-                includeUserApps = true
-                selectedPackages = installedApps
-                    .filter { it.totalBytes < 350L * 1024L * 1024L }
-                    .map { it.packageName }
-                    .toSet()
-            },
-            onClearAll = { selectedPackages = emptySet() },
-            onDismiss = { showAppPickerDialog = false }
-        )
     }
 
     if (showStorageCleanupDialog) {
@@ -663,12 +625,12 @@ private fun RootTransferOptionsCard(
             ) {
                 Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                     Text(
-                        text = "4 MB Root Turbo Socket Buffers",
+                        text = "8 MB Root Turbo Socket Buffers",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Expands TCP buffers for high-speed USB 3.2 and Wi-Fi 6 transfers",
+                        text = "Expands TCP buffers to 8 MB (16 MB kernel window) for USB 3.2 and Wi-Fi 6",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -790,6 +752,7 @@ private fun RootDiagnosticsCard(
     onRefresh: () -> Unit,
     onApplyKernelTurbo: () -> Unit,
     onToggleUsbTethering: (Boolean) -> Unit,
+    onToggleDirectUsbNcm: (Boolean, Boolean) -> Unit,
     onOpenGuide: () -> Unit
 ) {
     Card(
@@ -865,12 +828,22 @@ private fun RootDiagnosticsCard(
                         )
                         Text(
                             text = if (status.usbTetherIp != null) {
-                                "USB Link: ${status.usbTetherIp} (${status.usbTetherInterface})"
+                                val mtuSuffix = if (status.usbLinkMtu > 1500) " • MTU ${status.usbLinkMtu}" else ""
+                                val modeTag = if (status.usbDirectNcmActive) "Direct NCM" else "USB Link"
+                                "$modeTag: ${status.usbTetherIp} (${status.usbTetherInterface})$mtuSuffix"
                             } else {
-                                "USB Tethering: Not connected (use button below)"
+                                "USB Link: Not connected (use Direct NCM below)"
                             },
                             style = MonoMetricStyle,
                             color = if (status.usbTetherIp != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    if (!status.usbLinkModeLabel.isNullOrBlank()) {
+                        Text(
+                            text = "USB Mode: ${status.usbLinkModeLabel}",
+                            style = MonoMetricStyle,
+                            color = if (status.usbDirectNcmActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
 
@@ -974,21 +947,71 @@ private fun RootDiagnosticsCard(
             }
 
             if (status.isRootGranted) {
-                OutlinedButton(
-                    onClick = { onToggleUsbTethering(!status.usbTetherEnabled) },
-                    enabled = !isChecking,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("toggle_usb_tether_button"),
-                    shape = RoundedCornerShape(14.dp)
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(Icons.Rounded.Cable, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        if (status.usbTetherEnabled) "Disable USB Tethering (Restore MTP)"
-                        else "One-Tap Enable USB 3.2 Tethering (NCM/RNDIS)"
-                    )
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Direct USB 3.2 NCM Link (No Android Tethering)",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Bypasses Android TetheringManager & NAT with a private 192.168.77.x link + Jumbo MTU. Tap .1 on Phone and .2 on Tablet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (status.usbDirectNcmActive) {
+                            FilledTonalButton(
+                                onClick = { onToggleDirectUsbNcm(false, true) },
+                                enabled = !isChecking,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("disable_direct_usb_ncm_button"),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Rounded.Cable, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Disable Direct USB NCM (Restore MTP)")
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilledTonalButton(
+                                    onClick = { onToggleDirectUsbNcm(true, true) },
+                                    enabled = !isChecking,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("enable_direct_usb_ncm_primary_button"),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("Direct NCM (.1)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                OutlinedButton(
+                                    onClick = { onToggleDirectUsbNcm(true, false) },
+                                    enabled = !isChecking,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("enable_direct_usb_ncm_secondary_button"),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("Direct NCM (.2)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1087,7 +1110,7 @@ private fun LocalPulseRestoreCard(
     var restoreAndroidData by rememberSaveable { mutableStateOf(true) }
     var restoreWhatsApp by rememberSaveable { mutableStateOf(true) }
     var restoreUserFolders by rememberSaveable { mutableStateOf(true) }
-    var installBackedUpApks by rememberSaveable { mutableStateOf(true) }
+    val installBackedUpApks = false
 
     Card(
         modifier = Modifier
@@ -1252,24 +1275,13 @@ private fun RootCloneSenderCard(
     onIncludeAndroidDataChange: (Boolean) -> Unit,
     includeWhatsApp: Boolean,
     onIncludeWhatsAppChange: (Boolean) -> Unit,
-    includeUserApps: Boolean = false,
-    onIncludeUserAppsChange: (Boolean) -> Unit = {},
-    installedApps: List<InstalledAppItem> = emptyList(),
-    isLoadingApps: Boolean = false,
-    selectedPackages: Set<String> = emptySet(),
-    onTogglePackage: (String) -> Unit = {},
-    onSelectAllApps: () -> Unit = {},
-    onExcludeHeavyApps: () -> Unit = {},
-    onClearSelectedApps: () -> Unit = {},
-    onLoadInstalledApps: () -> Unit = {},
+    onOpenAppBackupTab: () -> Unit = {},
     skipExistingFiles: Boolean,
     onSkipExistingFilesChange: (Boolean) -> Unit,
     compressAppData: Boolean,
     onCompressAppDataChange: (Boolean) -> Unit,
     parallelStreams: Int,
     onParallelStreamsChange: (Int) -> Unit,
-    selectedAppCount: Int,
-    onOpenAppPicker: () -> Unit,
     selectedClonePaths: List<String>,
     onOpenPathPicker: () -> Unit,
     onClearSelectedPaths: () -> Unit,
@@ -1282,10 +1294,7 @@ private fun RootCloneSenderCard(
     onStartClone: () -> Unit
 ) {
     val canStart = rootGranted && !isBusy && targetIp.isNotBlank() &&
-        (includeInternalStorage || includeAndroidData || includeWhatsApp || selectedAppCount > 0 || selectedClonePaths.isNotEmpty())
-
-    var expandInlineAppPicker by rememberSaveable { mutableStateOf(false) }
-    var inlineAppSearch by rememberSaveable { mutableStateOf("") }
+        (includeInternalStorage || includeAndroidData || includeWhatsApp || selectedClonePaths.isNotEmpty())
 
     val usbPrefix = usbTetherIp?.substringBeforeLast('.')
     val wifiPrefix = wifiIp?.substringBeforeLast('.')
@@ -1300,11 +1309,6 @@ private fun RootCloneSenderCard(
     val isDualPathReady = targetIp.isNotBlank() &&
         secondaryTargetIp.isNotBlank() &&
         targetIp.trim() != secondaryTargetIp.trim()
-
-    val selectedAppsTotalBytes = remember(installedApps, selectedPackages, includeUserApps) {
-        if (!includeUserApps) 0L
-        else installedApps.filter { selectedPackages.contains(it.packageName) }.sumOf { it.totalBytes }
-    }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1440,222 +1444,52 @@ private fun RootCloneSenderCard(
             CloneOptionCheckboxRow(
                 checked = includeAndroidData,
                 onCheckedChange = onIncludeAndroidDataChange,
-                title = "Include Android/data & Android/obb",
-                subtitle = "Streams protected app external folders & game OBBs directly via root",
+                title = "Include Full Android/data & Android/obb (Optional)",
+                subtitle = "Only enable if you want the entire Android folder. For selective app data + SSAID, use the App Backup tab.",
                 testTag = "checkbox_clone_android_data"
             )
             CloneOptionCheckboxRow(
                 checked = includeWhatsApp,
                 onCheckedChange = onIncludeWhatsAppChange,
-                title = "WhatsApp Full Clone + Local Backups",
-                subtitle = "Clones com.whatsapp APK, /data/data, msgstore Databases & Media",
+                title = "WhatsApp Media & Local Databases",
+                subtitle = "Clones WhatsApp msgstore Databases & Media folders cleanly into /LocalPulse",
                 testTag = "checkbox_clone_whatsapp"
             )
 
-            // 1. Selective App Picker for Root Clone (Instead of All-or-Nothing Apps)
+            // Selective App Backups (with Android folder + SSAID) live in the dedicated App Backup tab
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                border = BorderStroke(
-                    1.dp,
-                    if (includeUserApps && selectedAppCount > 0) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
-                    else MaterialTheme.colorScheme.outlineVariant
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("selective_app_picker_section")
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable {
-                                    val next = !includeUserApps
-                                    onIncludeUserAppsChange(next)
-                                    if (next) expandInlineAppPicker = true
-                                }
-                        ) {
-                            Checkbox(
-                                checked = includeUserApps,
-                                onCheckedChange = { next ->
-                                    onIncludeUserAppsChange(next)
-                                    if (next) expandInlineAppPicker = true
-                                },
-                                modifier = Modifier.testTag("checkbox_clone_user_apps")
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "User Apps (APK + Private /data/data)",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = if (includeUserApps && selectedAppCount > 0) {
-                                        "$selectedAppCount app(s) selected • ${NetworkUtils.formatBytes(selectedAppsTotalBytes)} (APK + logins/data)"
-                                    } else {
-                                        "Pick specific apps + logins/data or exclude heavy games"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (includeUserApps && selectedAppCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-
-                        TextButton(
-                            onClick = {
-                                val next = !expandInlineAppPicker
-                                expandInlineAppPicker = next
-                                if (next) {
-                                    onIncludeUserAppsChange(true)
-                                    if (installedApps.isEmpty() && !isLoadingApps) {
-                                        onLoadInstalledApps()
-                                    }
-                                }
-                            },
-                            modifier = Modifier.testTag("toggle_inline_app_picker_button")
-                        ) {
-                            Text(if (expandInlineAppPicker) "Hide" else "Select Apps")
-                            Icon(
-                                imageVector = if (expandInlineAppPicker) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-
-                    if (expandInlineAppPicker) {
-                        OutlinedTextField(
-                            value = inlineAppSearch,
-                            onValueChange = { inlineAppSearch = it },
-                            label = { Text("Search apps by name or package") },
-                            singleLine = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("inline_app_picker_search_input")
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            text = "Selective App + Android Data + SSAID Backup",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
-
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            AssistChip(
-                                onClick = onSelectAllApps,
-                                label = { Text("All (${installedApps.size})") },
-                                modifier = Modifier.testTag("inline_select_all_apps_chip")
-                            )
-                            AssistChip(
-                                onClick = onExcludeHeavyApps,
-                                label = { Text("Exclude Heavy (>350 MB)") },
-                                modifier = Modifier.testTag("inline_exclude_heavy_apps_chip")
-                            )
-                            AssistChip(
-                                onClick = onClearSelectedApps,
-                                label = { Text("Clear") },
-                                modifier = Modifier.testTag("inline_clear_apps_chip")
-                            )
-                            AssistChip(
-                                onClick = onOpenAppPicker,
-                                label = { Text("Full Screen") },
-                                modifier = Modifier.testTag("pick_clone_apps_button")
-                            )
-                        }
-
-                        val filteredInline = remember(installedApps, inlineAppSearch) {
-                            val q = inlineAppSearch.trim().lowercase(Locale.US)
-                            if (q.isEmpty()) installedApps else installedApps.filter {
-                                it.label.lowercase(Locale.US).contains(q) || it.packageName.lowercase(Locale.US).contains(q)
-                            }
-                        }
-
-                        when {
-                            isLoadingApps -> {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 8.dp),
-                                    horizontalArrangement = Arrangement.Center,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(
-                                        text = "Scanning installed apps & calculating APK + /data/data sizes...",
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
-                                }
-                            }
-                            filteredInline.isEmpty() -> {
-                                Text(
-                                    text = if (rootGranted) "No matching user apps found." else "Grant root access to list user apps + /data/data sizes.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            else -> {
-                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    filteredInline.take(12).forEach { app ->
-                                        val isChecked = selectedPackages.contains(app.packageName)
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable { onTogglePackage(app.packageName) }
-                                                .padding(vertical = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Checkbox(
-                                                checked = isChecked,
-                                                onCheckedChange = { onTogglePackage(app.packageName) }
-                                            )
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = app.label,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    fontWeight = FontWeight.Medium,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Text(
-                                                    text = "${app.packageName} • APK ${NetworkUtils.formatBytes(app.apkBytes)} + Data ${NetworkUtils.formatBytes(app.dataBytes)}",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                            Text(
-                                                text = NetworkUtils.formatBytes(app.totalBytes),
-                                                style = MonoMetricStyle,
-                                                color = if (app.totalBytes >= 350L * 1024L * 1024L) {
-                                                    MaterialTheme.colorScheme.error
-                                                } else {
-                                                    MaterialTheme.colorScheme.primary
-                                                }
-                                            )
-                                        }
-                                    }
-                                    if (filteredInline.size > 12) {
-                                        TextButton(
-                                            onClick = onOpenAppPicker,
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Text("View All ${filteredInline.size} Apps in Full-Screen Picker")
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        Text(
+                            text = "Back up individual apps with their Android/data, OBB, media & SSAID directly to your 2nd phone without copying the whole Android folder.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = onOpenAppBackupTab,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("clone_jump_to_app_backup_button")
+                    ) {
+                        Text("App Backup")
                     }
                 }
             }
@@ -1858,9 +1692,9 @@ private fun RootCloneSenderCard(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                         }
-                        if (selectedAppCount > 0 || includeWhatsApp) {
+                        if (includeWhatsApp && sizeBreakdown.selectedAppsBytes > 0L) {
                             Text(
-                                text = "• Apps APKs + /data/data: ${NetworkUtils.formatBytes(sizeBreakdown.selectedAppsBytes)}",
+                                text = "• WhatsApp Data: ${NetworkUtils.formatBytes(sizeBreakdown.selectedAppsBytes)}",
                                 style = MonoMetricStyle,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -1892,7 +1726,7 @@ private fun RootCloneSenderCard(
                         }
                     } else {
                         Text(
-                            text = "Calculate estimated size per category (Internal Storage, Android/data, Apps, WhatsApp) and check receiver free space before cloning.",
+                            text = "Calculate estimated size per category (Internal Storage, Android/data, WhatsApp) and check receiver free space before cloning.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -2012,17 +1846,29 @@ private fun RootTurboLiveProgressCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = state.phase.name.replace('_', ' '),
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                    modifier = Modifier.weight(1f, fill = false)
+                ) {
+                    Text(
+                        text = state.phase.name.replace('_', ' '),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
                 if (state.isRunning) {
                     Text(
-                        text = "${NetworkUtils.formatSpeed(state.bytesPerSecond)}  ($rateBadge)",
+                        text = "${NetworkUtils.formatSpeed(state.bytesPerSecond)} ($rateBadge)",
                         style = MonoMetricStyle,
-                        color = MaterialTheme.colorScheme.onSurface
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1
                     )
                 } else if (state.phase == RootClonePhase.COMPLETED) {
                     Icon(
@@ -2030,6 +1876,62 @@ private fun RootTurboLiveProgressCard(
                         contentDescription = "Completed",
                         tint = MaterialTheme.colorScheme.primary
                     )
+                }
+            }
+
+            if (state.isRunning && state.isMultipathActive && state.secondaryLinkLabel.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("root_per_link_speed_meter")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = state.primaryLinkLabel.ifBlank { "Primary Link" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = NetworkUtils.formatSpeed(state.primaryLinkSpeedBps),
+                                style = MonoMetricStyle,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            horizontalAlignment = Alignment.End
+                        ) {
+                            Text(
+                                text = state.secondaryLinkLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = NetworkUtils.formatSpeed(state.secondaryLinkSpeedBps),
+                                style = MonoMetricStyle,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.secondary,
+                                maxLines = 1
+                            )
+                        }
+                    }
                 }
             }
 
@@ -2168,11 +2070,20 @@ private fun RootTurboLiveProgressCard(
                 )
             }
 
-            if (state.activeStreamsCount > 1 || state.isMultipathActive || state.skippedFilesCount > 0 || state.compressionSavedBytes > 0L || state.boostActive) {
+            if (state.activeStreamsCount > 1 || state.isMultipathActive || state.skippedFilesCount > 0 || state.compressionSavedBytes > 0L || state.boostActive || state.zeroForkDirectActive) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    if (state.zeroForkDirectActive) {
+                        AssistChip(
+                            onClick = {},
+                            label = { Text("Zero-Fork Direct") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.RocketLaunch, contentDescription = null, modifier = Modifier.size(16.dp))
+                            }
+                        )
+                    }
                     if (state.isMultipathActive && state.multipathSummary.isNotBlank()) {
                         AssistChip(
                             onClick = {},
