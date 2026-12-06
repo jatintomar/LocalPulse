@@ -1,10 +1,7 @@
 name: Build LocalPulse Android APK
 
 on:
-  push:
-    branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
+  # Auto-builds disabled (building locally). Trigger manually from GitHub Actions tab if ever needed.
   workflow_dispatch:
 
 jobs:
