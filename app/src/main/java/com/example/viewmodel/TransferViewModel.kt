@@ -61,6 +61,12 @@ import com.example.root.CloneSizeBreakdown
 import com.example.root.CloneVerificationReport
 import com.example.root.DirectAppStreamEngine
 import com.example.root.DirectAppStreamState
+import com.example.root.ExternalBackupSnapshot
+import com.example.root.ExternalUsbBackupEngine
+import com.example.root.ExternalUsbCloneOptions
+import com.example.root.ExternalUsbDrive
+import com.example.root.ExternalUsbRestoreSelection
+import com.example.root.ExternalUsbTransferState
 import com.example.root.InstalledAppItem
 import com.example.root.InstalledAppSsaidInfo
 import com.example.root.LocalPulseFolderStatus
@@ -107,6 +113,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private val rootTurboEngine = RootTurboStreamEngine(appContext, viewModelScope, rootTurboManager)
     private val appSsaidBackupManager = RootAppSsaidBackupManager(appContext, viewModelScope, rootTurboManager)
     private val directAppStreamEngine = DirectAppStreamEngine(appContext, viewModelScope, rootTurboManager, appSsaidBackupManager)
+    private val externalUsbBackupEngine = ExternalUsbBackupEngine(appContext, viewModelScope, rootTurboManager, appSsaidBackupManager)
 
     private val uploadClient = ResumableUploadClient(
         context = appContext,
@@ -160,7 +167,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     val benchmarkResult: StateFlow<LinkBenchmarkResult?> = _benchmarkResult.asStateFlow()
 
     private val syncProfileStore = SyncProfileStore(appContext)
-    private val externalDriveEngine = ExternalDriveTurboEngine(appContext)
+    private val externalDriveEngine = ExternalDriveTurboEngine(appContext, rootTurboManager)
     private val storageAnalyzerEngine = StorageAnalyzerEngine(appContext)
 
     private val _syncProfiles = MutableStateFlow<List<SyncProfile>>(emptyList())
@@ -277,6 +284,22 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     val appSsaidJobState: StateFlow<AppSsaidJobState> = appSsaidBackupManager.state
     val directAppStreamState: StateFlow<DirectAppStreamState> = directAppStreamEngine.state
+    val usbBackupTransferState: StateFlow<ExternalUsbTransferState> = externalUsbBackupEngine.state
+
+    private val _usbBackupDrives = MutableStateFlow<List<ExternalUsbDrive>>(emptyList())
+    val usbBackupDrives: StateFlow<List<ExternalUsbDrive>> = _usbBackupDrives.asStateFlow()
+
+    private val _selectedUsbBackupDrive = MutableStateFlow<ExternalUsbDrive?>(null)
+    val selectedUsbBackupDrive: StateFlow<ExternalUsbDrive?> = _selectedUsbBackupDrive.asStateFlow()
+
+    private val _isScanningUsbDrives = MutableStateFlow(false)
+    val isScanningUsbDrives: StateFlow<Boolean> = _isScanningUsbDrives.asStateFlow()
+
+    private val _usbBackupSnapshots = MutableStateFlow<List<ExternalBackupSnapshot>>(emptyList())
+    val usbBackupSnapshots: StateFlow<List<ExternalBackupSnapshot>> = _usbBackupSnapshots.asStateFlow()
+
+    private val _isScanningUsbSnapshots = MutableStateFlow(false)
+    val isScanningUsbSnapshots: StateFlow<Boolean> = _isScanningUsbSnapshots.asStateFlow()
 
     private val _remotePeerBackups = MutableStateFlow<List<RemoteAppBackupEntry>>(emptyList())
     val remotePeerBackups: StateFlow<List<RemoteAppBackupEntry>> = _remotePeerBackups.asStateFlow()
@@ -2099,13 +2122,17 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             return
         }
         if (apps.isEmpty()) return
+        val autoSecIp = _rootAutoConnectState.value.secondaryIp
+            .takeIf { it.isNotBlank() && it != cleanIp }
+            .orEmpty()
         directAppStreamEngine.startDirectStreamSend(
             targetIp = cleanIp,
             peerLabel = peerLabel.ifBlank { cleanIp },
             senderAlias = _settings.value.alias,
             apps = apps,
             options = options,
-            autoRestoreOnReceiver = autoRestoreOnReceiver
+            autoRestoreOnReceiver = autoRestoreOnReceiver,
+            secondaryIp = autoSecIp
         ) { _, summary ->
             emitMessage(summary)
         }
@@ -2366,6 +2393,97 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    // --- External USB SSD / Pendrive Zero-FUSE Backup & Selective Restore ---
+
+    fun refreshUsbBackupDrives() {
+        viewModelScope.launch {
+            _isScanningUsbDrives.value = true
+            val drives = externalUsbBackupEngine.detectConnectedUsbDrives()
+            _usbBackupDrives.value = drives
+            val currentSel = _selectedUsbBackupDrive.value
+            val nextSel = drives.firstOrNull { it.id == currentSel?.id } ?: drives.firstOrNull()
+            _selectedUsbBackupDrive.value = nextSel
+            _isScanningUsbDrives.value = false
+            if (nextSel != null) {
+                scanUsbSnapshotsForDrive(nextSel)
+            } else {
+                _usbBackupSnapshots.value = emptyList()
+            }
+        }
+    }
+
+    fun selectUsbBackupDrive(drive: ExternalUsbDrive) {
+        _selectedUsbBackupDrive.value = drive
+        scanUsbSnapshotsForDrive(drive)
+    }
+
+    fun scanSnapshotsOnSelectedUsbDrive() {
+        val drive = _selectedUsbBackupDrive.value ?: return
+        scanUsbSnapshotsForDrive(drive)
+    }
+
+    private fun scanUsbSnapshotsForDrive(drive: ExternalUsbDrive) {
+        viewModelScope.launch {
+            _isScanningUsbSnapshots.value = true
+            _usbBackupSnapshots.value = externalUsbBackupEngine.scanSnapshotsOnDrive(drive)
+            _isScanningUsbSnapshots.value = false
+        }
+    }
+
+    fun ejectUsbBackupDrive(drive: ExternalUsbDrive) {
+        viewModelScope.launch {
+            val (ok, msg) = externalUsbBackupEngine.safeEjectDrive(drive)
+            emitMessage(msg)
+            if (ok) {
+                refreshUsbBackupDrives()
+            }
+        }
+    }
+
+    fun startExternalUsbBackup(drive: ExternalUsbDrive, options: ExternalUsbCloneOptions) {
+        externalUsbBackupEngine.startBackupToUsb(
+            drive = drive,
+            deviceName = _settings.value.alias.ifBlank { NetworkUtils.getDeviceModel() },
+            options = options
+        ) { _, summary ->
+            emitMessage(summary)
+            refreshUsbBackupDrives()
+        }
+    }
+
+    fun startExternalUsbSelectiveRestore(drive: ExternalUsbDrive, selection: ExternalUsbRestoreSelection) {
+        externalUsbBackupEngine.startSelectiveRestoreFromUsb(
+            drive = drive,
+            selection = selection
+        ) { _, summary ->
+            emitMessage(summary)
+            loadSsaidInstalledApps()
+        }
+    }
+
+    fun cancelExternalUsbTransfer() {
+        externalUsbBackupEngine.cancelActiveTransfer()
+        emitMessage("USB SSD transfer cancelled")
+    }
+
+    fun startAppSsaidBackupToUsbDrive(
+        drive: ExternalUsbDrive,
+        apps: List<InstalledAppSsaidInfo>,
+        options: AppSsaidBackupOptions
+    ) {
+        if (apps.isEmpty()) return
+        val safeDevice = NetworkUtils.getDeviceModel().replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "Phone" }
+        val usbAppsDir = "${drive.mountPath.trimEnd('/')}/${ExternalUsbBackupEngine.BACKUPS_FOLDER_NAME}/$safeDevice/apps"
+        appSsaidBackupManager.startBackup(
+            apps = apps,
+            options = options,
+            customBackupRoot = usbAppsDir
+        ) { _, summary ->
+            emitMessage(summary)
+            scanUsbSnapshotsForDrive(drive)
+        }
+    }
+
     fun updateThemeMode(mode: ThemeMode) = viewModelScope.launch {
         settingsStore.updateThemeMode(mode)
     }
@@ -2442,6 +2560,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         syncPreviewJob?.cancel()
         wifiDirectManager.release()
         usbAoaTransport.unregister()
+        externalUsbBackupEngine.cancelActiveTransfer()
         directAppStreamEngine.cancelActiveStream()
         directAppStreamEngine.stopReceiver()
         rootTurboEngine.stopReceiver()

@@ -111,7 +111,7 @@ fun ExternalDriveCopyDialog(
     var driveSourceSafLabel by remember { mutableStateOf<String?>(null) }
     var driveSubfolder by remember { mutableStateOf("LocalPulse_Backup") }
     var conflictPolicy by remember { mutableStateOf(ConflictPolicy.SKIP_IDENTICAL) }
-    var verifySha256 by remember { mutableStateOf(true) }
+    var verifySha256 by remember { mutableStateOf(false) }
 
     val selectedPhoneSources = remember { mutableStateListOf<Pair<String, String>>() }
     LaunchedEffect(initialSourcePath) {
@@ -240,7 +240,7 @@ fun ExternalDriveCopyDialog(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Resumable 1 MB buffer • Delta Sync • SHA-256 verified",
+                                text = "Zero-FUSE Kernel Copy • 4 MB Zero-Copy • Delta Sync",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -364,7 +364,8 @@ fun ExternalDriveCopyDialog(
                                                     } else {
                                                         append("SAF Drive Access Granted")
                                                     }
-                                                    if (vol.isWritableDirectly) append(" • Direct Turbo I/O")
+                                                    if (vol.zeroFusePath != null) append(" • Zero-FUSE Kernel I/O")
+                                                    else if (vol.isWritableDirectly) append(" • 4 MB Zero-Copy I/O")
                                                     else if (vol.safTreeUri != null) append(" • SAF Stream")
                                                     else append(" • Tap Pick Folder to grant write")
                                                 }
@@ -534,7 +535,7 @@ fun ExternalDriveCopyDialog(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("Verify SHA-256 After Writing", style = MaterialTheme.typography.titleSmall)
                                 Text(
-                                    "Reads back written file to guarantee zero USB corruption",
+                                    "Off for max pendrive speed • Turn on to read back & hash every byte",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

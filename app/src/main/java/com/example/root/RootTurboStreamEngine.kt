@@ -9,6 +9,7 @@ import com.example.network.NetworkUtils
 import com.example.network.TlsCertManager
 import com.squareup.moshi.JsonClass
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,6 +35,7 @@ import java.io.EOFException
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -128,14 +130,14 @@ data class RootTurboTransferState(
     val recentLogs: List<String> = emptyList()
 ) {
     val progressFraction: Float
-        get() = if (totalBytesToTransfer > 0L) {
-            (bytesTransferred.toDouble() / totalBytesToTransfer.toDouble()).toFloat().coerceIn(0f, 1f)
-        } else {
-            0f
+        get() = when {
+            phase == RootClonePhase.COMPLETED -> 1f
+            totalBytesToTransfer > 0L -> (bytesTransferred.toDouble() / totalBytesToTransfer.toDouble()).toFloat().coerceIn(0f, 1f)
+            else -> 0f
         }
 
     val remainingBytes: Long
-        get() = (totalBytesToTransfer - bytesTransferred).coerceAtLeast(0L)
+        get() = if (phase == RootClonePhase.COMPLETED) 0L else (totalBytesToTransfer - bytesTransferred).coerceAtLeast(0L)
 }
 
 @JsonClass(generateAdapter = true)
@@ -168,6 +170,18 @@ private sealed class CloneWorkTask {
         val allowCompression: Boolean
     ) : CloneWorkTask()
 
+    data class FileChunk(
+        val baseDir: String,
+        val relativePath: String,
+        val totalFileSize: Long,
+        val mtimeSec: Long,
+        val chunkOffset: Long,
+        val chunkLen: Long,
+        val phase: RootClonePhase,
+        val label: String,
+        val isLastChunkOfFile: Boolean
+    ) : CloneWorkTask()
+
     data class TarBatch(
         val sectionType: Byte,
         val baseDir: String,
@@ -176,6 +190,19 @@ private sealed class CloneWorkTask {
         val relativePaths: List<String>,
         val allowCompression: Boolean,
         val fileCount: Int = 0
+    ) : CloneWorkTask()
+
+    data class AppApkOnly(
+        val packageName: String
+    ) : CloneWorkTask()
+
+    data class AppDataDeltaBatch(
+        val packageName: String,
+        val relativePaths: List<String>,
+        val allowCompression: Boolean,
+        val fileCount: Int,
+        val batchIndex: Int,
+        val totalBatches: Int
     ) : CloneWorkTask()
 
     data class AppBundle(
@@ -217,6 +244,12 @@ class RootTurboStreamEngine(
         private const val SMALL_FILE_TAR_THRESHOLD_BYTES = 512L * 1024L
         private const val SMALL_TAR_BATCH_MAX_FILES = 900
         private const val SMALL_TAR_BATCH_MAX_BYTES = 64L * 1024L * 1024L
+        // Large files (>= 32 MB) are striped in 16 MB parallel byte-range chunks across USB + Wi-Fi workers
+        private const val LARGE_FILE_STRIPE_THRESHOLD_BYTES = 32L * 1024L * 1024L
+        private const val LARGE_FILE_STRIPE_CHUNK_BYTES = 16L * 1024L * 1024L
+        // Split /data/data/<pkg> delta files into parallel batches so USB + Wi-Fi run simultaneously
+        private const val APP_DATA_DELTA_BATCH_MAX_FILES = 350
+        private const val APP_DATA_DELTA_BATCH_MAX_BYTES = 16L * 1024L * 1024L
 
         private const val SECTION_INTERNAL_STORAGE: Byte = 1
         private const val SECTION_ANDROID_DATA: Byte = 2
@@ -225,9 +258,14 @@ class RootTurboStreamEngine(
         private const val SECTION_APP_DATA: Byte = 5
         private const val SECTION_SELECTED_ENTRIES: Byte = 6
         private const val SECTION_DIRECT_FILES: Byte = 7
+        private const val SECTION_APP_DATA_DELTA: Byte = 8
+        private const val SECTION_FILE_CHUNK: Byte = 9
         private const val CMD_QUERY_INDEX: Byte = 10
         private const val CMD_FINALIZE_MEDIA: Byte = 11
         private const val CMD_UPDATE_PLAN: Byte = 12
+        private const val CMD_QUERY_APP_STATE: Byte = 13
+        private const val CMD_FINALIZE_APP_DATA: Byte = 14
+        private const val CMD_REGISTER_PENDING_APK: Byte = 15
         private const val SECTION_END: Byte = 99
 
         private const val CHUNK_FLAG_RAW: Byte = 0
@@ -275,6 +313,17 @@ class RootTurboStreamEngine(
     private val _pendingCheckpoint = MutableStateFlow<RootCloneCheckpoint?>(loadCheckpointFromDisk())
     val pendingCheckpoint: StateFlow<RootCloneCheckpoint?> = _pendingCheckpoint.asStateFlow()
 
+    private class StripedFileState(
+        val relPath: String,
+        val totalSize: Long,
+        val mtimeSec: Long,
+        val partFile: File,
+        val destFile: File,
+        val bytesWritten: AtomicLong = AtomicLong(0L),
+        val finalized: AtomicBoolean = AtomicBoolean(false),
+        val initMutex: Mutex = Mutex()
+    )
+
     private class ReceiveCloneContext(
         val sessionId: String,
         val handshake: RootTurboHandshakeDto,
@@ -290,7 +339,10 @@ class RootTurboStreamEngine(
         val touchedMediaRoot: AtomicBoolean = AtomicBoolean(false),
         val compressionSavedBytes: AtomicLong = AtomicLong(0L),
         val apkInstallMutex: Mutex = Mutex(),
-        val completedSectionCount: AtomicInteger = AtomicInteger(0)
+        val completedSectionCount: AtomicInteger = AtomicInteger(0),
+        val pendingApkSignals: ConcurrentHashMap<String, CompletableDeferred<Unit>> = ConcurrentHashMap(),
+        val forceStoppedApps: MutableSet<String> = java.util.Collections.newSetFromMap(ConcurrentHashMap()),
+        val stripedFiles: ConcurrentHashMap<String, StripedFileState> = ConcurrentHashMap()
     )
 
     private fun loadCheckpointFromDisk(): RootCloneCheckpoint? {
@@ -693,7 +745,13 @@ class RootTurboStreamEngine(
                 appendLog("Established 1 control + $streamCount zero-fork stream(s) ($multipathDesc • 8 MB buffers)")
 
                 // 3) Plan work tasks (using incremental index comparison if enabled)
-                val taskQueue = Channel<CloneWorkTask>(Channel.UNLIMITED)
+                // Dual-queue Dual-Path scheduling:
+                // - primaryQueue: APK installs & giant indivisible /data/data DBs (USB 3.2 preferred!)
+                // - sharedQueue: 16 MB striped chunks, direct file batches, /data/data delta batches & small-file tar batches
+                val primaryQueue = java.util.concurrent.ConcurrentLinkedQueue<CloneWorkTask>()
+                val sharedQueue = java.util.concurrent.ConcurrentLinkedQueue<CloneWorkTask>()
+                val touchedAppDataPackages = mutableListOf<String>()
+                val enableLargeFileStriping = streamCount >= 2
 
                 if (options.includeInternalStorage) {
                     enqueueDirectoryWork(
@@ -704,9 +762,10 @@ class RootTurboStreamEngine(
                         displayName = "Internal Storage",
                         skipExisting = options.skipExistingFiles,
                         allowCompression = false,
+                        enableLargeFileStriping = enableLargeFileStriping,
                         ctrlOut = ctrlOut,
                         ctrlInp = ctrlInp,
-                        taskQueue = taskQueue,
+                        sharedQueue = sharedQueue,
                         totalPlannedBytes = totalPlannedBytes,
                         totalPlannedFiles = totalPlannedFiles,
                         skippedFilesCount = skippedFilesCount,
@@ -724,9 +783,10 @@ class RootTurboStreamEngine(
                         displayName = "Android/data & Android/obb",
                         skipExisting = options.skipExistingFiles,
                         allowCompression = options.compressAppData,
+                        enableLargeFileStriping = false,
                         ctrlOut = ctrlOut,
                         ctrlInp = ctrlInp,
-                        taskQueue = taskQueue,
+                        sharedQueue = sharedQueue,
                         totalPlannedBytes = totalPlannedBytes,
                         totalPlannedFiles = totalPlannedFiles,
                         skippedFilesCount = skippedFilesCount,
@@ -735,23 +795,25 @@ class RootTurboStreamEngine(
                     )
                 }
 
-                // Enqueue AppBundle tasks (e.g. com.whatsapp /data/data + APKs) BEFORE bulk media tail so one worker
-                // runs them in parallel alongside the other workers instead of causing a single-threaded stall at 90%.
+                // Plan App & WhatsApp Delta Sync BEFORE bulk media so APKs + parallel /data/data delta batches
+                // stream concurrently across BOTH USB + Wi-Fi workers and repeat runs skip unchanged data!
                 if (allPackages.isNotEmpty()) {
-                    reportProgress(0L, RootClonePhase.INDEXING, "Measuring ${allPackages.size} selected app(s)...", true)
-                    val appBytes = estimateSelectedPackagesBytes(allPackages)
-                    if (appBytes > 0L) {
-                        totalPlannedBytes.addAndGet(appBytes)
-                    }
-                    totalPlannedFiles.addAndGet(allPackages.size)
-                    for (pkg in allPackages) {
-                        taskQueue.trySend(
-                            CloneWorkTask.AppBundle(
-                                packageName = pkg,
-                                allowCompression = options.compressAppData
-                            )
-                        )
-                    }
+                    enqueuePackagesDeltaWork(
+                        packages = allPackages,
+                        skipExisting = options.skipExistingFiles,
+                        allowCompression = options.compressAppData,
+                        ctrlOut = ctrlOut,
+                        ctrlInp = ctrlInp,
+                        primaryQueue = primaryQueue,
+                        sharedQueue = sharedQueue,
+                        touchedAppDataPackages = touchedAppDataPackages,
+                        totalPlannedBytes = totalPlannedBytes,
+                        totalPlannedFiles = totalPlannedFiles,
+                        skippedFilesCount = skippedFilesCount,
+                        skippedBytesSaved = skippedBytesSaved,
+                        completedAppsCount = completedAppsCount,
+                        reportProgress = ::reportProgress
+                    )
                 }
 
                 if (options.includeWhatsAppFull) {
@@ -764,9 +826,10 @@ class RootTurboStreamEngine(
                         skipExisting = options.skipExistingFiles,
                         // WhatsApp photos/videos/voice notes/crypt14-15 backups are already compressed/encrypted
                         allowCompression = false,
+                        enableLargeFileStriping = enableLargeFileStriping,
                         ctrlOut = ctrlOut,
                         ctrlInp = ctrlInp,
-                        taskQueue = taskQueue,
+                        sharedQueue = sharedQueue,
                         totalPlannedBytes = totalPlannedBytes,
                         totalPlannedFiles = totalPlannedFiles,
                         skippedFilesCount = skippedFilesCount,
@@ -780,9 +843,10 @@ class RootTurboStreamEngine(
                         selectedPaths = options.selectedPaths,
                         skipExisting = options.skipExistingFiles,
                         allowCompression = options.compressAppData,
+                        enableLargeFileStriping = enableLargeFileStriping,
                         ctrlOut = ctrlOut,
                         ctrlInp = ctrlInp,
-                        taskQueue = taskQueue,
+                        sharedQueue = sharedQueue,
                         totalPlannedBytes = totalPlannedBytes,
                         totalPlannedFiles = totalPlannedFiles,
                         skippedFilesCount = skippedFilesCount,
@@ -790,9 +854,8 @@ class RootTurboStreamEngine(
                         reportProgress = ::reportProgress
                     )
                 }
-                taskQueue.close()
 
-                // Broadcast total planned data & file count to receiver over control channel
+                // Broadcast exact total planned data & file count to receiver over control channel
                 val finalPlannedBytes = totalPlannedBytes.get()
                 val finalPlannedFiles = totalPlannedFiles.get()
                 ctrlOut.writeByte(CMD_UPDATE_PLAN.toInt())
@@ -802,13 +865,16 @@ class RootTurboStreamEngine(
 
                 _state.value = _state.value.copy(
                     totalBytesToTransfer = finalPlannedBytes,
-                    totalFilesToTransfer = finalPlannedFiles
+                    totalFilesToTransfer = finalPlannedFiles,
+                    completedAppsCount = completedAppsCount.get()
                 )
                 if (finalPlannedBytes > 0L) {
                     appendLog("Total to transfer: ${NetworkUtils.formatBytes(finalPlannedBytes)} ($finalPlannedFiles items)")
+                } else {
+                    appendLog("Delta Sync: all files & app data already up-to-date on receiver!")
                 }
 
-                // 4) Run parallel work-stealing worker coroutines (Zero-Fork Direct Binary + App Bundles)
+                // 4) Run parallel Dual-Path work-stealing workers (USB drains primaryQueue first, Wi-Fi drains sharedQueue first)
                 coroutineScope {
                     workerSockets.mapIndexed { workerIdx, (ws, isSecondary) ->
                         async(Dispatchers.IO) {
@@ -816,8 +882,14 @@ class RootTurboStreamEngine(
                             val deflater = Deflater(Deflater.BEST_SPEED, true)
                             val readBuf = ByteArray(CHUNK_BUF_BYTES)
                             try {
-                                for (task in taskQueue) {
+                                while (true) {
                                     ensureActiveTransfer()
+                                    val task = if (!isSecondary) {
+                                        primaryQueue.poll() ?: sharedQueue.poll()
+                                    } else {
+                                        sharedQueue.poll() ?: primaryQueue.poll()
+                                    } ?: break
+
                                     when (task) {
                                         is CloneWorkTask.DirectFileBatch -> {
                                             streamDirectFileBatchTask(
@@ -833,6 +905,18 @@ class RootTurboStreamEngine(
                                             )
                                             reportLinkProgress(0L, isSecondary, task.phase, task.label, true)
                                         }
+                                        is CloneWorkTask.FileChunk -> {
+                                            streamFileChunkTask(
+                                                out = wOut,
+                                                task = task,
+                                                readBuf = readBuf,
+                                                onBytes = { reportLinkProgress(it, isSecondary, task.phase, task.label) }
+                                            )
+                                            if (task.isLastChunkOfFile) {
+                                                completedFilesCount.incrementAndGet()
+                                            }
+                                            reportLinkProgress(0L, isSecondary, task.phase, task.label, true)
+                                        }
                                         is CloneWorkTask.TarBatch -> {
                                             streamTarBatchTask(
                                                 workerIdx = workerIdx,
@@ -845,6 +929,33 @@ class RootTurboStreamEngine(
                                             if (task.fileCount > 0) {
                                                 completedFilesCount.addAndGet(task.fileCount)
                                                 reportLinkProgress(0L, isSecondary, task.phase, task.label, true)
+                                            }
+                                        }
+                                        is CloneWorkTask.AppApkOnly -> {
+                                            streamAppApkOnlyTask(
+                                                out = wOut,
+                                                pkg = task.packageName,
+                                                deflater = deflater,
+                                                totalApps = allPackages.size,
+                                                compressionSavedBytes = compressionSavedBytes,
+                                                reportProgress = { d, ph, lbl, f -> reportLinkProgress(d, isSecondary, ph, lbl, f) }
+                                            )
+                                            completedFilesCount.incrementAndGet()
+                                            if (!touchedAppDataPackages.contains(task.packageName)) {
+                                                completedAppsCount.incrementAndGet()
+                                            }
+                                        }
+                                        is CloneWorkTask.AppDataDeltaBatch -> {
+                                            streamAppDataDeltaBatchTask(
+                                                workerIdx = workerIdx,
+                                                out = wOut,
+                                                task = task,
+                                                deflater = deflater,
+                                                compressionSavedBytes = compressionSavedBytes,
+                                                reportProgress = { d, ph, lbl, f -> reportLinkProgress(d, isSecondary, ph, lbl, f) }
+                                            )
+                                            if (task.fileCount > 0) {
+                                                completedFilesCount.addAndGet(task.fileCount)
                                             }
                                         }
                                         is CloneWorkTask.AppBundle -> {
@@ -871,14 +982,33 @@ class RootTurboStreamEngine(
                     }.awaitAll()
                 }
 
+                // 4.5) Finalize ownership & SELinux contexts for every app whose /data/data received delta batches
+                if (touchedAppDataPackages.isNotEmpty()) {
+                    _state.value = _state.value.copy(
+                        phase = RootClonePhase.RESTORING_PERMISSIONS,
+                        currentSectionLabel = "Restoring UID ownership & SELinux for ${touchedAppDataPackages.size} app(s)...",
+                        bytesPerSecond = 0L
+                    )
+                    for (pkg in touchedAppDataPackages) {
+                        val pkgBytes = pkg.toByteArray(Charsets.UTF_8)
+                        ctrlOut.writeByte(CMD_FINALIZE_APP_DATA.toInt())
+                        ctrlOut.writeInt(pkgBytes.size)
+                        ctrlOut.write(pkgBytes)
+                        ctrlOut.flush()
+                        runCatching { ctrlInp.readByte() }
+                        completedAppsCount.incrementAndGet()
+                        _state.value = _state.value.copy(completedAppsCount = completedAppsCount.get())
+                    }
+                }
+
                 // 5) Notify receiver on control socket that all workers finished
                 ctrlOut.writeByte(CMD_FINALIZE_MEDIA.toInt())
                 ctrlOut.flush()
 
-                appendLog("Waiting for tablet to finish restoring permissions & SELinux...")
+                appendLog("Waiting for receiver to finish restoring permissions & SELinux...")
                 _state.value = _state.value.copy(
                     phase = RootClonePhase.RESTORING_PERMISSIONS,
-                    currentSectionLabel = "Tablet finalizing ownership & SELinux contexts...",
+                    currentSectionLabel = "Receiver finalizing ownership & SELinux contexts...",
                     bytesPerSecond = 0L
                 )
 
@@ -893,14 +1023,16 @@ class RootTurboStreamEngine(
                     boostActive = false,
                     phase = if (ackOk) RootClonePhase.COMPLETED else RootClonePhase.FAILED,
                     bytesTransferred = doneBytes,
-                    totalBytesToTransfer = maxOf(totalPlannedBytes.get(), doneBytes),
+                    totalBytesToTransfer = if (ackOk) doneBytes else maxOf(totalPlannedBytes.get(), doneBytes),
                     totalFilesToTransfer = totalPlannedFiles.get(),
                     completedFilesCount = totalPlannedFiles.get(),
                     bytesPerSecond = 0L,
+                    primaryLinkSpeedBps = 0L,
+                    secondaryLinkSpeedBps = 0L,
                     skippedFilesCount = skippedFilesCount.get(),
                     skippedBytesSaved = skippedBytesSaved.get(),
                     compressionSavedBytes = compressionSavedBytes.get(),
-                    completedAppsCount = completedAppsCount.get(),
+                    completedAppsCount = if (ackOk) allPackages.size else completedAppsCount.get(),
                     currentSectionLabel = if (ackOk) "Cloned to receiver LocalPulse folder!" else "Receiver reported finalize error",
                     errorMessage = if (ackOk) null else "Receiver failed during finalization"
                 )
@@ -1001,24 +1133,219 @@ class RootTurboStreamEngine(
         if (packages.isEmpty()) return 0L
         val quoted = packages.joinToString(" ") { rootManager.shellQuote(it) }
         val script = """
-            TOTAL_KB=0
+            TOTAL_B=0
             for pkg in $quoted; do
-                FIRST=${'$'}(pm path "${'$'}pkg" 2>/dev/null | head -n 1 | sed 's/^package://')
-                if [ -n "${'$'}FIRST" ]; then
-                    DIR=${'$'}(dirname "${'$'}FIRST")
-                    KB=${'$'}(du -sk "${'$'}DIR" 2>/dev/null | awk '{print $1}')
-                    TOTAL_KB=${'$'}((TOTAL_KB + ${'$'}{KB:-0}))
-                fi
+                for ap in ${'$'}(pm path "${'$'}pkg" 2>/dev/null | sed 's/^package://'); do
+                    [ -f "${'$'}ap" ] || continue
+                    SZ=${'$'}(stat -c '%s' "${'$'}ap" 2>/dev/null || wc -c < "${'$'}ap")
+                    TOTAL_B=${'$'}((TOTAL_B + ${'$'}{SZ:-0}))
+                done
                 if [ -d "/data/data/${'$'}pkg" ]; then
-                    DKB=${'$'}(du -sk "/data/data/${'$'}pkg" 2>/dev/null | awk '{print $1}')
-                    TOTAL_KB=${'$'}((TOTAL_KB + ${'$'}{DKB:-0}))
+                    DB=${'$'}(cd "/data/data/${'$'}pkg" && find . -type f ! -path './cache/*' ! -path './code_cache/*' ! -path './lib/*' ! -path './no_backup/*' -exec stat -c '%s' {} + 2>/dev/null | awk '{s+=$1} END{printf "%.0f\n", s}')
+                    TOTAL_B=${'$'}((TOTAL_B + ${'$'}{DB:-0}))
                 fi
             done
-            echo "${'$'}TOTAL_KB"
+            echo "${'$'}TOTAL_B"
         """.trimIndent()
         val res = rootManager.runRootCommand(script, timeoutSeconds = 25)
-        val kb = res.stdout.lines().lastOrNull { it.trim().all(Char::isDigit) && it.trim().isNotEmpty() }?.trim()?.toLongOrNull() ?: 0L
-        return kb * 1024L
+        return res.stdout.lines().lastOrNull { it.trim().all(Char::isDigit) && it.trim().isNotEmpty() }?.trim()?.toLongOrNull() ?: 0L
+    }
+
+    /**
+     * Plans incremental Delta Sync for selected apps (including `com.whatsapp`):
+     * - Queries receiver's installed versionCode + `/data/data/<pkg>` file index via `CMD_QUERY_APP_STATE`.
+     * - Skips APK transfer if the exact same `versionCode` is already installed on the receiver.
+     * - Diffs every file under `/data/data/<pkg>` (excluding `cache`, `code_cache`, `lib`, `no_backup`)
+     *   against the receiver's index so repeat backups ONLY send new/modified files.
+     * - Splits changed `/data/data/<pkg>` files into parallel 16 MB batches across BOTH USB + Wi-Fi
+     *   (routing giant single files >= 32 MB like `msgstore.db` to `primaryQueue` so USB 3.2 grabs them first!).
+     * - Computes EXACT byte counts so the progress bar tracks accurately to 100% (fixes the 85% bug).
+     */
+    private suspend fun enqueuePackagesDeltaWork(
+        packages: List<String>,
+        skipExisting: Boolean,
+        allowCompression: Boolean,
+        ctrlOut: DataOutputStream,
+        ctrlInp: DataInputStream,
+        primaryQueue: java.util.concurrent.ConcurrentLinkedQueue<CloneWorkTask>,
+        sharedQueue: java.util.concurrent.ConcurrentLinkedQueue<CloneWorkTask>,
+        touchedAppDataPackages: MutableList<String>,
+        totalPlannedBytes: AtomicLong,
+        totalPlannedFiles: AtomicInteger,
+        skippedFilesCount: AtomicInteger,
+        skippedBytesSaved: AtomicLong,
+        completedAppsCount: AtomicInteger,
+        reportProgress: (Long, RootClonePhase, String, Boolean) -> Unit
+    ) {
+        for (pkg in packages) {
+            ensureActiveTransfer()
+            val safePkg = sanitizePackageName(pkg)
+            val label = if (safePkg == "com.whatsapp") "WhatsApp" else safePkg
+            reportProgress(0L, RootClonePhase.INDEXING, "Indexing $label (APKs & /data/data) for Delta Sync...", true)
+
+            // 1) Inspect sender's local versionCode, exact .apk size, and /data/data file index in ONE root call
+            val localScript = """
+                am force-stop ${rootManager.shellQuote(safePkg)} >/dev/null 2>&1 || true
+                VC=${'$'}(dumpsys package ${rootManager.shellQuote(safePkg)} 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/')
+                APK_B=0
+                for ap in ${'$'}(pm path ${rootManager.shellQuote(safePkg)} 2>/dev/null | sed 's/^package://'); do
+                    [ -f "${'$'}ap" ] || continue
+                    SZ=${'$'}(stat -c '%s' "${'$'}ap" 2>/dev/null || wc -c < "${'$'}ap")
+                    APK_B=${'$'}((APK_B + ${'$'}{SZ:-0}))
+                done
+                echo "META|${'$'}{VC:-0}|${'$'}{APK_B:-0}"
+                if [ -d "/data/data/$safePkg" ]; then
+                    cd "/data/data/$safePkg" && find . -type f ! -path './cache/*' ! -path './code_cache/*' ! -path './lib/*' ! -path './no_backup/*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
+                fi
+            """.trimIndent()
+            val localRes = rootManager.runRootCommand(localScript, timeoutSeconds = 60)
+            var localVersionCode = 0L
+            var localApkBytes = 0L
+            val dataLines = StringBuilder()
+            localRes.stdout.lineSequence().forEach { line ->
+                if (line.startsWith("META|")) {
+                    val p = line.split('|')
+                    localVersionCode = p.getOrNull(1)?.trim()?.toLongOrNull() ?: 0L
+                    localApkBytes = p.getOrNull(2)?.trim()?.toLongOrNull() ?: 0L
+                } else if (line.contains('|')) {
+                    dataLines.append(line).append('\n')
+                }
+            }
+            val localDataEntries = parseRawIndexLines(dataLines.toString())
+
+            // 2) Query receiver's installed state + /data/data index when Delta Sync is enabled
+            var remoteInstalled = false
+            var remoteVersionCode = 0L
+            var remoteDataMap: HashMap<String, Pair<Long, Long>> = HashMap()
+            if (skipExisting) {
+                val pkgBytes = safePkg.toByteArray(Charsets.UTF_8)
+                ctrlOut.writeByte(CMD_QUERY_APP_STATE.toInt())
+                ctrlOut.writeInt(pkgBytes.size)
+                ctrlOut.write(pkgBytes)
+                ctrlOut.flush()
+
+                remoteInstalled = ctrlInp.readBoolean()
+                remoteVersionCode = ctrlInp.readLong()
+                val idxLen = ctrlInp.readInt().coerceAtLeast(0)
+                val idxCompressed = ByteArray(idxLen)
+                if (idxLen > 0) ctrlInp.readFully(idxCompressed)
+                remoteDataMap = parseCompressedIndex(idxCompressed)
+            }
+
+            // 3) Decide whether APKs need to be sent
+            val needApk = localApkBytes > 0L && (
+                !skipExisting ||
+                    !remoteInstalled ||
+                    (localVersionCode > 0L && remoteVersionCode != localVersionCode)
+                )
+            if (needApk) {
+                val pkgBytes = safePkg.toByteArray(Charsets.UTF_8)
+                ctrlOut.writeByte(CMD_REGISTER_PENDING_APK.toInt())
+                ctrlOut.writeInt(pkgBytes.size)
+                ctrlOut.write(pkgBytes)
+                ctrlOut.flush()
+
+                primaryQueue.offer(CloneWorkTask.AppApkOnly(safePkg))
+                totalPlannedBytes.addAndGet(localApkBytes)
+                totalPlannedFiles.incrementAndGet()
+            } else if (localApkBytes > 0L) {
+                skippedFilesCount.incrementAndGet()
+                skippedBytesSaved.addAndGet(localApkBytes)
+            }
+
+            // 4) Diff /data/data/<pkg> files against receiver index
+            val toSendData = mutableListOf<IndexedFileEntry>()
+            var appSkippedFiles = 0
+            var appSkippedBytes = 0L
+            for (entry in localDataEntries) {
+                if (entry.relativePath.contains('\n') || entry.relativePath.contains('\r')) continue
+                val remote = remoteDataMap[entry.relativePath]
+                if (skipExisting && isRemoteFileUnchanged(entry, remote)) {
+                    appSkippedFiles++
+                    appSkippedBytes += entry.size
+                } else {
+                    toSendData.add(entry)
+                }
+            }
+
+            if (appSkippedFiles > 0) {
+                skippedFilesCount.addAndGet(appSkippedFiles)
+                skippedBytesSaved.addAndGet(appSkippedBytes)
+            }
+
+            val toSendDataBytes = toSendData.sumOf { it.size }
+            if (toSendData.isNotEmpty()) {
+                totalPlannedBytes.addAndGet(toSendDataBytes)
+                totalPlannedFiles.addAndGet(toSendData.size)
+                touchedAppDataPackages.add(safePkg)
+
+                // Sort largest-first: huge DBs (>= 32 MB like msgstore.db) go to primaryQueue (USB 3.2),
+                // while all other delta files split into parallel 16 MB batches across USB + Wi-Fi!
+                val sorted = toSendData.sortedByDescending { it.size }
+                val heavySingleFiles = mutableListOf<IndexedFileEntry>()
+                val regularFiles = mutableListOf<IndexedFileEntry>()
+                for (e in sorted) {
+                    if (e.size >= LARGE_FILE_STRIPE_THRESHOLD_BYTES) {
+                        heavySingleFiles.add(e)
+                    } else {
+                        regularFiles.add(e)
+                    }
+                }
+
+                val regularBatches = mutableListOf<List<String>>()
+                var curPaths = mutableListOf<String>()
+                var curBytes = 0L
+                for (e in regularFiles) {
+                    curPaths.add(e.relativePath)
+                    curBytes += e.size
+                    if (curPaths.size >= APP_DATA_DELTA_BATCH_MAX_FILES || curBytes >= APP_DATA_DELTA_BATCH_MAX_BYTES) {
+                        regularBatches.add(curPaths)
+                        curPaths = mutableListOf()
+                        curBytes = 0L
+                    }
+                }
+                if (curPaths.isNotEmpty()) regularBatches.add(curPaths)
+
+                val totalBatches = heavySingleFiles.size + regularBatches.size
+                var idx = 1
+                for (heavy in heavySingleFiles) {
+                    primaryQueue.offer(
+                        CloneWorkTask.AppDataDeltaBatch(
+                            packageName = safePkg,
+                            relativePaths = listOf(heavy.relativePath),
+                            allowCompression = allowCompression && !isPreCompressedFile(heavy.relativePath),
+                            fileCount = 1,
+                            batchIndex = idx++,
+                            totalBatches = totalBatches
+                        )
+                    )
+                }
+                for (batchPaths in regularBatches) {
+                    sharedQueue.offer(
+                        CloneWorkTask.AppDataDeltaBatch(
+                            packageName = safePkg,
+                            relativePaths = batchPaths,
+                            allowCompression = allowCompression,
+                            fileCount = batchPaths.size,
+                            batchIndex = idx++,
+                            totalBatches = totalBatches
+                        )
+                    )
+                }
+                appendLog(
+                    "$label App Data: sending ${toSendData.size} changed file(s) (${NetworkUtils.formatBytes(toSendDataBytes)}) in $totalBatches parallel batch(es)" +
+                        if (appSkippedFiles > 0) " • skipped $appSkippedFiles unchanged (${NetworkUtils.formatBytes(appSkippedBytes)})" else "" +
+                        if (!needApk && localApkBytes > 0L) " • APK up-to-date" else ""
+                )
+            } else {
+                if (!needApk) {
+                    completedAppsCount.incrementAndGet()
+                    appendLog("$label: 100% up-to-date on receiver (Delta Sync skipped APK + $appSkippedFiles data file(s), saved ${NetworkUtils.formatBytes(localApkBytes + appSkippedBytes)})")
+                } else {
+                    appendLog("$label: queuing APK (${NetworkUtils.formatBytes(localApkBytes)}), /data/data up-to-date")
+                }
+            }
+        }
     }
 
     private suspend fun enqueueDirectoryWork(
@@ -1029,9 +1356,10 @@ class RootTurboStreamEngine(
         displayName: String,
         skipExisting: Boolean,
         allowCompression: Boolean,
+        enableLargeFileStriping: Boolean,
         ctrlOut: DataOutputStream,
         ctrlInp: DataInputStream,
-        taskQueue: Channel<CloneWorkTask>,
+        sharedQueue: java.util.concurrent.ConcurrentLinkedQueue<CloneWorkTask>,
         totalPlannedBytes: AtomicLong,
         totalPlannedFiles: AtomicInteger,
         skippedFilesCount: AtomicInteger,
@@ -1053,7 +1381,8 @@ class RootTurboStreamEngine(
                 phase = phase,
                 displayName = displayName,
                 allowCompression = allowCompression,
-                taskQueue = taskQueue
+                enableLargeFileStriping = enableLargeFileStriping,
+                sharedQueue = sharedQueue
             )
             return
         }
@@ -1108,7 +1437,8 @@ class RootTurboStreamEngine(
             phase = phase,
             displayName = displayName,
             allowCompression = allowCompression,
-            taskQueue = taskQueue
+            enableLargeFileStriping = enableLargeFileStriping,
+            sharedQueue = sharedQueue
         )
     }
 
@@ -1119,14 +1449,16 @@ class RootTurboStreamEngine(
         phase: RootClonePhase,
         displayName: String,
         allowCompression: Boolean,
-        taskQueue: Channel<CloneWorkTask>
+        enableLargeFileStriping: Boolean,
+        sharedQueue: java.util.concurrent.ConcurrentLinkedQueue<CloneWorkTask>
     ) {
         val cleanEntries = entries.filter { !it.relativePath.contains('\n') && !it.relativePath.contains('\r') }
         // Hybrid Turbo Split:
-        // - Large files (>= 512 KB) in normal storage -> Zero-Fork Direct Binary (largest first)
+        // - Huge direct-readable files (>= 32 MB) with >= 2 streams -> 16 MB parallel FileChunk stripes
+        //   so BOTH USB and Wi-Fi stream the exact same large file simultaneously!
+        // - Medium/large files (512 KB..32 MB) -> Zero-Fork Direct Binary (largest first)
         // - Small files (< 512 KB, e.g. tens of thousands of WhatsApp stickers/images/voice notes) OR protected
-        //   Android/data paths -> Parallel Zero-FUSE TarBatch directly under /data/media/0 (eliminates FUSE open/close
-        //   latency and prevents per-file `su cat` forks).
+        //   Android/data paths -> Parallel Zero-FUSE TarBatch directly under /data/media/0.
         val useZeroFuseTarForAll = sectionType == SECTION_ANDROID_DATA
         val largeDirectEntries = mutableListOf<IndexedFileEntry>()
         val smallZeroFuseEntries = mutableListOf<IndexedFileEntry>()
@@ -1138,16 +1470,54 @@ class RootTurboStreamEngine(
             }
         }
 
-        // 1) Enqueue large files largest-first for immediate line-rate saturation
+        // 1) Enqueue large files largest-first (striping >= 32 MB files into 16 MB Dual-Path chunks!)
         val sortedLarge = largeDirectEntries.sortedByDescending { it.size }
         var currentBatch = mutableListOf<IndexedFileEntry>()
         var currentBytes = 0L
         var batchIdx = 1
         for (entry in sortedLarge) {
+            val cleanRel = entry.relativePath.trimStart('/')
+            val rootFullPath = "${baseDir.trimEnd('/')}/$cleanRel"
+            val directFile = File(rootManager.toEmulatedStoragePath(rootFullPath))
+            val canStripeDirect = enableLargeFileStriping &&
+                entry.size >= LARGE_FILE_STRIPE_THRESHOLD_BYTES &&
+                cleanRel.isNotEmpty() &&
+                !cleanRel.contains("..") &&
+                directFile.isFile &&
+                directFile.canRead() &&
+                directFile.length() == entry.size
+
+            if (canStripeDirect) {
+                var offset = 0L
+                val totalLen = entry.size
+                val totalParts = ((totalLen + LARGE_FILE_STRIPE_CHUNK_BYTES - 1L) / LARGE_FILE_STRIPE_CHUNK_BYTES).toInt()
+                var partNum = 1
+                while (offset < totalLen) {
+                    val len = minOf(LARGE_FILE_STRIPE_CHUNK_BYTES, totalLen - offset)
+                    val isLast = (offset + len) >= totalLen
+                    sharedQueue.offer(
+                        CloneWorkTask.FileChunk(
+                            baseDir = baseDir,
+                            relativePath = cleanRel,
+                            totalFileSize = totalLen,
+                            mtimeSec = entry.mtimeSec,
+                            chunkOffset = offset,
+                            chunkLen = len,
+                            phase = phase,
+                            label = "Dual-Path striping ${directFile.name} ($partNum/$totalParts)...",
+                            isLastChunkOfFile = isLast
+                        )
+                    )
+                    offset += len
+                    partNum++
+                }
+                continue
+            }
+
             currentBatch.add(entry)
             currentBytes += entry.size
             if (currentBatch.size >= DIRECT_BATCH_MAX_FILES || currentBytes >= DIRECT_BATCH_MAX_BYTES) {
-                taskQueue.trySend(
+                sharedQueue.offer(
                     CloneWorkTask.DirectFileBatch(
                         sectionType = sectionType,
                         baseDir = baseDir,
@@ -1163,7 +1533,7 @@ class RootTurboStreamEngine(
             }
         }
         if (currentBatch.isNotEmpty()) {
-            taskQueue.trySend(
+            sharedQueue.offer(
                 CloneWorkTask.DirectFileBatch(
                     sectionType = sectionType,
                     baseDir = baseDir,
@@ -1186,7 +1556,7 @@ class RootTurboStreamEngine(
                 tarPaths.add(entry.relativePath)
                 tarBytes += entry.size
                 if (tarPaths.size >= SMALL_TAR_BATCH_MAX_FILES || tarBytes >= SMALL_TAR_BATCH_MAX_BYTES) {
-                    taskQueue.trySend(
+                    sharedQueue.offer(
                         CloneWorkTask.TarBatch(
                             sectionType = sectionType,
                             baseDir = baseDir,
@@ -1203,7 +1573,7 @@ class RootTurboStreamEngine(
                 }
             }
             if (tarPaths.isNotEmpty()) {
-                taskQueue.trySend(
+                sharedQueue.offer(
                     CloneWorkTask.TarBatch(
                         sectionType = sectionType,
                         baseDir = baseDir,
@@ -1222,9 +1592,10 @@ class RootTurboStreamEngine(
         selectedPaths: List<String>,
         skipExisting: Boolean,
         allowCompression: Boolean,
+        enableLargeFileStriping: Boolean,
         ctrlOut: DataOutputStream,
         ctrlInp: DataInputStream,
-        taskQueue: Channel<CloneWorkTask>,
+        sharedQueue: java.util.concurrent.ConcurrentLinkedQueue<CloneWorkTask>,
         totalPlannedBytes: AtomicLong,
         totalPlannedFiles: AtomicInteger,
         skippedFilesCount: AtomicInteger,
@@ -1254,7 +1625,6 @@ class RootTurboStreamEngine(
 
         if (!skipExisting) {
             reportProgress(0L, RootClonePhase.INDEXING, "Calculating size of selected files/folders...", true)
-            var batchIdx = 1
             for ((baseDir, targets) in groupedByBase) {
                 val quotedTargets = targets.joinToString(" ") { rootManager.shellQuote(it) }
                 val scanCmd = """
@@ -1264,18 +1634,16 @@ class RootTurboStreamEngine(
                 val entries = parseRawIndexLines(rootManager.runRootCommand(scanCmd, timeoutSeconds = 60).stdout)
                 totalPlannedBytes.addAndGet(entries.sumOf { it.size })
                 totalPlannedFiles.addAndGet(entries.size)
-                taskQueue.trySend(
-                    CloneWorkTask.TarBatch(
-                        sectionType = SECTION_SELECTED_ENTRIES,
-                        baseDir = baseDir,
-                        phase = RootClonePhase.STREAMING_SELECTED,
-                        label = "Streaming selected files/folders (group #$batchIdx)...",
-                        relativePaths = targets,
-                        allowCompression = allowCompression,
-                        fileCount = entries.size
-                    )
+                enqueueDirectFileBatches(
+                    entries = entries,
+                    sectionType = SECTION_SELECTED_ENTRIES,
+                    baseDir = baseDir,
+                    phase = RootClonePhase.STREAMING_SELECTED,
+                    displayName = "selected files/folders",
+                    allowCompression = allowCompression,
+                    enableLargeFileStriping = enableLargeFileStriping,
+                    sharedQueue = sharedQueue
                 )
-                batchIdx++
             }
             return
         }
@@ -1294,7 +1662,6 @@ class RootTurboStreamEngine(
 
         var totalSkipped = 0
         var totalSaved = 0L
-        var batchIdx = 1
 
         for ((baseDir, targets) in groupedByBase) {
             val quotedTargets = targets.joinToString(" ") { rootManager.shellQuote(it) }
@@ -1323,7 +1690,8 @@ class RootTurboStreamEngine(
                 phase = RootClonePhase.STREAMING_SELECTED,
                 displayName = "selected files/folders",
                 allowCompression = allowCompression,
-                taskQueue = taskQueue
+                enableLargeFileStriping = enableLargeFileStriping,
+                sharedQueue = sharedQueue
             )
         }
 
@@ -1604,6 +1972,128 @@ class RootTurboStreamEngine(
         out.flush()
     }
 
+    /**
+     * Dual-Path Large File Striping Sender (`SECTION_FILE_CHUNK`):
+     * Streams a 16 MB byte-range slice `[chunkOffset, chunkOffset + chunkLen)` straight from
+     * `RandomAccessFile` so USB and Wi-Fi workers stream the SAME giant file simultaneously!
+     */
+    private suspend fun streamFileChunkTask(
+        out: DataOutputStream,
+        task: CloneWorkTask.FileChunk,
+        readBuf: ByteArray,
+        onBytes: (Long) -> Unit
+    ) {
+        ensureActiveTransfer()
+        val relBytes = task.relativePath.toByteArray(Charsets.UTF_8)
+        out.writeByte(SECTION_FILE_CHUNK.toInt())
+        out.writeInt(relBytes.size)
+        out.write(relBytes)
+        out.writeLong(task.totalFileSize)
+        out.writeLong(task.mtimeSec)
+        out.writeLong(task.chunkOffset)
+        out.writeLong(task.chunkLen)
+
+        val rootFullPath = "${task.baseDir.trimEnd('/')}/${task.relativePath}"
+        val directFile = File(rootManager.toEmulatedStoragePath(rootFullPath))
+        var remaining = task.chunkLen
+        RandomAccessFile(directFile, "r").use { raf ->
+            raf.seek(task.chunkOffset)
+            while (remaining > 0L) {
+                ensureActiveTransfer()
+                val toRead = minOf(remaining, readBuf.size.toLong()).toInt()
+                val n = raf.read(readBuf, 0, toRead)
+                if (n <= 0) break
+                out.write(readBuf, 0, n)
+                remaining -= n
+                onBytes(n.toLong())
+            }
+        }
+        if (remaining > 0L) {
+            val zeros = ByteArray(minOf(remaining, 64 * 1024L).toInt())
+            while (remaining > 0L) {
+                val pad = minOf(remaining, zeros.size.toLong()).toInt()
+                out.write(zeros, 0, pad)
+                remaining -= pad
+            }
+        }
+        out.flush()
+    }
+
+    private suspend fun streamAppApkOnlyTask(
+        out: DataOutputStream,
+        pkg: String,
+        deflater: Deflater,
+        totalApps: Int,
+        compressionSavedBytes: AtomicLong,
+        reportProgress: (Long, RootClonePhase, String, Boolean) -> Unit
+    ) {
+        ensureActiveTransfer()
+        val phase = if (pkg == "com.whatsapp") RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
+        val prefix = if (pkg == "com.whatsapp") "Cloning WhatsApp" else "Cloning App ($totalApps total): $pkg"
+        reportProgress(0L, phase, "$prefix — APKs...", true)
+        appendLog("Streaming APKs for $pkg...")
+
+        val qPkg = rootManager.shellQuote(pkg)
+        val apkCmd = """
+            PATHS=${'$'}(pm path $qPkg 2>/dev/null | sed 's/^package://')
+            if [ -n "${'$'}PATHS" ]; then
+                FIRST=${'$'}(echo "${'$'}PATHS" | head -n 1)
+                DIR=${'$'}(dirname "${'$'}FIRST")
+                FILES=${'$'}(echo "${'$'}PATHS" | while read -r p; do basename "${'$'}p"; done)
+                cd "${'$'}DIR" && tar -cf - ${'$'}FILES 2>/dev/null || true
+            fi
+        """.trimIndent()
+
+        streamRootCommandSectionV2(
+            out = out,
+            sectionType = SECTION_APP_APKS,
+            sectionName = pkg,
+            rootCommand = apkCmd,
+            allowCompression = false,
+            deflater = deflater,
+            compressionSavedBytes = compressionSavedBytes,
+            onBytes = { reportProgress(it, phase, "$prefix — APKs...", false) }
+        )
+    }
+
+    private suspend fun streamAppDataDeltaBatchTask(
+        workerIdx: Int,
+        out: DataOutputStream,
+        task: CloneWorkTask.AppDataDeltaBatch,
+        deflater: Deflater,
+        compressionSavedBytes: AtomicLong,
+        reportProgress: (Long, RootClonePhase, String, Boolean) -> Unit
+    ) {
+        ensureActiveTransfer()
+        val safePkg = sanitizePackageName(task.packageName)
+        val phase = if (safePkg == "com.whatsapp") RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
+        val prefix = if (safePkg == "com.whatsapp") "Cloning WhatsApp" else "Cloning $safePkg"
+        val label = "$prefix — App Data batch ${task.batchIndex}/${task.totalBatches}..."
+        reportProgress(0L, phase, label, true)
+
+        val batchListPath = "/data/local/tmp/lp_appdata_${android.os.Process.myPid()}_${workerIdx}_${System.nanoTime()}.txt"
+        val payload = task.relativePaths.joinToString("\n")
+        val b64 = android.util.Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+        val cmd = """
+            if [ -d "/data/data/$safePkg" ]; then
+                echo '$b64' | base64 -d > '$batchListPath'
+                cd "/data/data/$safePkg" && tar -cf - -T '$batchListPath' 2>/dev/null || true
+                rm -f '$batchListPath'
+            fi
+        """.trimIndent()
+
+        streamRootCommandSectionV2(
+            out = out,
+            sectionType = SECTION_APP_DATA_DELTA,
+            sectionName = safePkg,
+            rootCommand = cmd,
+            allowCompression = task.allowCompression,
+            deflater = deflater,
+            compressionSavedBytes = compressionSavedBytes,
+            onBytes = { reportProgress(it, phase, label, false) }
+        )
+    }
+
     private suspend fun streamTarBatchTask(
         workerIdx: Int,
         out: DataOutputStream,
@@ -1798,6 +2288,11 @@ class RootTurboStreamEngine(
         )
         appendLog("Accepted V2 stream (${handshake.parallelStreams}x) from ${handshake.senderAlias} ($remoteIp)")
 
+        // Ensure receiver-side symmetric Dual-Path routing + rp_filter=0 so simultaneous USB + Wi-Fi ACKs never collide
+        if (handshake.parallelStreams >= 2) {
+            runCatching { rootManager.applyReceiverDualPathSymmetry() }
+        }
+
         // Send ready ACK
         out.writeInt(PROTOCOL_MAGIC_V2)
         out.flush()
@@ -1822,6 +2317,71 @@ class RootTurboStreamEngine(
                         val compressed = compressIndexBytes(rawStdout)
                         out.writeInt(compressed.size)
                         if (compressed.isNotEmpty()) out.write(compressed)
+                        out.flush()
+                    }
+                    CMD_QUERY_APP_STATE -> {
+                        val pkgLen = inp.readInt().coerceIn(1, 512)
+                        val pkgBytes = ByteArray(pkgLen)
+                        inp.readFully(pkgBytes)
+                        val safePkg = sanitizePackageName(String(pkgBytes, Charsets.UTF_8))
+                        reportReceiveProgress(ctx, 0L, RootClonePhase.INDEXING, "Scanning /data/data/$safePkg for Delta Sync...", true)
+                        val probeScript = """
+                            if pm path ${rootManager.shellQuote(safePkg)} >/dev/null 2>&1; then
+                                VC=${'$'}(dumpsys package ${rootManager.shellQuote(safePkg)} 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/')
+                                echo "STATE|1|${'$'}{VC:-0}"
+                            else
+                                echo "STATE|0|0"
+                            fi
+                            if [ -d "/data/data/$safePkg" ]; then
+                                cd "/data/data/$safePkg" && find . -type f ! -path './cache/*' ! -path './code_cache/*' ! -path './lib/*' ! -path './no_backup/*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
+                            fi
+                        """.trimIndent()
+                        val probeRes = rootManager.runRootCommand(probeScript, timeoutSeconds = 60)
+                        var isInstalled = false
+                        var versionCode = 0L
+                        val dataIndexSb = StringBuilder()
+                        probeRes.stdout.lineSequence().forEach { line ->
+                            if (line.startsWith("STATE|")) {
+                                val p = line.split('|')
+                                isInstalled = p.getOrNull(1)?.trim() == "1"
+                                versionCode = p.getOrNull(2)?.trim()?.toLongOrNull() ?: 0L
+                            } else if (line.contains('|')) {
+                                dataIndexSb.append(line).append('\n')
+                            }
+                        }
+                        val compressed = compressIndexBytes(dataIndexSb.toString())
+                        out.writeBoolean(isInstalled)
+                        out.writeLong(versionCode)
+                        out.writeInt(compressed.size)
+                        if (compressed.isNotEmpty()) out.write(compressed)
+                        out.flush()
+                    }
+                    CMD_REGISTER_PENDING_APK -> {
+                        val pkgLen = inp.readInt().coerceIn(1, 512)
+                        val pkgBytes = ByteArray(pkgLen)
+                        inp.readFully(pkgBytes)
+                        val safePkg = sanitizePackageName(String(pkgBytes, Charsets.UTF_8))
+                        ctx.pendingApkSignals.putIfAbsent(safePkg, CompletableDeferred())
+                    }
+                    CMD_FINALIZE_APP_DATA -> {
+                        val pkgLen = inp.readInt().coerceIn(1, 512)
+                        val pkgBytes = ByteArray(pkgLen)
+                        inp.readFully(pkgBytes)
+                        val safePkg = sanitizePackageName(String(pkgBytes, Charsets.UTF_8))
+                        reportReceiveProgress(ctx, 0L, RootClonePhase.RESTORING_PERMISSIONS, "Restoring UID ownership & SELinux for $safePkg...", true)
+                        val fixScript = """
+                            am force-stop ${rootManager.shellQuote(safePkg)} >/dev/null 2>&1 || true
+                            UID_VAL=${'$'}(stat -c '%u' "/data/data/$safePkg" 2>/dev/null || dumpsys package ${rootManager.shellQuote(safePkg)} 2>/dev/null | grep -m1 'userId=' | sed 's/.*userId=\([0-9]*\).*/\1/')
+                            if [ -n "${'$'}UID_VAL" ] && [ -d "/data/data/$safePkg" ]; then
+                                chown -R "${'$'}UID_VAL:${'$'}UID_VAL" "/data/data/$safePkg" >/dev/null 2>&1 || true
+                                restorecon -RF "/data/data/$safePkg" >/dev/null 2>&1 || true
+                            fi
+                        """.trimIndent()
+                        rootManager.runRootCommand(fixScript, timeoutSeconds = 30)
+                        val done = ctx.completedApps.incrementAndGet()
+                        _state.value = _state.value.copy(completedAppsCount = done)
+                        appendLog("Restored /data/data & UID permissions for $safePkg")
+                        out.writeByte(1)
                         out.flush()
                     }
                     CMD_UPDATE_PLAN -> {
@@ -1863,7 +2423,7 @@ class RootTurboStreamEngine(
                             boostActive = false,
                             phase = RootClonePhase.COMPLETED,
                             bytesTransferred = receivedNow,
-                            totalBytesToTransfer = maxOf(ctx.totalPlannedBytes.get(), receivedNow),
+                            totalBytesToTransfer = receivedNow,
                             totalFilesToTransfer = ctx.totalPlannedFiles.get(),
                             completedFilesCount = ctx.totalPlannedFiles.get(),
                             bytesPerSecond = 0L,
@@ -1877,6 +2437,13 @@ class RootTurboStreamEngine(
                 }
             }
         } finally {
+            ctx.pendingApkSignals.values.forEach { it.complete(Unit) }
+            ctx.stripedFiles.values.forEach { st ->
+                if (!st.finalized.get()) {
+                    runCatching { st.partFile.delete() }
+                }
+            }
+            ctx.stripedFiles.clear()
             receiveSessions.remove(sessionId)
             releaseHardwareLocks(locks)
             runCatching { rootManager.restoreTransferProcessPriority(boostSession) }
@@ -2021,6 +2588,15 @@ class RootTurboStreamEngine(
                 )
             }
 
+            SECTION_FILE_CHUNK -> {
+                ctx.touchedMediaRoot.set(true)
+                receiveFileChunkSection(
+                    ctx = ctx,
+                    inp = inp,
+                    relPathRaw = sectionName
+                )
+            }
+
             SECTION_INTERNAL_STORAGE -> {
                 ctx.touchedMediaRoot.set(true)
                 reportReceiveProgress(ctx, 0L, RootClonePhase.STREAMING_STORAGE, "Dumping Internal Storage → LocalPulse/...", true)
@@ -2084,48 +2660,73 @@ class RootTurboStreamEngine(
                 reportReceiveProgress(ctx, 0L, phase, "Receiving APKs: $safePkg...", true)
                 appendLog("Receiving APKs for $safePkg...")
 
-                val receivedApkBytes = pipeChunkedSectionIntoRootCommand(
+                try {
+                    val receivedApkBytes = pipeChunkedSectionIntoRootCommand(
+                        inp = inp,
+                        rootCommand = "rm -rf $tmpDir && mkdir -p $tmpDir && tar -xf - -C $tmpDir 2>/dev/null || true",
+                        isV2Chunked = isV2Chunked,
+                        inflater = inflater,
+                        compressionSavedBytes = ctx.compressionSavedBytes,
+                        sessionCancelled = ctx.cancelled,
+                        onBytes = { reportReceiveProgress(ctx, it, phase, "Receiving APKs: $safePkg...", false) }
+                    )
+
+                    if (receivedApkBytes > 0L) {
+                        ctx.apkInstallMutex.withLock {
+                            reportReceiveProgress(ctx, 0L, phase, "Installing $safePkg (base + split APKs)...", true)
+                            val installScript = """
+                                APKS=${'$'}(ls "$tmpDir"/*.apk 2>/dev/null)
+                                if [ -n "${'$'}APKS" ]; then
+                                    mkdir -p "$RECEIVER_CLONE_ROOT/Apps/$safePkg" >/dev/null 2>&1 || true
+                                    cp -f "$tmpDir"/*.apk "$RECEIVER_CLONE_ROOT/Apps/$safePkg/" >/dev/null 2>&1 || true
+                                    TOTAL=0
+                                    for f in ${'$'}APKS; do
+                                        SZ=${'$'}(wc -c < "${'$'}f")
+                                        TOTAL=${'$'}((TOTAL + SZ))
+                                    done
+                                    SID=${'$'}(pm install-create -r -g -S "${'$'}TOTAL" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)\].*/\1/p')
+                                    if [ -n "${'$'}SID" ]; then
+                                        IDX=0
+                                        for f in ${'$'}APKS; do
+                                            SZ=${'$'}(wc -c < "${'$'}f")
+                                            pm install-write -S "${'$'}SZ" "${'$'}SID" "apk_${'$'}IDX.apk" "${'$'}f" >/dev/null 2>&1
+                                            IDX=${'$'}((IDX + 1))
+                                        done
+                                        pm install-commit "${'$'}SID" >/dev/null 2>&1
+                                    else
+                                        for f in ${'$'}APKS; do pm install -r -g "${'$'}f" >/dev/null 2>&1; done
+                                    fi
+                                fi
+                                rm -rf "$tmpDir"
+                            """.trimIndent()
+                            rootManager.runRootCommand(installScript, timeoutSeconds = 90)
+                            appendLog("Installed $safePkg (APKs backed up in LocalPulse/Apps/$safePkg)")
+                        }
+                        ctx.touchedMediaRoot.set(true)
+                    }
+                } finally {
+                    ctx.pendingApkSignals[safePkg]?.complete(Unit)
+                }
+            }
+
+            SECTION_APP_DATA_DELTA -> {
+                val safePkg = sanitizePackageName(sectionName)
+                val phase = if (safePkg == "com.whatsapp") RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
+                // Wait for APK installation if this package's APK is being installed in parallel on another stream
+                ctx.pendingApkSignals[safePkg]?.await()
+                if (ctx.forceStoppedApps.add(safePkg)) {
+                    rootManager.runRootCommand("am force-stop ${rootManager.shellQuote(safePkg)} >/dev/null 2>&1 || true", timeoutSeconds = 6)
+                }
+                reportReceiveProgress(ctx, 0L, phase, "Restoring /data/data/$safePkg (Delta Sync)...", true)
+                pipeChunkedSectionIntoRootCommand(
                     inp = inp,
-                    rootCommand = "rm -rf $tmpDir && mkdir -p $tmpDir && tar -xf - -C $tmpDir 2>/dev/null || true",
+                    rootCommand = "if [ -d '/data/data/$safePkg' ]; then tar -xpf - -C '/data/data/$safePkg' 2>/dev/null || true; else cat >/dev/null; fi",
                     isV2Chunked = isV2Chunked,
                     inflater = inflater,
                     compressionSavedBytes = ctx.compressionSavedBytes,
-                    onBytes = { reportReceiveProgress(ctx, it, phase, "Receiving APKs: $safePkg...", false) }
+                    sessionCancelled = ctx.cancelled,
+                    onBytes = { reportReceiveProgress(ctx, it, phase, "Restoring /data/data/$safePkg (Delta Sync)...", false) }
                 )
-
-                if (receivedApkBytes > 0L) {
-                    ctx.apkInstallMutex.withLock {
-                        reportReceiveProgress(ctx, 0L, phase, "Installing $safePkg (base + split APKs)...", true)
-                        val installScript = """
-                            APKS=${'$'}(ls "$tmpDir"/*.apk 2>/dev/null)
-                            if [ -n "${'$'}APKS" ]; then
-                                mkdir -p "$RECEIVER_CLONE_ROOT/Apps/$safePkg" >/dev/null 2>&1 || true
-                                cp -f "$tmpDir"/*.apk "$RECEIVER_CLONE_ROOT/Apps/$safePkg/" >/dev/null 2>&1 || true
-                                TOTAL=0
-                                for f in ${'$'}APKS; do
-                                    SZ=${'$'}(wc -c < "${'$'}f")
-                                    TOTAL=${'$'}((TOTAL + SZ))
-                                done
-                                SID=${'$'}(pm install-create -r -g -S "${'$'}TOTAL" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)\].*/\1/p')
-                                if [ -n "${'$'}SID" ]; then
-                                    IDX=0
-                                    for f in ${'$'}APKS; do
-                                        SZ=${'$'}(wc -c < "${'$'}f")
-                                        pm install-write -S "${'$'}SZ" "${'$'}SID" "apk_${'$'}IDX.apk" "${'$'}f" >/dev/null 2>&1
-                                        IDX=${'$'}((IDX + 1))
-                                    done
-                                    pm install-commit "${'$'}SID" >/dev/null 2>&1
-                                else
-                                    for f in ${'$'}APKS; do pm install -r -g "${'$'}f" >/dev/null 2>&1; done
-                                fi
-                            fi
-                            rm -rf "$tmpDir"
-                        """.trimIndent()
-                        rootManager.runRootCommand(installScript, timeoutSeconds = 90)
-                        appendLog("Installed $safePkg (APKs backed up in LocalPulse/Apps/$safePkg)")
-                    }
-                    ctx.touchedMediaRoot.set(true)
-                }
             }
 
             SECTION_APP_DATA -> {
@@ -2167,6 +2768,128 @@ class RootTurboStreamEngine(
             }
 
             else -> drainChunkedSection(inp, isV2Chunked)
+        }
+    }
+
+    /**
+     * Dual-Path Parallel Byte-Range Receiver (`SECTION_FILE_CHUNK`):
+     * Receives a 16 MB slice of a large file over any USB or Wi-Fi worker and writes it directly
+     * at `chunkOffset` into a shared `${destFile}.lp_part` staging file via `RandomAccessFile`.
+     * Once all slices for the file finish (`bytesWritten >= totalFileSize`), atomically renames
+     * `.lp_part` -> final path and restores exact UTC modification timestamp for Delta Sync.
+     */
+    private suspend fun receiveFileChunkSection(
+        ctx: ReceiveCloneContext,
+        inp: DataInputStream,
+        relPathRaw: String
+    ) {
+        val relPath = relPathRaw.trimStart('/')
+        val totalFileSize = inp.readLong().coerceAtLeast(0L)
+        val mtimeSec = inp.readLong()
+        val chunkOffset = inp.readLong().coerceAtLeast(0L)
+        val chunkLen = inp.readLong().coerceAtLeast(0L)
+        val ioBuf = ByteArray(CHUNK_BUF_BYTES)
+
+        if (relPath.isEmpty() || relPath.contains("..") || chunkLen <= 0L) {
+            skipDataInput(inp, chunkLen, ioBuf)
+            return
+        }
+
+        val emulatedCloneRoot = File(rootManager.toEmulatedStoragePath(RECEIVER_CLONE_ROOT))
+        val destFile = File(emulatedCloneRoot, relPath)
+        val partFile = File(destFile.parentFile, "${destFile.name}.lp_part")
+        val fileLabel = "Dual-Path striping ${destFile.name}..."
+
+        val state = ctx.stripedFiles.computeIfAbsent(relPath) {
+            StripedFileState(
+                relPath = relPath,
+                totalSize = totalFileSize,
+                mtimeSec = mtimeSec,
+                partFile = partFile,
+                destFile = destFile
+            )
+        }
+
+        val canWriteDirect = state.initMutex.withLock {
+            runCatching {
+                destFile.parentFile?.mkdirs()
+                if (!partFile.exists() || partFile.length() != totalFileSize) {
+                    RandomAccessFile(partFile, "rw").use { it.setLength(totalFileSize) }
+                }
+                partFile.canWrite()
+            }.getOrDefault(false)
+        }
+
+        if (canWriteDirect) {
+            RandomAccessFile(partFile, "rw").use { raf ->
+                raf.seek(chunkOffset)
+                var remaining = chunkLen
+                while (remaining > 0L) {
+                    if (receiverStopFlag.get() || ctx.cancelled.get() || !coroutineContext.isActive) {
+                        throw CancellationException("Cancelled")
+                    }
+                    val toRead = minOf(remaining, ioBuf.size.toLong()).toInt()
+                    inp.readFully(ioBuf, 0, toRead)
+                    raf.write(ioBuf, 0, toRead)
+                    remaining -= toRead
+                    reportReceiveProgress(ctx, toRead.toLong(), RootClonePhase.STREAMING_STORAGE, fileLabel, false)
+                }
+            }
+        } else {
+            // Root fallback when receiver lacks MANAGE_EXTERNAL_STORAGE (write slice at exact offset via dd)
+            val rootPart = "$RECEIVER_CLONE_ROOT/${relPath}.lp_part"
+            val parentRoot = rootPart.substringBeforeLast('/')
+            val blockSize = 65536L
+            val canSeekAligned = (chunkOffset % blockSize) == 0L
+            val qParent = rootManager.shellQuote(parentRoot)
+            val qPart = rootManager.shellQuote(rootPart)
+            val ddCmd = if (canSeekAligned) {
+                "mkdir -p $qParent && dd of=$qPart bs=$blockSize seek=${chunkOffset / blockSize} conv=notrunc 2>/dev/null"
+            } else {
+                "mkdir -p $qParent && dd of=$qPart bs=1 seek=$chunkOffset conv=notrunc 2>/dev/null"
+            }
+            val proc = rootManager.buildRootProcess(ddCmd).start()
+            trackProcess(proc)
+            try {
+                BufferedOutputStream(proc.outputStream, CHUNK_BUF_BYTES).use { sink ->
+                    var remaining = chunkLen
+                    while (remaining > 0L) {
+                        if (receiverStopFlag.get() || ctx.cancelled.get() || !coroutineContext.isActive) {
+                            throw CancellationException("Cancelled")
+                        }
+                        val toRead = minOf(remaining, ioBuf.size.toLong()).toInt()
+                        inp.readFully(ioBuf, 0, toRead)
+                        sink.write(ioBuf, 0, toRead)
+                        remaining -= toRead
+                        reportReceiveProgress(ctx, toRead.toLong(), RootClonePhase.STREAMING_STORAGE, fileLabel, false)
+                    }
+                    sink.flush()
+                }
+                runCatching { proc.waitFor() }
+            } finally {
+                untrackProcess(proc)
+                runCatching { proc.destroyForcibly() }
+            }
+        }
+
+        val writtenNow = state.bytesWritten.addAndGet(chunkLen)
+        if (writtenNow >= totalFileSize && state.finalized.compareAndSet(false, true)) {
+            ctx.stripedFiles.remove(relPath)
+            withContext(NonCancellable) {
+                if (destFile.exists()) runCatching { destFile.delete() }
+                val renamed = runCatching { partFile.renameTo(destFile) }.getOrDefault(false)
+                if (!renamed) {
+                    val qPart = rootManager.shellQuote("$RECEIVER_CLONE_ROOT/${relPath}.lp_part")
+                    val qDest = rootManager.shellQuote("$RECEIVER_CLONE_ROOT/$relPath")
+                    rootManager.runRootCommand("mv -f $qPart $qDest >/dev/null 2>&1 || true", timeoutSeconds = 10)
+                }
+                if (mtimeSec > 0L) {
+                    val applied = runCatching { destFile.setLastModified(mtimeSec * 1000L) }.getOrDefault(false)
+                    if (!applied) {
+                        applyBatchedRootMtimes(listOf(relPath to mtimeSec))
+                    }
+                }
+            }
         }
     }
 

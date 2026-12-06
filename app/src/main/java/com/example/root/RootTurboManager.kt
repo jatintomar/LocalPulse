@@ -1038,23 +1038,50 @@ class RootTurboManager(private val context: Context) {
     }
 
     /**
-     * Installs temporary per-source-IP Linux policy routing tables (`table 177` & `table 178`)
-     * for active USB + Wi-Fi dual-path endpoints so Android's `netd` fwmark rules never funnel
-     * simultaneous USB and Wi-Fi streams down the same interface.
+     * Computes exact masked IPv4 network CIDR (e.g., `192.168.77.1` + `/30` -> `192.168.77.0/30`).
+     */
+    private fun computeMaskedIpv4Cidr(ip: String, prefixLen: Int): String {
+        val parts = ip.split('.')
+        if (parts.size != 4) return "${ip.substringBeforeLast('.')}.0/${prefixLen.coerceIn(8, 30)}"
+        val octets = parts.map { it.toIntOrNull() ?: 0 }
+        val ipInt = (octets[0] shl 24) or (octets[1] shl 16) or (octets[2] shl 8) or octets[3]
+        val clamped = prefixLen.coerceIn(8, 30)
+        val mask = if (clamped == 0) 0 else (-1 shl (32 - clamped))
+        val net = ipInt and mask
+        val a = (net ushr 24) and 0xFF
+        val b = (net ushr 16) and 0xFF
+        val c = (net ushr 8) and 0xFF
+        val d = net and 0xFF
+        return "$a.$b.$c.$d/$clamped"
+    }
+
+    /**
+     * Installs high-priority (`pref 50`, above Android `netd` fwmark rules) per-source-IP &
+     * per-peer-IP Linux policy routing tables (`table 177`+) and disables `rp_filter` so
+     * simultaneous USB (`usb0`/`ncm0`) + Wi-Fi (`wlan*`/`ap*`) streams never collide or drop ACKs.
      */
     suspend fun applyDualPathPolicyRouting(primaryPeerIp: String?, secondaryPeerIp: String?) = withContext(Dispatchers.IO) {
         val ifaces = NetworkUtils.getActiveLanInterfaces()
         if (ifaces.isEmpty()) return@withContext
         val sb = StringBuilder()
+        sb.appendLine("sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true")
+        sb.appendLine("sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1 || echo 0 > /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || true")
+
         var tableId = 177
-        var pref = 110
-        val targets = listOfNotNull(primaryPeerIp?.trim()?.takeIf { it.isNotEmpty() }, secondaryPeerIp?.trim()?.takeIf { it.isNotEmpty() }).distinct()
+        var pref = 50
+        val configuredIfaces = mutableSetOf<String>()
+        val targets = listOfNotNull(
+            primaryPeerIp?.trim()?.takeIf { it.isNotEmpty() },
+            secondaryPeerIp?.trim()?.takeIf { it.isNotEmpty() }
+        ).distinct()
+
         for (peer in targets) {
             val local = ifaces.firstOrNull { iface ->
                 val p24 = peer.substringBeforeLast('.', "")
                 p24.isNotEmpty() && iface.ipAddress.startsWith("$p24.")
             } ?: continue
-            val subnet = "${local.ipAddress.substringBeforeLast('.')}.0/${local.prefixLength.coerceIn(8, 30)}"
+            val subnet = computeMaskedIpv4Cidr(local.ipAddress, local.prefixLength)
+            sb.appendLine("sysctl -w net.ipv4.conf.${local.name}.rp_filter=0 >/dev/null 2>&1 || echo 0 > /proc/sys/net/ipv4/conf/${local.name}/rp_filter 2>/dev/null || true")
             sb.appendLine("ip rule del from ${local.ipAddress}/32 lookup $tableId >/dev/null 2>&1 || true")
             sb.appendLine("ip rule del to $peer/32 lookup $tableId >/dev/null 2>&1 || true")
             sb.appendLine("ip route flush table $tableId >/dev/null 2>&1 || true")
@@ -1063,18 +1090,42 @@ class RootTurboManager(private val context: Context) {
             sb.appendLine("ip rule add from ${local.ipAddress}/32 lookup $tableId pref $pref >/dev/null 2>&1 || true")
             sb.appendLine("ip rule add to $peer/32 lookup $tableId pref ${pref + 1} >/dev/null 2>&1 || true")
             sb.appendLine("ip link set dev ${local.name} txqueuelen 10000 >/dev/null 2>&1 || true")
+            configuredIfaces.add(local.name)
             tableId++
             pref += 2
         }
+
+        // Also pin any other active USB/Wi-Fi local interfaces symmetrically for return ACKs
+        for (iface in ifaces) {
+            if (configuredIfaces.contains(iface.name)) continue
+            val subnet = computeMaskedIpv4Cidr(iface.ipAddress, iface.prefixLength)
+            sb.appendLine("sysctl -w net.ipv4.conf.${iface.name}.rp_filter=0 >/dev/null 2>&1 || echo 0 > /proc/sys/net/ipv4/conf/${iface.name}/rp_filter 2>/dev/null || true")
+            sb.appendLine("ip rule del from ${iface.ipAddress}/32 lookup $tableId >/dev/null 2>&1 || true")
+            sb.appendLine("ip route flush table $tableId >/dev/null 2>&1 || true")
+            sb.appendLine("ip route replace $subnet dev ${iface.name} proto kernel scope link src ${iface.ipAddress} table $tableId >/dev/null 2>&1 || true")
+            sb.appendLine("ip rule add from ${iface.ipAddress}/32 lookup $tableId pref $pref >/dev/null 2>&1 || true")
+            sb.appendLine("ip link set dev ${iface.name} txqueuelen 10000 >/dev/null 2>&1 || true")
+            tableId++
+            pref += 2
+        }
+
         if (sb.isNotEmpty()) {
             runRootCommand(sb.toString(), timeoutSeconds = 8)
         }
     }
 
     /**
+     * Receiver-side symmetric policy routing: ensures TCP ACKs for packets arriving on `usb0`/`ncm0`
+     * leave via `usb0`/`ncm0` and ACKs for `wlan2`/`wlan0` leave via Wi-Fi, even when both links
+     * carry full-rate traffic simultaneously.
+     */
+    suspend fun applyReceiverDualPathSymmetry() = applyDualPathPolicyRouting(null, null)
+
+    /**
      * Tunes Linux kernel TCP buffers to a crash-safe 16 MB window, raises default socket buffers to 4 MB,
      * enables BBR congestion control (if compiled in kernel), raises netdev backlog & USB txqueuelen,
-     * and disables power-save on ALL active Wi-Fi/Hotspot/Wi-Fi Direct (`p2p*`) interfaces.
+     * disables `rp_filter` for Dual-Path USB+Wi-Fi symmetry, and disables power-save on ALL active
+     * Wi-Fi/Hotspot/Wi-Fi Direct (`p2p*`) interfaces.
      * All sysctl changes are non-persistent and reset cleanly on reboot.
      */
     suspend fun applyKernelTurbo(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
@@ -1091,6 +1142,8 @@ class RootTurboManager(private val context: Context) {
             sysctl -w net.ipv4.tcp_sack=1 >/dev/null 2>&1 || true
             sysctl -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null 2>&1 || true
             sysctl -w net.ipv4.tcp_no_metrics_save=1 >/dev/null 2>&1 || true
+            sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true
+            sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1 || echo 0 > /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || true
             if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
                 sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || echo bbr > /proc/sys/net/ipv4/tcp_congestion_control
                 sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
@@ -1098,24 +1151,26 @@ class RootTurboManager(private val context: Context) {
             for usb_if in ncm0 usb0 usb1 rndis0 ecm0; do
                 if [ -d "/sys/class/net/${'$'}usb_if" ]; then
                     ip link set dev "${'$'}usb_if" txqueuelen 10000 >/dev/null 2>&1 || true
+                    sysctl -w "net.ipv4.conf.${'$'}usb_if.rp_filter=0" >/dev/null 2>&1 || true
                     if command -v ethtool >/dev/null 2>&1; then
                         ethtool -K "${'$'}usb_if" gso on gro on tso on tx on rx on >/dev/null 2>&1 || true
                     fi
                 fi
             done
             TUNED_WIFI=""
-            if command -v iw >/dev/null 2>&1; then
-                for net in /sys/class/net/*; do
-                    IFACE=$(basename "${'$'}net")
-                    case "${'$'}IFACE" in
-                        wlan*|swlan*|ap*|wifi*|softap*|p2p*)
+            for net in /sys/class/net/*; do
+                IFACE=$(basename "${'$'}net")
+                case "${'$'}IFACE" in
+                    wlan*|swlan*|ap*|wifi*|softap*|p2p*)
+                        sysctl -w "net.ipv4.conf.${'$'}IFACE.rp_filter=0" >/dev/null 2>&1 || true
+                        if command -v iw >/dev/null 2>&1; then
                             if iw dev "${'$'}IFACE" set power_save off >/dev/null 2>&1; then
                                 TUNED_WIFI="${'$'}TUNED_WIFI ${'$'}IFACE"
                             fi
-                            ;;
-                    esac
-                done
-            fi
+                        fi
+                        ;;
+                esac
+            done
             echo "OK:$(cat /proc/sys/net/core/rmem_max 2>/dev/null):$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null):${'$'}TUNED_WIFI"
         """.trimIndent()
 

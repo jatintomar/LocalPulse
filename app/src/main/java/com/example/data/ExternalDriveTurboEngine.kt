@@ -6,9 +6,11 @@ import android.os.Build
 import android.os.StatFs
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
+import android.util.Base64
 import android.webkit.MimeTypeMap
 import com.example.model.ConflictPolicy
 import com.example.network.NetworkUtils
+import com.example.root.RootTurboManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,15 +18,18 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.io.OutputStream
+import java.io.InputStreamReader
 import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 
 enum class ExternalCopyDirection {
     PHONE_TO_DRIVE,
@@ -49,7 +54,8 @@ data class ExternalVolumeInfo(
     val safTreeUri: String? = null,
     val totalBytes: Long = 0L,
     val freeBytes: Long = 0L,
-    val isWritableDirectly: Boolean = false
+    val isWritableDirectly: Boolean = false,
+    val zeroFusePath: String? = null
 )
 
 data class ExternalCopyJobConfig(
@@ -60,7 +66,7 @@ data class ExternalCopyJobConfig(
     val phoneDestinationDir: File,
     val driveSubfolderName: String = "LocalPulse_Backup",
     val conflictPolicy: ConflictPolicy = ConflictPolicy.SKIP_IDENTICAL,
-    val verifySha256: Boolean = true
+    val verifySha256: Boolean = false
 )
 
 data class ExternalCopyState(
@@ -105,35 +111,52 @@ data class ExternalCopyState(
 
 /**
  * Direct USB-C SSD / Flash Drive / microSD Card Turbo Copy Engine:
- * - Detects mounted removable USB OTG & SD volumes via StorageManager + /storage scan
- * - Also supports SAF OpenDocumentTree URIs for universal non-root compatibility
- * - 1 MB buffered streaming I/O with byte-offset `.lp_otg_part` resume after cable bumps
- * - Delta Sync conflict rules (Skip Identical, Overwrite If Newer, Keep Both)
- * - Optional SHA-256 read-back verification + live speed sparkline telemetry
+ * - Zero-FUSE Root Kernel Fast Path (`/data/media/0` <-> `/mnt/media_rw/<UUID>`) with native kernel
+ *   `cp` (`copy_file_range`/`sendfile`) + USB block queue tuning + sequential pendrive-friendly I/O
+ * - Non-root Zero-Copy `FileChannel.transferTo()` (4 MB chunks) + SAF fallback
+ * - Resumable `.lp_otg_part` checkpoints, Delta Sync, and optional native/stream SHA-256 verification
  */
-class ExternalDriveTurboEngine(private val context: Context) {
+class ExternalDriveTurboEngine(
+    private val context: Context,
+    private val rootManager: RootTurboManager? = null
+) {
+
+    companion object {
+        private const val IO_BUFFER_BYTES = 4 * 1024 * 1024 // 4 MB aligned buffer
+        private const val ZERO_COPY_CHUNK_BYTES = 4L * 1024L * 1024L
+        private const val RESUME_BLOCK_BYTES = 4L * 1024L * 1024L
+        private const val ROOT_SMALL_BATCH_THRESHOLD = 16L * 1024L * 1024L
+        private const val ROOT_BATCH_MAX_FILES = 350
+        private const val ROOT_BATCH_MAX_BYTES = 64L * 1024L * 1024L
+    }
 
     private val _state = MutableStateFlow(ExternalCopyState())
     val state: StateFlow<ExternalCopyState> = _state.asStateFlow()
 
     private val pauseRequested = AtomicBoolean(false)
     private val cancelRequested = AtomicBoolean(false)
+    private val activeRootProcess = AtomicReference<Process?>(null)
 
     fun requestPause() {
         pauseRequested.set(true)
+        runCatching { activeRootProcess.get()?.destroy() }
     }
 
     fun requestCancel() {
         cancelRequested.set(true)
+        runCatching { activeRootProcess.get()?.destroyForcibly() }
     }
 
     fun resetState() {
         _state.value = ExternalCopyState()
     }
 
-    fun detectRemovableVolumes(): List<ExternalVolumeInfo> {
+    suspend fun detectRemovableVolumes(): List<ExternalVolumeInfo> = withContext(Dispatchers.IO) {
         val found = LinkedHashMap<String, ExternalVolumeInfo>()
         val sm = context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
+
+        // Map UUID -> /mnt/media_rw/<UUID> when root is available
+        val rootMediaRwMap = resolveRootMediaRwMounts()
 
         if (sm != null) {
             runCatching {
@@ -146,20 +169,23 @@ class ExternalDriveTurboEngine(private val context: Context) {
                         if (!uuid.isNullOrBlank()) File("/storage/$uuid") else null
                     }
                     val path = dir?.absolutePath
+                    val uuid = vol.uuid ?: dir?.name
+                    val zeroFuse = uuid?.let { rootMediaRwMap[it.uppercase()] }
                     val label = runCatching { vol.getDescription(context) }.getOrNull()
                         ?.takeIf { it.isNotBlank() }
                         ?: dir?.name
                         ?: "USB / SD Drive"
                     val (total, free) = statVolume(dir)
-                    val writable = dir != null && dir.exists() && dir.canWrite()
-                    val key = path ?: vol.uuid ?: label
+                    val writable = (dir != null && dir.exists() && dir.canWrite()) || zeroFuse != null
+                    val key = path ?: uuid ?: label
                     found[key] = ExternalVolumeInfo(
                         id = key,
                         label = label,
                         rootPath = path,
                         totalBytes = total,
                         freeBytes = free,
-                        isWritableDirectly = writable
+                        isWritableDirectly = writable,
+                        zeroFusePath = zeroFuse
                     )
                 }
             }
@@ -174,21 +200,72 @@ class ExternalDriveTurboEngine(private val context: Context) {
                 val abs = child.absolutePath
                 if (!found.containsKey(abs)) {
                     val (total, free) = statVolume(child)
-                    if (total > 0L) {
+                    val zeroFuse = rootMediaRwMap[name.uppercase()]
+                    if (total > 0L || zeroFuse != null) {
                         found[abs] = ExternalVolumeInfo(
                             id = abs,
                             label = "External Drive ($name)",
                             rootPath = abs,
                             totalBytes = total,
                             freeBytes = free,
-                            isWritableDirectly = child.canWrite()
+                            isWritableDirectly = child.canWrite() || zeroFuse != null,
+                            zeroFusePath = zeroFuse
                         )
                     }
                 }
             }
         }
 
-        return found.values.toList()
+        found.values.toList()
+    }
+
+    private suspend fun resolveRootMediaRwMounts(): Map<String, String> {
+        val rm = rootManager ?: return emptyMap()
+        if (!rm.checkRootAccessFast()) return emptyMap()
+        val out = rm.runRootCommand(
+            "grep ' /mnt/media_rw/' /proc/mounts 2>/dev/null | awk '{print \$2}'",
+            timeoutSeconds = 5
+        ).stdout
+        val map = HashMap<String, String>()
+        out.lineSequence().forEach { raw ->
+            val mnt = raw.trim().trimEnd('/')
+            if (mnt.startsWith("/mnt/media_rw/")) {
+                val uuid = mnt.substringAfterLast('/')
+                if (uuid.isNotBlank() && uuid != "emulated") {
+                    map[uuid.uppercase()] = mnt
+                }
+            }
+        }
+        return map
+    }
+
+    /**
+     * Optimizes the USB block device queue in sysfs for maximum sequential pendrive/SSD throughput:
+     * raises `read_ahead_kb` to 2048 KB, `nr_requests` to 256, aligns `max_sectors_kb` up to 1024 KB,
+     * and sets `mq-deadline` / `none` scheduler so large writes don't fragment into tiny USB packets.
+     */
+    private suspend fun tuneUsbBlockDeviceForMount(zeroFuseMountPath: String) {
+        val rm = rootManager ?: return
+        val mntQ = rm.shellQuote(zeroFuseMountPath)
+        val cmd = """
+            DEV=${'$'}(awk -v m=$mntQ '$2 == m {print $1; exit}' /proc/mounts 2>/dev/null)
+            [ -n "${'$'}DEV" ] || exit 0
+            BASE=${'$'}(basename "${'$'}DEV" | sed -E 's/p?[0-9]+$//')
+            Q="/sys/block/${'$'}BASE/queue"
+            [ -d "${'$'}Q" ] || exit 0
+            echo 2048 > "${'$'}Q/read_ahead_kb" 2>/dev/null || true
+            echo 256 > "${'$'}Q/nr_requests" 2>/dev/null || true
+            HW_MAX=${'$'}(cat "${'$'}Q/max_hw_sectors_kb" 2>/dev/null || echo 512)
+            TARGET=1024
+            if [ "${'$'}HW_MAX" -gt 0 ] 2>/dev/null && [ "${'$'}HW_MAX" -lt "${'$'}TARGET" ]; then TARGET="${'$'}HW_MAX"; fi
+            echo "${'$'}TARGET" > "${'$'}Q/max_sectors_kb" 2>/dev/null || true
+            if grep -q 'mq-deadline' "${'$'}Q/scheduler" 2>/dev/null; then
+                echo mq-deadline > "${'$'}Q/scheduler" 2>/dev/null || true
+            elif grep -q 'none' "${'$'}Q/scheduler" 2>/dev/null; then
+                echo none > "${'$'}Q/scheduler" 2>/dev/null || true
+            fi
+        """.trimIndent()
+        rm.runRootCommand(cmd, timeoutSeconds = 5)
     }
 
     private fun statVolume(dir: File?): Pair<Long, Long> {
@@ -206,7 +283,8 @@ class ExternalDriveTurboEngine(private val context: Context) {
         val lastModified: Long,
         val mimeType: String,
         val localFile: File? = null,
-        val contentUri: Uri? = null
+        val contentUri: Uri? = null,
+        val rootPath: String? = null
     )
 
     suspend fun runCopyJob(config: ExternalCopyJobConfig) = withContext(Dispatchers.IO) {
@@ -219,12 +297,42 @@ class ExternalDriveTurboEngine(private val context: Context) {
             status = ExternalCopyStatus.SCANNING,
             direction = config.direction,
             driveLabel = driveLabel,
-            statusBanner = "Scanning source files & checking Delta Sync rules...",
+            statusBanner = "Scanning source files & preparing Zero-FUSE I/O...",
             startedAtMs = startedAt
         )
 
+        val rm = rootManager
+        val rootAvailable = rm != null && rm.checkRootAccessFast()
+        val resolvedZeroFuseDrive: String? = if (rootAvailable) {
+            config.driveVolume.zeroFusePath ?: run {
+                val rp = config.driveVolume.rootPath
+                if (!rp.isNullOrBlank() && rp.startsWith("/storage/")) {
+                    val uuid = rp.removePrefix("/storage/").substringBefore('/')
+                    val candidate = "/mnt/media_rw/$uuid"
+                    val exists = rm.runRootCommand("[ -d ${rm.shellQuote(candidate)} ] && echo OK", timeoutSeconds = 4)
+                        .stdout.trim() == "OK"
+                    if (exists) candidate else null
+                } else null
+            }
+        } else null
+
+        val useZeroFuseRoot = rootAvailable &&
+            resolvedZeroFuseDrive != null &&
+            config.sourceSafTreeUri.isNullOrBlank() &&
+            config.sourcePaths.none { it.startsWith("content://") }
+
+        val boostSession = if (useZeroFuseRoot && rm != null) {
+            tuneUsbBlockDeviceForMount(resolvedZeroFuseDrive!!)
+            rm.boostTransferProcessPriority()
+        } else null
+
         try {
-            val items = collectSourceItems(config)
+            val items = if (useZeroFuseRoot && rm != null && resolvedZeroFuseDrive != null) {
+                collectSourceItemsRootZeroFuse(config, rm, resolvedZeroFuseDrive)
+            } else {
+                collectSourceItems(config)
+            }
+
             if (items.isEmpty()) {
                 _state.value = _state.value.copy(
                     status = ExternalCopyStatus.FAILED,
@@ -292,6 +400,275 @@ class ExternalDriveTurboEngine(private val context: Context) {
                 }
             }
 
+            // ZERO-FUSE KERNEL-NATIVE ROOT FAST PATH (bypasses Android MediaProvider FUSE 100%)
+            if (useZeroFuseRoot && rm != null && resolvedZeroFuseDrive != null) {
+                val destRootPath = when (config.direction) {
+                    ExternalCopyDirection.PHONE_TO_DRIVE ->
+                        "${resolvedZeroFuseDrive.trimEnd('/')}/${config.driveSubfolderName.trim('/')}"
+                    ExternalCopyDirection.DRIVE_TO_PHONE ->
+                        rm.toRootStoragePath(config.phoneDestinationDir.absolutePath)
+                }
+                val isDestExternal = config.direction == ExternalCopyDirection.PHONE_TO_DRIVE
+                rm.runRootCommand("mkdir -p ${rm.shellQuote(destRootPath)}", timeoutSeconds = 8)
+
+                // Pre-scan destination metadata in ONE fast root command for instant Delta Sync!
+                val dstMeta = HashMap<String, Pair<Long, Long>>()
+                if (config.conflictPolicy != ConflictPolicy.KEEP_BOTH) {
+                    val scanOut = rm.runRootCommand(
+                        "cd ${rm.shellQuote(destRootPath)} && find . -type f ! -name '*.lp_otg_part' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true",
+                        timeoutSeconds = 60
+                    ).stdout
+                    scanOut.lineSequence().forEach { line ->
+                        val p1 = line.indexOf('|')
+                        if (p1 <= 0) return@forEach
+                        val p2 = line.indexOf('|', p1 + 1)
+                        if (p2 <= p1 + 1) return@forEach
+                        val sz = line.substring(0, p1).toLongOrNull() ?: return@forEach
+                        val mt = line.substring(p1 + 1, p2).toLongOrNull() ?: return@forEach
+                        val rel = line.substring(p2 + 1).removePrefix("./")
+                        if (rel.isNotBlank()) dstMeta[rel] = sz to mt
+                    }
+                }
+
+                // Separate skipped items, small-file batch candidates (when verifySha256 == false), and streamed items
+                val pendingSmall = mutableListOf<CopySourceItem>()
+                val pendingLarge = mutableListOf<CopySourceItem>()
+
+                for (item in items) {
+                    val safeRel = item.relativePath.trimStart('/').replace("..", "_")
+                    val existing = dstMeta[safeRel]
+                    val shouldSkip = existing != null && when (config.conflictPolicy) {
+                        ConflictPolicy.SKIP_IDENTICAL -> {
+                            val sameSize = existing.first == item.size
+                            val itemSec = item.lastModified / 1000L
+                            val sameTime = itemSec <= 0L || abs(existing.second - itemSec) <= 3L
+                            sameSize && sameTime
+                        }
+                        ConflictPolicy.OVERWRITE_IF_NEWER -> {
+                            val itemSec = item.lastModified / 1000L
+                            existing.first == item.size && itemSec > 0L && existing.second >= itemSec - 3L
+                        }
+                        ConflictPolicy.KEEP_BOTH -> false
+                    }
+                    if (shouldSkip) {
+                        skippedFiles++
+                        completedFiles++
+                        transferredBytes += item.size
+                    } else if (!config.verifySha256 &&
+                        config.conflictPolicy != ConflictPolicy.KEEP_BOTH &&
+                        item.size <= ROOT_SMALL_BATCH_THRESHOLD &&
+                        item.rootPath != null
+                    ) {
+                        pendingSmall.add(item)
+                    } else {
+                        pendingLarge.add(item)
+                    }
+                }
+
+                if (skippedFiles > 0) {
+                    pushProgress(
+                        status = ExternalCopyStatus.COPYING,
+                        fileName = "Delta Sync",
+                        banner = "Zero-FUSE Kernel Copy • Skipped $skippedFiles identical file(s)",
+                        force = true
+                    )
+                }
+
+                // 1) Sequential Zero-FUSE tar batching for small files (avoids per-file su spawn & FAT/exFAT thrashing)
+                if (pendingSmall.isNotEmpty()) {
+                    // Group by common parent root so relative paths land cleanly under destRootPath
+                    val batches = mutableListOf<List<CopySourceItem>>()
+                    var curBatch = mutableListOf<CopySourceItem>()
+                    var curBytes = 0L
+                    for (it in pendingSmall) {
+                        curBatch.add(it)
+                        curBytes += it.size
+                        if (curBatch.size >= ROOT_BATCH_MAX_FILES || curBytes >= ROOT_BATCH_MAX_BYTES) {
+                            batches.add(curBatch)
+                            curBatch = mutableListOf()
+                            curBytes = 0L
+                        }
+                    }
+                    if (curBatch.isNotEmpty()) batches.add(curBatch)
+
+                    for (batch in batches) {
+                        if (!isActive || cancelRequested.get()) {
+                            _state.value = _state.value.copy(
+                                status = ExternalCopyStatus.CANCELLED,
+                                statusBanner = "USB copy cancelled — Delta Sync preserves copied files",
+                                completedAtMs = System.currentTimeMillis()
+                            )
+                            return@withContext
+                        }
+                        if (pauseRequested.get()) {
+                            _state.value = _state.value.copy(
+                                status = ExternalCopyStatus.PAUSED,
+                                statusBanner = "Paused at ${NetworkUtils.formatBytes(transferredBytes)} — tap Resume to continue",
+                                completedAtMs = null
+                            )
+                            return@withContext
+                        }
+
+                        val batchBytes = batch.sumOf { it.size }
+                        pushProgress(
+                            status = ExternalCopyStatus.COPYING,
+                            fileName = batch.first().relativePath,
+                            banner = "Zero-FUSE Batch (${batch.size} files)...",
+                            force = true
+                        )
+
+                        val ok = copySmallBatchZeroFuse(
+                            rm = rm,
+                            batch = batch,
+                            destRootPath = destRootPath,
+                            isDestExternal = isDestExternal
+                        )
+                        if (ok) {
+                            completedFiles += batch.size
+                            transferredBytes += batchBytes
+                        } else {
+                            // Fall back to per-file kernel copy if any path had special characters
+                            for (single in batch) {
+                                pendingLarge.add(single)
+                            }
+                        }
+                        pushProgress(
+                            status = ExternalCopyStatus.COPYING,
+                            fileName = batch.last().relativePath,
+                            banner = "Zero-FUSE Kernel Copy • ${completedFiles}/${items.size} files",
+                            force = true
+                        )
+                    }
+                }
+
+                // 2) Sequential Kernel-Native `cp` / resumable `dd` for large files (zero JVM buffer copies!)
+                for (item in pendingLarge) {
+                    if (!isActive || cancelRequested.get()) {
+                        _state.value = _state.value.copy(
+                            status = ExternalCopyStatus.CANCELLED,
+                            statusBanner = "USB copy cancelled — partial .lp_otg_part checkpoint kept",
+                            completedAtMs = System.currentTimeMillis()
+                        )
+                        return@withContext
+                    }
+                    if (pauseRequested.get()) {
+                        _state.value = _state.value.copy(
+                            status = ExternalCopyStatus.PAUSED,
+                            statusBanner = "Paused at ${NetworkUtils.formatBytes(transferredBytes)} — tap Resume to continue",
+                            completedAtMs = null
+                        )
+                        return@withContext
+                    }
+
+                    pushProgress(
+                        status = ExternalCopyStatus.COPYING,
+                        fileName = item.relativePath,
+                        banner = "Zero-FUSE Kernel Copy: ${item.fileName}",
+                        force = true
+                    )
+
+                    val outcome = copyToZeroFuseRootFile(
+                        rm = rm,
+                        item = item,
+                        destRootPath = destRootPath,
+                        policy = config.conflictPolicy,
+                        verifySha256 = config.verifySha256,
+                        isDestExternal = isDestExternal,
+                        onProgress = { inFlight, verifying ->
+                            pushProgress(
+                                status = if (verifying) ExternalCopyStatus.VERIFYING else ExternalCopyStatus.COPYING,
+                                fileName = item.relativePath,
+                                banner = if (verifying) "Verifying SHA-256 (native): ${item.fileName}"
+                                else "Zero-FUSE Kernel Copy: ${item.fileName}",
+                                inFlightBytes = inFlight
+                            )
+                        }
+                    )
+                    when (outcome) {
+                        FileCopyOutcome.SKIPPED -> {
+                            skippedFiles++
+                            completedFiles++
+                            transferredBytes += item.size
+                        }
+                        FileCopyOutcome.COPIED_UNVERIFIED -> {
+                            completedFiles++
+                            transferredBytes += item.size
+                        }
+                        FileCopyOutcome.COPIED_VERIFIED -> {
+                            completedFiles++
+                            verifiedFiles++
+                            transferredBytes += item.size
+                        }
+                        FileCopyOutcome.RESUMED_VERIFIED -> {
+                            completedFiles++
+                            verifiedFiles++
+                            resumedFiles++
+                            transferredBytes += item.size
+                        }
+                        FileCopyOutcome.RESUMED_UNVERIFIED -> {
+                            completedFiles++
+                            resumedFiles++
+                            transferredBytes += item.size
+                        }
+                        FileCopyOutcome.PAUSED -> {
+                            _state.value = _state.value.copy(
+                                status = ExternalCopyStatus.PAUSED,
+                                statusBanner = "Paused mid-file — exact checkpoint saved on drive"
+                            )
+                            return@withContext
+                        }
+                        FileCopyOutcome.CANCELLED -> {
+                            _state.value = _state.value.copy(
+                                status = ExternalCopyStatus.CANCELLED,
+                                statusBanner = "Cancelled — partial checkpoint kept for resume",
+                                completedAtMs = System.currentTimeMillis()
+                            )
+                            return@withContext
+                        }
+                        FileCopyOutcome.FAILED -> {
+                            failedFiles++
+                        }
+                    }
+                }
+
+                // Single clean flush at the end of the job so pendrive doesn't stall between files
+                pushProgress(
+                    status = ExternalCopyStatus.COPYING,
+                    fileName = "Flushing USB write cache...",
+                    banner = "Finalizing USB drive write cache (sync)...",
+                    force = true
+                )
+                rm.runRootCommand("sync", timeoutSeconds = 60)
+                if (!isDestExternal) {
+                    rm.runRootCommand(
+                        "chown -R media_rw:media_rw ${rm.shellQuote(destRootPath)} >/dev/null 2>&1 || true",
+                        timeoutSeconds = 20
+                    )
+                }
+
+                val doneAt = System.currentTimeMillis()
+                val summary = buildString {
+                    append("Done (Zero-FUSE): $completedFiles/${items.size} files")
+                    if (skippedFiles > 0) append(" • $skippedFiles skipped")
+                    if (verifiedFiles > 0) append(" • $verifiedFiles SHA-256 verified")
+                    if (resumedFiles > 0) append(" • $resumedFiles resumed")
+                    if (failedFiles > 0) append(" • $failedFiles failed")
+                }
+                _state.value = _state.value.copy(
+                    status = if (failedFiles > 0 && completedFiles == 0) ExternalCopyStatus.FAILED else ExternalCopyStatus.COMPLETED,
+                    completedFiles = completedFiles,
+                    skippedFiles = skippedFiles,
+                    verifiedFiles = verifiedFiles,
+                    resumedFiles = resumedFiles,
+                    failedFiles = failedFiles,
+                    transferredBytes = transferredBytes,
+                    statusBanner = summary,
+                    completedAtMs = doneAt
+                )
+                return@withContext
+            }
+
+            // NON-ROOT DIRECT ZERO-COPY / SAF FALLBACK
             val directDestRoot: File? = when (config.direction) {
                 ExternalCopyDirection.PHONE_TO_DRIVE -> {
                     val p = config.driveVolume.rootPath
@@ -321,7 +698,7 @@ class ExternalDriveTurboEngine(private val context: Context) {
                 return@withContext
             }
 
-            val buffer = ByteArray(1024 * 1024) // 1 MB high-speed streaming buffer
+            val buffer = ByteArray(IO_BUFFER_BYTES) // 4 MB high-speed streaming buffer
             val safDirCache = HashMap<String, String>() // relative dir -> documentId
 
             for (item in items) {
@@ -493,6 +870,11 @@ class ExternalDriveTurboEngine(private val context: Context) {
                 errorMessage = e.message ?: "I/O error while accessing external drive",
                 completedAtMs = System.currentTimeMillis()
             )
+        } finally {
+            activeRootProcess.set(null)
+            if (boostSession != null && rm != null) {
+                runCatching { rm.restoreTransferProcessPriority(boostSession) }
+            }
         }
     }
 
@@ -505,6 +887,267 @@ class ExternalDriveTurboEngine(private val context: Context) {
         PAUSED,
         CANCELLED,
         FAILED
+    }
+
+    /**
+     * Collects source files using Zero-FUSE root paths (`/data/media/0` and `/mnt/media_rw/<UUID>`)
+     * in a single fast `find -exec stat` pass.
+     */
+    private suspend fun collectSourceItemsRootZeroFuse(
+        config: ExternalCopyJobConfig,
+        rm: RootTurboManager,
+        zeroFuseDriveRoot: String
+    ): List<CopySourceItem> {
+        val out = mutableListOf<CopySourceItem>()
+        val roots = if (config.direction == ExternalCopyDirection.DRIVE_TO_PHONE && config.sourcePaths.isEmpty()) {
+            listOf(zeroFuseDriveRoot)
+        } else {
+            config.sourcePaths.map { raw ->
+                val mapped = rm.toRootStoragePath(raw)
+                val volRoot = config.driveVolume.rootPath
+                if (!volRoot.isNullOrBlank() && mapped.startsWith(volRoot)) {
+                    zeroFuseDriveRoot.trimEnd('/') + mapped.removePrefix(volRoot.trimEnd('/'))
+                } else {
+                    mapped
+                }
+            }
+        }
+
+        for (root in roots) {
+            val cleanRoot = root.trimEnd('/')
+            val rootQ = rm.shellQuote(cleanRoot)
+            val baseName = cleanRoot.substringAfterLast('/').ifBlank { "Root" }
+            val probe = rm.runRootCommand(
+                "if [ -f $rootQ ]; then stat -c 'F|%s|%Y' $rootQ 2>/dev/null; elif [ -d $rootQ ]; then echo 'D'; fi",
+                timeoutSeconds = 8
+            ).stdout.trim()
+
+            if (probe.startsWith("F|")) {
+                val parts = probe.split('|')
+                val sz = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+                val mtSec = parts.getOrNull(2)?.toLongOrNull() ?: 0L
+                out.add(
+                    CopySourceItem(
+                        relativePath = baseName,
+                        fileName = baseName,
+                        size = sz,
+                        lastModified = mtSec * 1000L,
+                        mimeType = guessMimeType(baseName),
+                        rootPath = cleanRoot
+                    )
+                )
+            } else if (probe == "D") {
+                val scan = rm.runRootCommand(
+                    "cd $rootQ && find . -type f ! -name '*.lp_otg_part' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true",
+                    timeoutSeconds = 90
+                ).stdout
+                scan.lineSequence().forEach { line ->
+                    if (out.size >= 40_000) return@forEach
+                    val p1 = line.indexOf('|')
+                    if (p1 <= 0) return@forEach
+                    val p2 = line.indexOf('|', p1 + 1)
+                    if (p2 <= p1 + 1) return@forEach
+                    val sz = line.substring(0, p1).toLongOrNull() ?: return@forEach
+                    val mtSec = line.substring(p1 + 1, p2).toLongOrNull() ?: return@forEach
+                    val rel = line.substring(p2 + 1).removePrefix("./")
+                    if (rel.isBlank() || rel.contains('\n') || rel.contains('\r')) return@forEach
+                    val fileName = rel.substringAfterLast('/')
+                    out.add(
+                        CopySourceItem(
+                            relativePath = "$baseName/$rel",
+                            fileName = fileName,
+                            size = sz,
+                            lastModified = mtSec * 1000L,
+                            mimeType = guessMimeType(fileName),
+                            rootPath = "$cleanRoot/$rel"
+                        )
+                    )
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Copies a batch of small files sequentially in a single root shell script without spawning
+     * a new `su` process per file, preserving directory layout and timestamps.
+     */
+    private suspend fun copySmallBatchZeroFuse(
+        rm: RootTurboManager,
+        batch: List<CopySourceItem>,
+        destRootPath: String,
+        isDestExternal: Boolean
+    ): Boolean {
+        val sb = StringBuilder()
+        val createdDirs = HashSet<String>()
+        for (item in batch) {
+            val src = item.rootPath ?: return false
+            val safeRel = item.relativePath.trimStart('/').replace("..", "_")
+            val dst = "${destRootPath.trimEnd('/')}/$safeRel"
+            val parent = dst.substringBeforeLast('/')
+            if (createdDirs.add(parent)) {
+                sb.append("mkdir -p ").append(rm.shellQuote(parent)).append('\n')
+            }
+            // cp -f uses kernel copy_file_range/sendfile in Android toybox!
+            sb.append("cp -f ").append(rm.shellQuote(src)).append(' ').append(rm.shellQuote(dst)).append(" || exit 1\n")
+            if (!isDestExternal) {
+                sb.append("touch -r ").append(rm.shellQuote(src)).append(' ').append(rm.shellQuote(dst)).append(" 2>/dev/null || true\n")
+            }
+        }
+        val b64 = Base64.encodeToString(sb.toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val tmpScript = "/data/local/tmp/lp_otg_batch_${android.os.Process.myPid()}_${System.nanoTime()}.sh"
+        val res = rm.runRootCommand(
+            "echo '$b64' | base64 -d > '$tmpScript' && sh '$tmpScript'; RC=\$?; rm -f '$tmpScript'; exit \$RC",
+            timeoutSeconds = 300
+        )
+        return res.exitCode == 0
+    }
+
+    /**
+     * Copies a single file directly in kernel space via root Zero-FUSE (`/data/media/0` <-> `/mnt/media_rw/<UUID>`):
+     * - Fresh copy uses native `cp -f` (Linux `copy_file_range`/`sendfile` — ZERO JVM heap copies!)
+     * - Resumed copy aligns to 4 MB boundary and uses `dd bs=4194304 skip=N seek=N conv=notrunc`
+     * - Streams live `P|<bytes>` progress every 300 ms from the SAME shell so speed & % update smoothly!
+     */
+    private suspend fun copyToZeroFuseRootFile(
+        rm: RootTurboManager,
+        item: CopySourceItem,
+        destRootPath: String,
+        policy: ConflictPolicy,
+        verifySha256: Boolean,
+        isDestExternal: Boolean,
+        onProgress: (Long, Boolean) -> Unit
+    ): FileCopyOutcome {
+        val srcPath = item.rootPath ?: item.localFile?.let { rm.toRootStoragePath(it.absolutePath) }
+            ?: return FileCopyOutcome.FAILED
+        val safeRel = item.relativePath.trimStart('/').replace("..", "_")
+        var destPath = "${destRootPath.trimEnd('/')}/$safeRel"
+        val parentDir = destPath.substringBeforeLast('/')
+
+        if (policy == ConflictPolicy.KEEP_BOTH) {
+            val probe = rm.runRootCommand("[ -e ${rm.shellQuote(destPath)} ] && echo EX", timeoutSeconds = 4).stdout.trim()
+            if (probe == "EX") {
+                val name = destPath.substringAfterLast('/')
+                val dot = name.lastIndexOf('.')
+                val stamp = System.currentTimeMillis() % 100_000
+                val unique = if (dot > 0) "${name.substring(0, dot)}_$stamp${name.substring(dot)}" else "${name}_$stamp"
+                destPath = "$parentDir/$unique"
+            }
+        }
+
+        val partPath = "$destPath.lp_otg_part"
+        val partQ = rm.shellQuote(partPath)
+        val srcQ = rm.shellQuote(srcPath)
+        val dstQ = rm.shellQuote(destPath)
+        val parentQ = rm.shellQuote(parentDir)
+
+        // Check if partial checkpoint exists for resumable dd
+        val partSize = rm.runRootCommand(
+            "if [ -f $partQ ]; then stat -c %s $partQ 2>/dev/null || echo 0; else echo 0; fi",
+            timeoutSeconds = 4
+        ).stdout.trim().toLongOrNull() ?: 0L
+
+        val resumeBlocks = if (partSize in RESUME_BLOCK_BYTES until item.size) {
+            partSize / RESUME_BLOCK_BYTES
+        } else 0L
+        val wasResumed = resumeBlocks > 0L
+
+        val copyCmd = if (wasResumed) {
+            val alignedBytes = resumeBlocks * RESUME_BLOCK_BYTES
+            "truncate -s $alignedBytes $partQ 2>/dev/null || true; dd if=$srcQ of=$partQ bs=$RESUME_BLOCK_BYTES skip=$resumeBlocks seek=$resumeBlocks conv=notrunc 2>/dev/null"
+        } else {
+            "rm -f $partQ; cp -f $srcQ $partQ 2>/dev/null"
+        }
+
+        val script = """
+            mkdir -p $parentQ || exit 2
+            CP_PID=""
+            trap 'if [ -n "${'$'}CP_PID" ]; then kill -TERM "${'$'}CP_PID" 2>/dev/null; fi; exit 130' TERM INT
+            ($copyCmd) &
+            CP_PID=${'$'}!
+            while kill -0 "${'$'}CP_PID" 2>/dev/null; do
+                SZ=${'$'}(stat -c %s $partQ 2>/dev/null || echo 0)
+                echo "P|${'$'}SZ"
+                sleep 0.3
+            done
+            wait "${'$'}CP_PID"
+            EC=${'$'}?
+            FINAL_SZ=${'$'}(stat -c %s $partQ 2>/dev/null || echo 0)
+            echo "D|${'$'}EC|${'$'}FINAL_SZ"
+            exit ${'$'}EC
+        """.trimIndent()
+
+        var copyExitCode = -1
+        val proc = rm.buildRootProcess(script).redirectErrorStream(true).start()
+        activeRootProcess.set(proc)
+        try {
+            BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                while (true) {
+                    if (cancelRequested.get()) {
+                        proc.destroyForcibly()
+                        return FileCopyOutcome.CANCELLED
+                    }
+                    if (pauseRequested.get()) {
+                        proc.destroy()
+                        return FileCopyOutcome.PAUSED
+                    }
+                    val line = reader.readLine() ?: break
+                    when {
+                        line.startsWith("P|") -> {
+                            val bytes = line.substring(2).trim().toLongOrNull() ?: 0L
+                            onProgress(bytes.coerceAtMost(item.size), false)
+                        }
+                        line.startsWith("D|") -> {
+                            val parts = line.split('|')
+                            copyExitCode = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: -1
+                            val finalSz = parts.getOrNull(2)?.trim()?.toLongOrNull() ?: item.size
+                            onProgress(finalSz.coerceAtMost(item.size), false)
+                        }
+                    }
+                }
+            }
+            val waitCode = proc.waitFor()
+            if (copyExitCode < 0) copyExitCode = waitCode
+        } catch (_: IOException) {
+            if (cancelRequested.get()) return FileCopyOutcome.CANCELLED
+            if (pauseRequested.get()) return FileCopyOutcome.PAUSED
+            return FileCopyOutcome.FAILED
+        } finally {
+            activeRootProcess.compareAndSet(proc, null)
+            runCatching { proc.destroy() }
+        }
+
+        if (cancelRequested.get()) return FileCopyOutcome.CANCELLED
+        if (pauseRequested.get()) return FileCopyOutcome.PAUSED
+        if (copyExitCode != 0) return FileCopyOutcome.FAILED
+
+        // Optional hardware-accelerated native SHA-256 verification
+        if (verifySha256) {
+            onProgress(item.size, true)
+            val srcHash = rm.computeRootSha256(srcPath)
+            val dstHash = rm.computeRootSha256(partPath)
+            if (srcHash == null || dstHash == null || srcHash != dstHash) {
+                rm.runRootCommand("rm -f $partQ", timeoutSeconds = 5)
+                return FileCopyOutcome.FAILED
+            }
+        }
+
+        val commitRes = rm.runRootCommand(
+            "mv -f $partQ $dstQ && (touch -r $srcQ $dstQ 2>/dev/null || true)",
+            timeoutSeconds = 12
+        )
+        if (commitRes.exitCode != 0) return FileCopyOutcome.FAILED
+
+        if (!isDestExternal) {
+            rm.runRootCommand("chown media_rw:media_rw $dstQ 2>/dev/null || true", timeoutSeconds = 5)
+        }
+
+        return when {
+            wasResumed && verifySha256 -> FileCopyOutcome.RESUMED_VERIFIED
+            wasResumed -> FileCopyOutcome.RESUMED_UNVERIFIED
+            verifySha256 -> FileCopyOutcome.COPIED_VERIFIED
+            else -> FileCopyOutcome.COPIED_UNVERIFIED
+        }
     }
 
     private fun copyToDirectFile(
@@ -525,7 +1168,7 @@ class ExternalDriveTurboEngine(private val context: Context) {
                 ConflictPolicy.SKIP_IDENTICAL -> {
                     val sameSize = destFile.length() == item.size
                     val sameTime = item.lastModified <= 0L ||
-                        kotlin.math.abs(destFile.lastModified() - item.lastModified) <= 2_500L
+                        abs(destFile.lastModified() - item.lastModified) <= 2_500L
                     if (sameSize && sameTime) return FileCopyOutcome.SKIPPED
                 }
                 ConflictPolicy.OVERWRITE_IF_NEWER -> {
@@ -552,7 +1195,30 @@ class ExternalDriveTurboEngine(private val context: Context) {
         val srcDigest = if (verifySha256 && !wasResumed) MessageDigest.getInstance("SHA-256") else null
 
         val writtenOk = runCatching {
-            if (item.localFile != null && offset > 0L) {
+            // Zero-Copy FileChannel.transferTo fast path when copying local file without inline hashing
+            if (item.localFile != null && !verifySha256) {
+                FileInputStream(item.localFile).channel.use { inCh ->
+                    RandomAccessFile(partFile, "rw").channel.use { outCh ->
+                        if (offset > 0L) {
+                            inCh.position(offset)
+                            outCh.position(offset)
+                        } else {
+                            outCh.truncate(0L)
+                        }
+                        var copied = offset
+                        val total = item.size
+                        while (copied < total) {
+                            if (cancelRequested.get()) return FileCopyOutcome.CANCELLED
+                            if (pauseRequested.get()) return FileCopyOutcome.PAUSED
+                            val chunk = minOf(ZERO_COPY_CHUNK_BYTES, total - copied)
+                            val transferred = inCh.transferTo(copied, chunk, outCh)
+                            if (transferred <= 0L) break
+                            copied += transferred
+                            onProgress(copied, false)
+                        }
+                    }
+                }
+            } else if (item.localFile != null && offset > 0L) {
                 RandomAccessFile(item.localFile, "r").use { rafIn ->
                     rafIn.seek(offset)
                     FileOutputStream(partFile, true).use { fos ->
@@ -567,7 +1233,6 @@ class ExternalDriveTurboEngine(private val context: Context) {
                             onProgress(copied, false)
                         }
                         fos.flush()
-                        runCatching { fos.fd.sync() }
                     }
                 }
             } else {
@@ -588,7 +1253,6 @@ class ExternalDriveTurboEngine(private val context: Context) {
                             onProgress(copied, false)
                         }
                         fos.flush()
-                        runCatching { fos.fd.sync() }
                     }
                 }
             }
@@ -681,7 +1345,7 @@ class ExternalDriveTurboEngine(private val context: Context) {
                 ConflictPolicy.SKIP_IDENTICAL -> {
                     val sameSize = existSize == item.size
                     val sameTime = item.lastModified <= 0L || existMtime <= 0L ||
-                        kotlin.math.abs(existMtime - item.lastModified) <= 2_500L
+                        abs(existMtime - item.lastModified) <= 2_500L
                     if (sameSize && sameTime) return FileCopyOutcome.SKIPPED
                     runCatching {
                         DocumentsContract.deleteDocument(

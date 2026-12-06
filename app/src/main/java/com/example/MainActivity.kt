@@ -229,6 +229,12 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     val isLoadingSsaidBackups by viewModel.isLoadingSsaidBackups.collectAsStateWithLifecycle()
     val appSsaidJobState by viewModel.appSsaidJobState.collectAsStateWithLifecycle()
     val directAppStreamState by viewModel.directAppStreamState.collectAsStateWithLifecycle()
+    val usbBackupDrives by viewModel.usbBackupDrives.collectAsStateWithLifecycle()
+    val selectedUsbBackupDrive by viewModel.selectedUsbBackupDrive.collectAsStateWithLifecycle()
+    val isScanningUsbDrives by viewModel.isScanningUsbDrives.collectAsStateWithLifecycle()
+    val usbBackupSnapshots by viewModel.usbBackupSnapshots.collectAsStateWithLifecycle()
+    val isScanningUsbSnapshots by viewModel.isScanningUsbSnapshots.collectAsStateWithLifecycle()
+    val usbBackupTransferState by viewModel.usbBackupTransferState.collectAsStateWithLifecycle()
     val remotePeerBackups by viewModel.remotePeerBackups.collectAsStateWithLifecycle()
     val isLoadingRemotePeerBackups by viewModel.isLoadingRemotePeerBackups.collectAsStateWithLifecycle()
     val remotePeerBackupsSourceIp by viewModel.remotePeerBackupsSourceIp.collectAsStateWithLifecycle()
@@ -304,12 +310,14 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
         }
     }
 
-    // Keep the device screen on while any transfer (standard, Root Turbo, or Zero-Temp App Stream) is active
+    // Keep the device screen on while any transfer (standard, Root Turbo, Zero-Temp App Stream, or USB SSD) is active
     val isTransferInProgress = remember(
         activeSendSession?.status,
         activeReceiveSession?.status,
         rootTurboState.isRunning,
-        directAppStreamState.isRunning
+        directAppStreamState.isRunning,
+        appSsaidJobState.isRunning,
+        usbBackupTransferState.isRunning
     ) {
         val inProgressStates = setOf(
             SessionStatus.ACTIVE,
@@ -320,7 +328,9 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
         (activeSendSession?.status in inProgressStates) ||
             (activeReceiveSession?.status in inProgressStates) ||
             rootTurboState.isRunning ||
-            directAppStreamState.isRunning
+            directAppStreamState.isRunning ||
+            appSsaidJobState.isRunning ||
+            usbBackupTransferState.isRunning
     }
 
     DisposableEffect(context, isTransferInProgress) {
@@ -642,6 +652,20 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                                 currentTab = PulseTab.SEND
                             },
                             onRebootDeviceForSsaid = viewModel::rebootDeviceForSsaid,
+                            usbBackupDrives = usbBackupDrives,
+                            selectedUsbBackupDrive = selectedUsbBackupDrive,
+                            isScanningUsbDrives = isScanningUsbDrives,
+                            usbBackupSnapshots = usbBackupSnapshots,
+                            isScanningUsbSnapshots = isScanningUsbSnapshots,
+                            usbBackupTransferState = usbBackupTransferState,
+                            onRefreshUsbDrives = viewModel::refreshUsbBackupDrives,
+                            onSelectUsbDrive = viewModel::selectUsbBackupDrive,
+                            onEjectUsbDrive = viewModel::ejectUsbBackupDrive,
+                            onRefreshUsbSnapshots = viewModel::scanSnapshotsOnSelectedUsbDrive,
+                            onStartExternalUsbBackup = viewModel::startExternalUsbBackup,
+                            onStartExternalUsbRestore = viewModel::startExternalUsbSelectiveRestore,
+                            onCancelExternalUsbTransfer = viewModel::cancelExternalUsbTransfer,
+                            onBackupAppsToUsbDrive = viewModel::startAppSsaidBackupToUsbDrive,
                             rootTurboBuffersEnabled = settings.rootTurboEnabled,
                             useRootInNormalMode = settings.useRootInNormalMode,
                             onUpdateRootTurboEnabled = viewModel::updateRootTurboEnabled,

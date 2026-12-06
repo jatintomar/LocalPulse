@@ -50,6 +50,7 @@ import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.rounded.Wifi
@@ -113,6 +114,11 @@ import com.example.root.CleanupCategory
 import com.example.root.CloneSizeBreakdown
 import com.example.root.CloneVerificationReport
 import com.example.root.DirectAppStreamState
+import com.example.root.ExternalBackupSnapshot
+import com.example.root.ExternalUsbCloneOptions
+import com.example.root.ExternalUsbDrive
+import com.example.root.ExternalUsbRestoreSelection
+import com.example.root.ExternalUsbTransferState
 import com.example.root.InstalledAppItem
 import com.example.root.InstalledAppSsaidInfo
 import com.example.root.LocalPulseFolderStatus
@@ -202,6 +208,20 @@ fun RootTurboScreen(
     onDeleteAppSsaidBackup: (String) -> Unit = {},
     onQueueSsaidBackupsToSend: () -> Unit = {},
     onRebootDeviceForSsaid: () -> Unit = {},
+    usbBackupDrives: List<ExternalUsbDrive> = emptyList(),
+    selectedUsbBackupDrive: ExternalUsbDrive? = null,
+    isScanningUsbDrives: Boolean = false,
+    usbBackupSnapshots: List<ExternalBackupSnapshot> = emptyList(),
+    isScanningUsbSnapshots: Boolean = false,
+    usbBackupTransferState: ExternalUsbTransferState = ExternalUsbTransferState(),
+    onRefreshUsbDrives: () -> Unit = {},
+    onSelectUsbDrive: (ExternalUsbDrive) -> Unit = {},
+    onEjectUsbDrive: (ExternalUsbDrive) -> Unit = {},
+    onRefreshUsbSnapshots: () -> Unit = {},
+    onStartExternalUsbBackup: (ExternalUsbDrive, ExternalUsbCloneOptions) -> Unit = { _, _ -> },
+    onStartExternalUsbRestore: (ExternalUsbDrive, ExternalUsbRestoreSelection) -> Unit = { _, _ -> },
+    onCancelExternalUsbTransfer: () -> Unit = {},
+    onBackupAppsToUsbDrive: (ExternalUsbDrive, List<InstalledAppSsaidInfo>, AppSsaidBackupOptions) -> Unit = { _, _, _ -> },
     embeddedInTab: Boolean = true,
     rootTurboBuffersEnabled: Boolean = false,
     useRootInNormalMode: Boolean = false,
@@ -212,7 +232,7 @@ fun RootTurboScreen(
 ) {
     BackHandler(enabled = !embeddedInTab) { onBack() }
 
-    var activeTab by rememberSaveable { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
+    var activeTab by rememberSaveable { mutableIntStateOf(initialTab.coerceIn(0, 3)) }
     var targetIp by rememberSaveable { mutableStateOf("") }
     var secondaryTargetIp by rememberSaveable { mutableStateOf("") }
     var manualConnectionOverride by rememberSaveable { mutableStateOf(false) }
@@ -303,43 +323,84 @@ fun RootTurboScreen(
                         SegmentedButton(
                             selected = activeTab == 0,
                             onClick = { activeTab = 0 },
-                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 3),
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 4),
                             icon = {
                                 Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
                             },
                             modifier = Modifier.testTag("root_tab_engine")
                         ) {
-                            Text("Clone", maxLines = 1)
+                            Text("Clone", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         SegmentedButton(
                             selected = activeTab == 1,
                             onClick = { activeTab = 1 },
-                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 3),
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 4),
                             icon = {
                                 Icon(Icons.Rounded.Fingerprint, contentDescription = null, modifier = Modifier.size(16.dp))
                             },
                             modifier = Modifier.testTag("root_tab_app_ssaid_backup")
                         ) {
-                            Text("App Backup", maxLines = 1)
+                            Text("Apps", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         SegmentedButton(
                             selected = activeTab == 2,
                             onClick = { activeTab = 2 },
-                            shape = SegmentedButtonDefaults.itemShape(index = 2, count = 3),
+                            shape = SegmentedButtonDefaults.itemShape(index = 2, count = 4),
+                            icon = {
+                                Icon(Icons.Rounded.Usb, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            modifier = Modifier.testTag("root_tab_usb_ssd")
+                        ) {
+                            Text("USB SSD", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        SegmentedButton(
+                            selected = activeTab == 3,
+                            onClick = { activeTab = 3 },
+                            shape = SegmentedButtonDefaults.itemShape(index = 3, count = 4),
                             icon = {
                                 Icon(Icons.Rounded.MenuBook, contentDescription = null, modifier = Modifier.size(16.dp))
                             },
                             modifier = Modifier.testTag("root_tab_guide")
                         ) {
-                            Text("Guide", maxLines = 1)
+                            Text("Guide", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
 
-                if (activeTab == 2) {
+                if (activeTab == 3) {
                     item {
                         RootTurboGuideSections()
                     }
+                } else if (activeTab == 2) {
+                    item {
+                        ExternalUsbBackupSection(
+                            rootGranted = rootStatus.isRootGranted,
+                            usbDrives = usbBackupDrives,
+                            selectedDrive = selectedUsbBackupDrive,
+                            isScanningDrives = isScanningUsbDrives,
+                            snapshots = usbBackupSnapshots,
+                            isScanningSnapshots = isScanningUsbSnapshots,
+                            transferState = usbBackupTransferState,
+                            installedApps = ssaidInstalledApps,
+                            isLoadingApps = isLoadingSsaidApps,
+                            downloadsDir = downloadsDir,
+                            storageRootDir = storageRootDir,
+                            hasAllFilesAccess = hasAllFilesAccess,
+                            onRefreshAccessCheck = onRefreshAccessCheck,
+                            onRequestAllFilesAccess = onRequestAllFilesAccess,
+                            onListRootDirectory = onListRootDirectory,
+                            onRefreshDrives = onRefreshUsbDrives,
+                            onSelectDrive = onSelectUsbDrive,
+                            onEjectDrive = onEjectUsbDrive,
+                            onRefreshSnapshots = onRefreshUsbSnapshots,
+                            onRefreshApps = onRefreshSsaidApps,
+                            onStartUsbBackup = onStartExternalUsbBackup,
+                            onStartUsbRestore = onStartExternalUsbRestore,
+                            onCancelTransfer = onCancelExternalUsbTransfer,
+                            onRebootDevice = onRebootDeviceForSsaid
+                        )
+                    }
+                    item { Spacer(Modifier.height(16.dp)) }
                 } else if (activeTab == 1) {
                     item {
                         AppSsaidBackupTabSection(
@@ -371,7 +432,9 @@ fun RootTurboScreen(
                             onCancelJob = onCancelAppSsaidJob,
                             onDeleteBackup = onDeleteAppSsaidBackup,
                             onQueueBackupsToSend = onQueueSsaidBackupsToSend,
-                            onRebootDevice = onRebootDeviceForSsaid
+                            onRebootDevice = onRebootDeviceForSsaid,
+                            usbDrives = usbBackupDrives,
+                            onBackupToUsbDrive = onBackupAppsToUsbDrive
                         )
                     }
                     item { Spacer(Modifier.height(16.dp)) }

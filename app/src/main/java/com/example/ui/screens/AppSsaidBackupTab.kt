@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -91,6 +92,7 @@ import com.example.root.AppSsaidJobState
 import com.example.root.AppSsaidRestoreOptions
 import com.example.root.DirectAppStreamEngine
 import com.example.root.DirectAppStreamState
+import com.example.root.ExternalUsbDrive
 import com.example.root.InstalledAppSsaidInfo
 import com.example.root.RemoteAppBackupEntry
 import com.example.root.RootAppSsaidBackupManager
@@ -132,7 +134,9 @@ fun AppSsaidBackupTabSection(
     onCancelJob: () -> Unit,
     onDeleteBackup: (String) -> Unit,
     onQueueBackupsToSend: () -> Unit,
-    onRebootDevice: () -> Unit
+    onRebootDevice: () -> Unit,
+    usbDrives: List<ExternalUsbDrive> = emptyList(),
+    onBackupToUsbDrive: (ExternalUsbDrive, List<InstalledAppSsaidInfo>, AppSsaidBackupOptions) -> Unit = { _, _, _ -> }
 ) {
     val context = LocalContext.current
     var modeTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Backup, 1 = Restore
@@ -169,7 +173,7 @@ fun AppSsaidBackupTabSection(
     var bkIncludeUserData by rememberSaveable { mutableStateOf(true) }
     var bkIncludeExtObb by rememberSaveable { mutableStateOf(true) }
     var bkIncludeSsaid by rememberSaveable { mutableStateOf(true) }
-    var bkCompress by rememberSaveable { mutableStateOf(true) }
+    var bkCompress by rememberSaveable { mutableStateOf(false) }
     var selectedBackupPkgs by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     // Restore options
@@ -443,6 +447,16 @@ fun AppSsaidBackupTabSection(
                                 maxLines = 1
                             )
                         }
+                    }
+
+                    if (directStreamState.activePathsSummary.isNotBlank() && directStreamState.isRunning) {
+                        Text(
+                            text = "⚡ ${directStreamState.activePathsSummary}",
+                            style = MonoMetricStyle,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
 
                     if (directStreamState.isRunning) {
@@ -726,7 +740,7 @@ fun AppSsaidBackupTabSection(
                         FilterChip(
                             selected = bkCompress,
                             onClick = { bkCompress = !bkCompress },
-                            label = { Text("Gzip Compress") }
+                            label = { Text(if (bkCompress) "Gzip On (Smaller)" else "Turbo Uncompressed") }
                         )
                     }
 
@@ -880,9 +894,27 @@ fun AppSsaidBackupTabSection(
                         Icon(Icons.Rounded.Backup, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            if (chosenApps.isEmpty()) "Backup Locally Only (This Phone)"
-                            else "Backup ${chosenApps.size} App(s) Locally Only"
+                            if (chosenApps.isEmpty()) "Backup Locally Only (Turbo 3× Workers)"
+                            else "Backup ${chosenApps.size} App(s) Locally (Turbo)"
                         )
+                    }
+
+                    usbDrives.firstOrNull()?.let { usbDrive ->
+                        FilledTonalButton(
+                            onClick = { onBackupToUsbDrive(usbDrive, chosenApps, currentBackupOptions) },
+                            enabled = canRunBackup,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("start_ssaid_backup_usb_button")
+                        ) {
+                            Icon(Icons.Rounded.Usb, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                if (chosenApps.isEmpty()) "Select Apps → Backup to ${usbDrive.fsType} USB Drive"
+                                else "Backup ${chosenApps.size} App(s) → ${usbDrive.label}"
+                            )
+                        }
                     }
 
                     if (isLoadingApps) {

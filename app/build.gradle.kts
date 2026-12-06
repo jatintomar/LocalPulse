@@ -12,8 +12,10 @@ android {
     applicationId = "com.localpulse.app"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    // Monotonically increasing UTC-minute build code so every APK upgrades in-place without uninstalling
+    val autoBuildCode = ((System.currentTimeMillis() / 1000L - 1704067200L) / 60L).toInt().coerceAtLeast(2)
+    versionCode = autoBuildCode
+    versionName = "1.2.$autoBuildCode"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
