@@ -22,19 +22,25 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.CallMade
 import androidx.compose.material.icons.automirrored.rounded.CallReceived
+import androidx.compose.material.icons.rounded.Analytics
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.HourglassTop
-import androidx.compose.material.icons.rounded.PieChart
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -78,18 +84,33 @@ fun TransfersScreen(
     syncProfilesCount: Int = 0,
     externalVolumesCount: Int = 0,
     duplicateReclaimableBytes: Long = 0L,
+    diagnosticLogCount: Int = 0,
     onOpenSyncProfiles: () -> Unit = {},
     onOpenExternalDriveCopy: () -> Unit = {},
     onOpenStorageXRay: () -> Unit = {},
+    onOpenDiagnosticLogs: () -> Unit = {},
+    onExportHistoryReceipt: () -> Unit = {},
     onResumeSession: (PersistedSessionRecord) -> Unit,
     onDiscardSession: (String) -> Unit,
     onDiscardPartial: (String) -> Unit,
     onOpenCompletedFile: (CompletedTransferRecord) -> Unit,
+    onRetryFailedRecord: (CompletedTransferRecord) -> Unit = {},
+    onRetryAllFailed: () -> Unit = {},
     onClearHistory: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var selectedSegment by remember { mutableIntStateOf(0) }
     val resumableTotalCount = resumableSessions.size + stagedPartials.size
+    val failedHistoryCount = remember(history) { history.count { it.failed } }
+    val totalBytesMoved = remember(history) {
+        history.filter { !it.failed }.sumOf { it.size.coerceAtLeast(0L) }
+    }
+    val verifiedCount = remember(history) {
+        history.count { !it.failed && it.verifiedSha256 }
+    }
+    val deltaSavedBytes = remember(history) {
+        history.sumOf { it.deltaBytesSaved.coerceAtLeast(0L) }
+    }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -108,7 +129,7 @@ fun TransfersScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "Transfers",
                             style = MaterialTheme.typography.headlineMedium,
@@ -120,15 +141,39 @@ fun TransfersScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    if (selectedSegment == 1 && history.isNotEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (history.isNotEmpty()) {
+                            IconButton(
+                                onClick = onExportHistoryReceipt,
+                                modifier = Modifier.testTag("export_history_receipt_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Description,
+                                    contentDescription = "Export transfer receipt (.txt or .json)",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
                         IconButton(
-                            onClick = onClearHistory,
-                            modifier = Modifier.testTag("clear_history_button")
+                            onClick = onOpenDiagnosticLogs,
+                            modifier = Modifier.testTag("open_diagnostic_logs_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.DeleteSweep,
-                                contentDescription = "Clear transfer history"
+                                imageVector = Icons.Rounded.Terminal,
+                                contentDescription = "Open diagnostic transfer logs ($diagnosticLogCount events)",
+                                tint = MaterialTheme.colorScheme.primary
                             )
+                        }
+                        if (selectedSegment == 1 && history.isNotEmpty()) {
+                            IconButton(
+                                onClick = onClearHistory,
+                                modifier = Modifier.testTag("clear_history_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteSweep,
+                                    contentDescription = "Clear transfer history"
+                                )
+                            }
                         }
                     }
                 }
@@ -143,9 +188,10 @@ fun TransfersScreen(
                 ) {
                     TransferUtilityTile(
                         title = "Sync Presets",
-                        subtitle = if (syncProfilesCount > 0) "$syncProfilesCount saved" else "Auto backup",
+                        subtitle = if (syncProfilesCount > 0) "$syncProfilesCount active" else "Auto backup",
                         icon = Icons.Rounded.Sync,
                         accent = MaterialTheme.colorScheme.primary,
+                        isHighlighted = syncProfilesCount > 0,
                         onClick = onOpenSyncProfiles,
                         modifier = Modifier
                             .weight(1f)
@@ -153,9 +199,10 @@ fun TransfersScreen(
                     )
                     TransferUtilityTile(
                         title = "USB-C SSD",
-                        subtitle = if (externalVolumesCount > 0) "$externalVolumesCount drive" else "OTG / SD",
+                        subtitle = if (externalVolumesCount > 0) "$externalVolumesCount mounted" else "OTG / SD",
                         icon = Icons.Rounded.Usb,
                         accent = if (externalVolumesCount > 0) pulseColors.verified else MaterialTheme.colorScheme.tertiary,
+                        isHighlighted = externalVolumesCount > 0,
                         onClick = onOpenExternalDriveCopy,
                         modifier = Modifier
                             .weight(1f)
@@ -165,13 +212,27 @@ fun TransfersScreen(
                         title = "X-Ray",
                         subtitle = if (duplicateReclaimableBytes > 0L) {
                             "${NetworkUtils.formatBytes(duplicateReclaimableBytes)} dup"
-                        } else "Cleaner",
-                        icon = Icons.Rounded.PieChart,
+                        } else "Scan junk",
+                        icon = Icons.Rounded.Analytics,
                         accent = MaterialTheme.colorScheme.secondary,
+                        isHighlighted = duplicateReclaimableBytes > 0L,
                         onClick = onOpenStorageXRay,
                         modifier = Modifier
                             .weight(1f)
                             .testTag("transfers_open_storage_xray_button")
+                    )
+                }
+            }
+
+            // Telemetry Summary Header (shown whenever history or resumable transfers exist)
+            if (history.isNotEmpty() || resumableTotalCount > 0) {
+                item {
+                    TransferTelemetrySummaryStrip(
+                        totalMovedBytes = totalBytesMoved,
+                        verifiedCount = verifiedCount,
+                        totalCompletedCount = history.count { !it.failed },
+                        deltaSavedBytes = deltaSavedBytes,
+                        resumableCount = resumableTotalCount
                     )
                 }
             }
@@ -247,14 +308,76 @@ fun TransfersScreen(
                         EmptyTransferStateCard(
                             icon = Icons.Rounded.History,
                             title = "No Completed Transfers Yet",
-                            subtitle = "Files you send or receive over LAN will appear here with SHA-256 verification status and resume stats."
+                            subtitle = "Files you send or receive over LAN will appear here with SHA-256 verification status, Delta savings, and 1-tap retry for failures."
                         )
                     }
                 } else {
+                    if (failedHistoryCount > 0) {
+                        item {
+                            val pulseColors = LocalPulseColors.current
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("retry_all_failed_banner"),
+                                shape = RoundedCornerShape(16.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+                                ),
+                                border = BorderStroke(1.dp, pulseColors.danger.copy(alpha = 0.5f))
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        modifier = Modifier.weight(1f),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ErrorOutline,
+                                            contentDescription = null,
+                                            tint = pulseColors.danger,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                        Column {
+                                            Text(
+                                                text = "$failedHistoryCount Failed Transfer(s)",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer
+                                            )
+                                            Text(
+                                                text = "Re-send failed items without picking files again",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f)
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    Button(
+                                        onClick = onRetryAllFailed,
+                                        modifier = Modifier.testTag("retry_all_failed_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Refresh,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Retry All")
+                                    }
+                                }
+                            }
+                        }
+                    }
                     items(history, key = { it.id }) { record ->
                         CompletedHistoryCard(
                             record = record,
-                            onClick = { onOpenCompletedFile(record) }
+                            onClick = { onOpenCompletedFile(record) },
+                            onRetry = { onRetryFailedRecord(record) }
                         )
                     }
                 }
@@ -456,7 +579,8 @@ private fun StagedPartialCard(
 @Composable
 private fun CompletedHistoryCard(
     record: CompletedTransferRecord,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onRetry: () -> Unit
 ) {
     val pulseColors = LocalPulseColors.current
     val isReceive = record.direction == "RECEIVE"
@@ -469,7 +593,11 @@ private fun CompletedHistoryCard(
             .testTag("history_item_card"),
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        border = BorderStroke(
+            1.dp,
+            if (record.failed) pulseColors.danger.copy(alpha = 0.55f)
+            else MaterialTheme.colorScheme.outlineVariant
+        )
     ) {
         Row(
             modifier = Modifier
@@ -483,16 +611,22 @@ private fun CompletedHistoryCard(
                     .size(42.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(
-                        if (isReceive) MaterialTheme.colorScheme.primaryContainer
-                        else MaterialTheme.colorScheme.secondaryContainer
+                        when {
+                            record.failed -> MaterialTheme.colorScheme.errorContainer
+                            isReceive -> MaterialTheme.colorScheme.primaryContainer
+                            else -> MaterialTheme.colorScheme.secondaryContainer
+                        }
                     ),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = iconForMimeType(record.mimeType, record.fileName),
+                    imageVector = if (record.failed) Icons.Rounded.ErrorOutline else iconForMimeType(record.mimeType, record.fileName),
                     contentDescription = null,
-                    tint = if (isReceive) MaterialTheme.colorScheme.onPrimaryContainer
-                    else MaterialTheme.colorScheme.onSecondaryContainer,
+                    tint = when {
+                        record.failed -> MaterialTheme.colorScheme.onErrorContainer
+                        isReceive -> MaterialTheme.colorScheme.onPrimaryContainer
+                        else -> MaterialTheme.colorScheme.onSecondaryContainer
+                    },
                     modifier = Modifier.size(22.dp)
                 )
             }
@@ -512,7 +646,7 @@ private fun CompletedHistoryCard(
                     Icon(
                         imageVector = if (isReceive) Icons.AutoMirrored.Rounded.CallReceived else Icons.AutoMirrored.Rounded.CallMade,
                         contentDescription = if (isReceive) "Received" else "Sent",
-                        tint = MaterialTheme.colorScheme.primary,
+                        tint = if (record.failed) pulseColors.danger else MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(14.dp)
                     )
                     Text(
@@ -520,6 +654,15 @@ private fun CompletedHistoryCard(
                         style = MonoMetricStyle,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (record.failed && !record.errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = record.errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = pulseColors.danger,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -532,12 +675,27 @@ private fun CompletedHistoryCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (record.verifiedSha256) {
+                    if (record.failed) {
+                        StatusPill(
+                            text = "Failed",
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = pulseColors.danger,
+                            icon = Icons.Rounded.ErrorOutline
+                        )
+                    } else if (record.verifiedSha256) {
                         StatusPill(
                             text = "SHA-256",
                             containerColor = pulseColors.verifiedContainer,
                             contentColor = pulseColors.verified,
                             icon = Icons.Rounded.VerifiedUser
+                        )
+                    }
+                    if (record.deltaBytesSaved > 0L) {
+                        StatusPill(
+                            text = "Delta -${NetworkUtils.formatBytes(record.deltaBytesSaved)}",
+                            containerColor = pulseColors.verifiedContainer,
+                            contentColor = pulseColors.verified,
+                            icon = Icons.Rounded.Bolt
                         )
                     }
                     if (record.resumedFromBytes > 0L) {
@@ -548,6 +706,22 @@ private fun CompletedHistoryCard(
                             icon = Icons.Rounded.Replay
                         )
                     }
+                }
+            }
+
+            if (record.failed) {
+                FilledTonalButton(
+                    onClick = onRetry,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.testTag("retry_failed_history_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Retry failed transfer",
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("Retry")
                 }
             }
         }
@@ -564,7 +738,7 @@ private fun EmptyTransferStateCard(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
     ) {
         Column(
             modifier = Modifier
@@ -573,12 +747,20 @@ private fun EmptyTransferStateCard(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(38.dp)
-            )
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(30.dp)
+                )
+            }
             Text(
                 text = title,
                 style = MonoHeaderStyle,
@@ -587,7 +769,8 @@ private fun EmptyTransferStateCard(
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
             )
         }
     }
@@ -599,6 +782,7 @@ private fun TransferUtilityTile(
     subtitle: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     accent: androidx.compose.ui.graphics.Color,
+    isHighlighted: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -608,38 +792,42 @@ private fun TransferUtilityTile(
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        border = BorderStroke(
+            width = if (isHighlighted) 1.4.dp else 1.dp,
+            color = if (isHighlighted) accent.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outline
+        )
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(accent.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = accent.copy(alpha = 0.16f),
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.35f)),
+                modifier = Modifier.size(38.dp)
             ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = title,
-                    tint = accent,
-                    modifier = Modifier.size(18.dp)
-                )
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = title,
+                        tint = accent,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
             Text(
                 text = title,
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = subtitle,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MonoMetricStyle,
+                color = if (isHighlighted) accent else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -650,4 +838,78 @@ private fun TransferUtilityTile(
 private fun formatTime(epochMs: Long): String {
     val formatter = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault())
     return formatter.format(Date(epochMs))
+}
+
+@Composable
+private fun TransferTelemetrySummaryStrip(
+    totalMovedBytes: Long,
+    verifiedCount: Int,
+    totalCompletedCount: Int,
+    deltaSavedBytes: Long,
+    resumableCount: Int
+) {
+    val pulseColors = LocalPulseColors.current
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("transfers_telemetry_summary"),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TelemetryStatCell(
+                label = "Total Moved",
+                value = NetworkUtils.formatBytes(totalMovedBytes),
+                accent = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.weight(1f)
+            )
+            TelemetryStatCell(
+                label = "SHA-256 OK",
+                value = "$verifiedCount / $totalCompletedCount",
+                accent = pulseColors.verified,
+                modifier = Modifier.weight(1f)
+            )
+            TelemetryStatCell(
+                label = if (deltaSavedBytes > 0L) "Delta Saved" else "Checkpoints",
+                value = if (deltaSavedBytes > 0L) NetworkUtils.formatBytes(deltaSavedBytes) else "$resumableCount queued",
+                accent = if (deltaSavedBytes > 0L) MaterialTheme.colorScheme.secondary else pulseColors.checkpoint,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun TelemetryStatCell(
+    label: String,
+    value: String,
+    accent: androidx.compose.ui.graphics.Color,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = value,
+            style = MonoHeaderStyle,
+            color = accent,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
 }

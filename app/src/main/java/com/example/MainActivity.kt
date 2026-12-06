@@ -69,9 +69,12 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.ActiveJobTargetTab
+import com.example.data.TransferReceiptExporter
+import com.example.model.ActiveTransferSession
 import com.example.model.DiscoveredDevice
 import com.example.model.SessionStatus
 import com.example.service.TransferForegroundService
+import com.example.ui.components.DiagnosticLogDialog
 import com.example.ui.components.ExternalDriveCopyDialog
 import com.example.ui.components.FloatingMiniTransferBar
 import com.example.ui.components.IncomingTransferDialog
@@ -84,6 +87,7 @@ import com.example.ui.components.RemoteFileBrowserDialog
 import com.example.ui.components.StorageXRayDialog
 import com.example.ui.components.SyncProfilesDialog
 import com.example.ui.components.TextNoteDialog
+import com.example.ui.components.TransferReceiptDialog
 import com.example.ui.components.UsbTransferWizardDialog
 import com.example.ui.components.WifiDirectDialog
 import com.example.ui.screens.ReceiveScreen
@@ -124,7 +128,10 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             val settings by transferViewModel.settings.collectAsStateWithLifecycle()
-            LocalPulseTheme(themeMode = settings.themeMode) {
+            LocalPulseTheme(
+                themeMode = settings.themeMode,
+                colorPalette = settings.colorPalette
+            ) {
                 LocalPulseApp(
                     viewModel = transferViewModel,
                     requestedNotificationTab = _requestedNotificationTab.asStateFlow(),
@@ -276,6 +283,7 @@ private fun LocalPulseApp(
     val thermalPausedBanner by viewModel.thermalPausedBanner.collectAsStateWithLifecycle()
     val activeJobBanner by viewModel.activeJobBanner.collectAsStateWithLifecycle()
     val sharedFromExternalCount by viewModel.sharedFromExternalCount.collectAsStateWithLifecycle()
+    val diagnosticLogs by viewModel.diagnosticLogs.collectAsStateWithLifecycle()
     val requestedNotifTab by requestedNotificationTab.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(PulseTab.RECEIVE) }
@@ -290,6 +298,9 @@ private fun LocalPulseApp(
     var externalCopyInitialPath by rememberSaveable { mutableStateOf<String?>(null) }
     var showStorageXRayDialog by rememberSaveable { mutableStateOf(false) }
     var showFolderBrowserDialog by rememberSaveable { mutableStateOf(false) }
+    var showDiagnosticLogDialog by rememberSaveable { mutableStateOf(false) }
+    var showHistoryReceiptDialog by rememberSaveable { mutableStateOf(false) }
+    var receiptSessionTarget by remember { mutableStateOf<ActiveTransferSession?>(null) }
     var benchmarkTargetDevice by remember { mutableStateOf<DiscoveredDevice?>(null) }
     var remoteBrowseTargetDevice by remember { mutableStateOf<DiscoveredDevice?>(null) }
 
@@ -592,6 +603,8 @@ private fun LocalPulseApp(
                             onOpenUsbWizard = { showUsbWizardDialog = true },
                             onToggleServer = viewModel::toggleServer,
                             onToggleQuickSave = viewModel::updateQuickSave,
+                            onToggleHttps = viewModel::updateHttpsEnabled,
+                            onUpdatePin = viewModel::updatePin,
                             onRandomizeAlias = viewModel::randomizeAlias,
                             onRefreshNetwork = viewModel::refreshNetworkInterfaces,
                             onShowQrPair = { showQrPairDialog = true },
@@ -599,11 +612,22 @@ private fun LocalPulseApp(
                             onCancelReceive = viewModel::cancelActiveReceive,
                             onCancelReceiveFile = viewModel::cancelSingleReceiveFile,
                             onDismissReceive = viewModel::dismissReceiveSessionCard,
+                            onExportReceipt = { session -> receiptSessionTarget = session },
                             onOpenTransfersTab = { currentTab = PulseTab.TRANSFERS },
                             deviceHealth = deviceHealth,
                             thermalPausedBanner = thermalPausedBanner,
                             onToggleThermalGuard = viewModel::updateThermalGuardEnabled,
-                            onDismissThermalBanner = viewModel::dismissThermalBanner
+                            onDismissThermalBanner = viewModel::dismissThermalBanner,
+                            discoveredPeersCount = discoveredDevices.size,
+                            onRunQuickBenchmark = {
+                                val firstPeer = discoveredDevices.firstOrNull()
+                                if (firstPeer != null) {
+                                    benchmarkTargetDevice = firstPeer
+                                    viewModel.runLinkBenchmark(firstPeer)
+                                } else {
+                                    viewModel.showMessage("No peer online yet — open LocalPulse on your 2nd phone or connect USB/Wi-Fi")
+                                }
+                            }
                         )
 
                         PulseTab.SEND -> SendScreen(
@@ -646,6 +670,7 @@ private fun LocalPulseApp(
                             onCancelSend = viewModel::cancelActiveSend,
                             onCancelSendFile = viewModel::cancelSingleSendFile,
                             onDismissSend = viewModel::dismissSendSessionCard,
+                            onExportReceipt = { session -> receiptSessionTarget = session },
                             trustedFingerprints = settings.trustedFingerprints,
                             sharedFromExternalCount = sharedFromExternalCount,
                             onDismissSharedBanner = viewModel::dismissSharedQueueBanner,
@@ -659,12 +684,15 @@ private fun LocalPulseApp(
                             syncProfilesCount = syncProfiles.size,
                             externalVolumesCount = externalVolumes.size,
                             duplicateReclaimableBytes = storageXRayState.totalReclaimableDuplicateBytes,
+                            diagnosticLogCount = diagnosticLogs.size,
                             onOpenSyncProfiles = { showSyncProfilesDialog = true },
                             onOpenExternalDriveCopy = {
                                 externalCopyInitialPath = null
                                 showExternalDriveCopyDialog = true
                             },
                             onOpenStorageXRay = { showStorageXRayDialog = true },
+                            onOpenDiagnosticLogs = { showDiagnosticLogDialog = true },
+                            onExportHistoryReceipt = { showHistoryReceiptDialog = true },
                             onResumeSession = { record ->
                                 viewModel.resumePersistedSession(record)
                                 currentTab = PulseTab.SEND
@@ -672,6 +700,8 @@ private fun LocalPulseApp(
                             onDiscardSession = viewModel::discardResumableSession,
                             onDiscardPartial = viewModel::discardStagedPartial,
                             onOpenCompletedFile = viewModel::openSavedFile,
+                            onRetryFailedRecord = viewModel::retryFailedHistoryRecord,
+                            onRetryAllFailed = viewModel::retryAllFailedHistoryRecords,
                             onClearHistory = viewModel::clearHistory
                         )
 
@@ -788,8 +818,11 @@ private fun LocalPulseApp(
                             onUpdateAllowRemoteBrowse = viewModel::updateAllowRemoteBrowse,
                             onUpdateThermalGuardEnabled = viewModel::updateThermalGuardEnabled,
                             onUpdateThermalPauseTempC = viewModel::updateThermalPauseTempC,
+                            onUpdateExcludeRulesEnabled = viewModel::updateExcludeRulesEnabled,
+                            onUpdateExcludePatterns = viewModel::updateExcludePatterns,
                             onClearTrustedPeers = viewModel::clearTrustedPeers,
                             onUpdateThemeMode = viewModel::updateThemeMode,
+                            onUpdateColorPalette = viewModel::updateColorPalette,
                             onClearAllPartials = viewModel::clearAllStagedPartials
                         )
                     }
@@ -1002,6 +1035,50 @@ private fun LocalPulseApp(
                 showExternalDriveCopyDialog = true
             },
             onDismiss = { showStorageXRayDialog = false }
+        )
+    }
+
+    if (showDiagnosticLogDialog) {
+        DiagnosticLogDialog(
+            entries = diagnosticLogs,
+            onExportToDownloads = viewModel::exportDiagnosticLogToDownloads,
+            onShareLog = {
+                val logText = viewModel.buildDiagnosticLogShareText()
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "LocalPulse Diagnostic Transfer Log")
+                    putExtra(Intent.EXTRA_TEXT, logText)
+                }
+                runCatching {
+                    context.startActivity(Intent.createChooser(shareIntent, "Share Diagnostic Log"))
+                }.onFailure {
+                    viewModel.showMessage("No app available to share diagnostic log")
+                }
+            },
+            onClearLogs = viewModel::clearDiagnosticLogs,
+            onDismiss = { showDiagnosticLogDialog = false }
+        )
+    }
+
+    receiptSessionTarget?.let { session ->
+        TransferReceiptDialog(
+            title = "Transfer Receipt",
+            subtitle = "${session.peerAlias} • ${session.files.size} file(s)",
+            baseFileName = "LocalPulse_Receipt_${session.sessionId.take(8)}",
+            generateContent = { fmt -> TransferReceiptExporter.buildSessionReceipt(session, fmt) },
+            onFeedback = viewModel::showMessage,
+            onDismiss = { receiptSessionTarget = null }
+        )
+    }
+
+    if (showHistoryReceiptDialog) {
+        TransferReceiptDialog(
+            title = "History Manifest Export",
+            subtitle = "${history.size} recorded transfer(s)",
+            baseFileName = "LocalPulse_History_Manifest",
+            generateContent = { fmt -> TransferReceiptExporter.buildHistoryReceipt(history, fmt) },
+            onFeedback = viewModel::showMessage,
+            onDismiss = { showHistoryReceiptDialog = false }
         )
     }
 }

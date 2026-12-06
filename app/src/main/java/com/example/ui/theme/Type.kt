@@ -102,7 +102,8 @@ val LocalPulseTypography = Typography(
         fontWeight = FontWeight.Medium,
         fontSize = 11.sp,
         lineHeight = 15.sp,
-        letterSpacing = 0.2.sp
+        letterSpacing = 0.2.sp,
+        fontFeatureSettings = "tnum"
     )
 )
 
@@ -110,12 +111,22 @@ val MonoMetricStyle = TextStyle(
     fontFamily = JetBrainsMonoFamily,
     fontWeight = FontWeight.Medium,
     fontSize = 12.sp,
-    lineHeight = 16.sp
+    lineHeight = 16.sp,
+    fontFeatureSettings = "tnum"
 )
 
 val MonoHeaderStyle = TextStyle(
     fontFamily = JetBrainsMonoFamily,
     fontWeight = FontWeight.SemiBold,
     fontSize = 14.sp,
-    lineHeight = 20.sp
+    lineHeight = 20.sp,
+    fontFeatureSettings = "tnum"
+)
+
+val MonoLargeStyle = TextStyle(
+    fontFamily = JetBrainsMonoFamily,
+    fontWeight = FontWeight.SemiBold,
+    fontSize = 18.sp,
+    lineHeight = 24.sp,
+    fontFeatureSettings = "tnum"
 )

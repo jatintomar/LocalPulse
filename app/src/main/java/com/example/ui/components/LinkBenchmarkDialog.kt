@@ -15,11 +15,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.NetworkPing
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Storage
@@ -55,6 +59,7 @@ import com.example.network.NetworkUtils
 import com.example.ui.theme.LocalPulseColors
 import com.example.ui.theme.MonoHeaderStyle
 import com.example.ui.theme.MonoMetricStyle
+import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -84,11 +89,13 @@ fun LinkBenchmarkDialog(
                 .widthIn(max = 520.dp)
                 .testTag("link_benchmark_dialog"),
             shape = RoundedCornerShape(24.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
@@ -117,7 +124,7 @@ fun LinkBenchmarkDialog(
                         }
                         Column {
                             Text(
-                                text = "Link Benchmark & Diagnostics",
+                                text = "LAN Benchmark & Latency",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -141,7 +148,8 @@ fun LinkBenchmarkDialog(
                 if (progress.isRunning) {
                     Surface(
                         shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
@@ -154,7 +162,7 @@ fun LinkBenchmarkDialog(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = progress.stageTitle.ifBlank { "Running 5-second test..." },
+                                    text = progress.stageTitle.ifBlank { "Running speed & latency test..." },
                                     style = MaterialTheme.typography.bodyMedium,
                                     modifier = Modifier.weight(1f)
                                 )
@@ -223,6 +231,7 @@ fun LinkBenchmarkDialog(
                         )
                     }
 
+                    // Primary Throughput Metrics (Tabular Monospace)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -247,6 +256,142 @@ fun LinkBenchmarkDialog(
                         )
                     }
 
+                    // Peer RTT Latency & Jitter Card
+                    if (result.avgRttMs > 0.0) {
+                        val (latencyQuality, latencyColor, latencyBg) = when {
+                            result.avgRttMs < 5.0 && result.jitterMs < 3.0 ->
+                                Triple("Ultra-Low", pulseColors.verified, pulseColors.verifiedContainer)
+                            result.avgRttMs < 15.0 && result.jitterMs < 8.0 ->
+                                Triple("Great LAN", pulseColors.verified, pulseColors.verifiedContainer)
+                            result.avgRttMs < 35.0 ->
+                                Triple("Moderate", pulseColors.checkpoint, pulseColors.checkpointContainer)
+                            else ->
+                                Triple("High Jitter", pulseColors.danger, pulseColors.dangerContainer)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("benchmark_latency_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.NetworkPing,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = "Peer Latency (RTT Ping)",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                    StatusPill(
+                                        text = latencyQuality,
+                                        containerColor = latencyBg,
+                                        contentColor = latencyColor
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    LatencyStatCell(
+                                        label = "Avg RTT",
+                                        value = String.format(Locale.US, "%.1f ms", result.avgRttMs)
+                                    )
+                                    LatencyStatCell(
+                                        label = "Min / Max",
+                                        value = String.format(Locale.US, "%.1f / %.1f ms", result.minRttMs, result.maxRttMs)
+                                    )
+                                    LatencyStatCell(
+                                        label = "Jitter",
+                                        value = String.format(Locale.US, "±%.1f ms", result.jitterMs)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Dual-Path Multipath Breakdown Card (when peer reachable on 2 paths)
+                    if (!result.secondaryIp.isNullOrBlank() && result.dualPathUploadBytesPerSec > 0L) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("benchmark_dual_path_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Bolt,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = "Dual-Path Multipath Breakdown",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                    val gainSign = if (result.dualPathGainPercent >= 0) "+" else ""
+                                    StatusPill(
+                                        text = "$gainSign${result.dualPathGainPercent}% Boost",
+                                        containerColor = if (result.dualPathGainPercent > 0) pulseColors.verifiedContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                        contentColor = if (result.dualPathGainPercent > 0) pulseColors.verified else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    LatencyStatCell(
+                                        label = "Primary (${result.linkTypeLabel.take(10)})",
+                                        value = NetworkUtils.formatSpeed(result.uploadBytesPerSec)
+                                    )
+                                    LatencyStatCell(
+                                        label = "Path 2 (${(result.secondaryLinkLabel ?: "LAN").take(10)})",
+                                        value = NetworkUtils.formatSpeed(result.secondaryUploadBytesPerSec)
+                                    )
+                                    LatencyStatCell(
+                                        label = "Combined",
+                                        value = NetworkUtils.formatSpeed(result.dualPathUploadBytesPerSec)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Bottleneck Diagnosis & Auto-Tune Recommendation
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = pulseColors.verifiedContainer.copy(alpha = 0.55f),
@@ -270,7 +415,7 @@ fun LinkBenchmarkDialog(
                             )
                             Spacer(Modifier.height(2.dp))
                             Text(
-                                text = "Recommended: ${result.recommendedStreams} parallel streams • " +
+                                text = "Recommended: ${result.recommendedStreams}× parallel streams • " +
                                     "${if (result.recommendedHttps) "HTTPS" else "HTTP"} • Chunked ON",
                                 style = MonoMetricStyle,
                                 color = pulseColors.verified
@@ -310,11 +455,33 @@ fun LinkBenchmarkDialog(
                             .fillMaxWidth()
                             .testTag("benchmark_start_button")
                     ) {
-                        Text("Run 5-Second Speed Test")
+                        Text("Run Speed & Latency Test")
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LatencyStatCell(
+    label: String,
+    value: String
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = value,
+            style = MonoHeaderStyle,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1
+        )
     }
 }
 
@@ -328,8 +495,8 @@ private fun BenchmarkMetricBox(
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),

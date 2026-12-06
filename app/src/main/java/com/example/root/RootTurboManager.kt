@@ -1366,6 +1366,95 @@ class RootTurboManager(private val context: Context) {
         }
     }
 
+    /**
+     * Zero-FUSE positional range read straight from `/data/media/0/...` for multi-stream LAN chunk uploads.
+     */
+    fun openRootReadRangeStream(path: String, offset: Long, length: Long): InputStream {
+        val rootPath = toRootStoragePath(path)
+        val qPath = shellQuote(rootPath)
+        val blockSize = 65536L
+        val safeOff = offset.coerceAtLeast(0L)
+        val safeLen = length.coerceAtLeast(0L)
+        val skipBlocks = safeOff / blockSize
+        val remainder = safeOff % blockSize
+        val totalBlocksToRead = ((remainder + safeLen + blockSize - 1L) / blockSize).coerceAtLeast(1L)
+        val cmd = if (skipBlocks <= 0L) {
+            "dd if=$qPath bs=$blockSize count=$totalBlocksToRead 2>/dev/null"
+        } else {
+            "dd if=$qPath bs=$blockSize skip=$skipBlocks count=$totalBlocksToRead 2>/dev/null"
+        }
+        val proc = buildRootProcess(cmd).start()
+        val raw = proc.inputStream
+        if (remainder > 0L) {
+            var left = remainder
+            val discard = ByteArray(8192)
+            while (left > 0L) {
+                val n = raw.read(discard, 0, minOf(discard.size.toLong(), left).toInt())
+                if (n <= 0) break
+                left -= n
+            }
+        }
+        return object : FilterInputStream(raw) {
+            private var bytesLeft = safeLen
+
+            override fun read(): Int {
+                if (bytesLeft <= 0L) return -1
+                val b = super.read()
+                if (b >= 0) bytesLeft--
+                return b
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (bytesLeft <= 0L) return -1
+                val toRead = minOf(len.toLong(), bytesLeft).toInt()
+                val n = super.read(b, off, toRead)
+                if (n > 0) bytesLeft -= n
+                return n
+            }
+
+            override fun close() {
+                try {
+                    super.close()
+                } finally {
+                    runCatching { proc.destroyForcibly() }
+                }
+            }
+        }
+    }
+
+    /**
+     * Zero-FUSE single-process batch reader: launches ONE `su -mm` shell to stream exact-sized
+     * payloads for dozens or hundreds of small files back-to-back over one kernel pipe,
+     * eliminating both Android FUSE overhead and per-file `su` spawn latency.
+     */
+    fun openRootConcatenatedBatchStream(entries: List<Pair<String, Long>>): InputStream {
+        val script = buildString {
+            for ((path, expectedSize) in entries) {
+                if (expectedSize <= 0L) continue
+                val qPath = shellQuote(toRootStoragePath(path))
+                // Emit exact expectedSize bytes; if file shrank, zero-pad so framing stays 100% aligned
+                append("SZ=\$(stat -c '%s' $qPath 2>/dev/null || echo 0); ")
+                append("if [ \"\$SZ\" -ge $expectedSize ]; then ")
+                append("head -c $expectedSize $qPath 2>/dev/null; ")
+                append("else ")
+                append("if [ \"\$SZ\" -gt 0 ]; then cat $qPath 2>/dev/null; fi; ")
+                append("PAD=\$(($expectedSize - SZ)); ")
+                append("if [ \"\$PAD\" -gt 0 ]; then dd if=/dev/zero bs=1 count=\$PAD 2>/dev/null; fi; ")
+                append("fi\n")
+            }
+        }
+        val proc = buildRootProcess(script).start()
+        return object : FilterInputStream(proc.inputStream) {
+            override fun close() {
+                try {
+                    super.close()
+                } finally {
+                    runCatching { proc.destroyForcibly() }
+                }
+            }
+        }
+    }
+
     fun computeRootQuickHash(path: String, knownSize: Long): String? = runCatching {
         val rootPath = toRootStoragePath(path)
         val qPath = shellQuote(rootPath)

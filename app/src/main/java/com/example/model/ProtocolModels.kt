@@ -6,6 +6,19 @@ enum class ThemeMode {
     SYSTEM, LIGHT, DARK
 }
 
+enum class ColorPalettePreset(
+    val displayName: String,
+    val subtitle: String,
+    val isLightOnly: Boolean = false
+) {
+    CYBER_MINT("Cyber Slate & Mint", "Deep teal-slate dark · mint pulse"),
+    OBSIDIAN_COBALT("Obsidian & Cobalt", "Charcoal dark · electric cobalt"),
+    CRISP_LIGHT("Crisp Light", "Daylight neutral · deep teal accent", isLightOnly = true),
+    NORDIC_GLACIER("Nordic Glacier & Emerald", "Calm arctic dark · emerald & sky blue"),
+    CARBON_COPPER("Carbon & Copper Pulse", "Industrial charcoal · teal & copper"),
+    WARM_PAPER("Warm Paper & Slate Teal", "Soft daylight · deep teal & royal blue", isLightOnly = true)
+}
+
 enum class SaveLocationMode {
     DOWNLOADS_ROOT,
     DOWNLOADS_LOCALPULSE,
@@ -65,6 +78,7 @@ data class DeviceInfoDto(
     val supportsBatchStream: Boolean = true,
     val supportsRemoteBrowse: Boolean = true,
     val supportsBenchmark: Boolean = true,
+    val supportsDeltaBlocks: Boolean = true,
     val batteryPercent: Int? = null,
     val isCharging: Boolean? = null,
     val freeStorageBytes: Long? = null,
@@ -107,8 +121,26 @@ data class PrepareUploadResponseDto(
     val completedFiles: List<String>? = null,
     val supportsChunkedUpload: Boolean = false,
     val supportsBatchStream: Boolean = false,
+    val supportsDeltaBlocks: Boolean = false,
     val completedChunks: Map<String, List<Int>>? = null,
     val chunkSizeBytes: Long? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class DeltaManifestResponseDto(
+    val available: Boolean,
+    val blockSize: Int = 524288,
+    val existingSize: Long = 0L,
+    val blockHashes: List<String> = emptyList()
+)
+
+@JsonClass(generateAdapter = true)
+data class DeltaApplyResultDto(
+    val status: String,
+    val copiedBlocks: Int = 0,
+    val uploadedBlocks: Int = 0,
+    val savedBytes: Long = 0L,
+    val verifiedSha256: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)
@@ -226,7 +258,14 @@ data class CompletedTransferRecord(
     val savedUriOrPath: String?,
     val verifiedSha256: Boolean,
     val resumedFromBytes: Long,
-    val completedAtEpochMs: Long
+    val completedAtEpochMs: Long,
+    val failed: Boolean = false,
+    val errorMessage: String? = null,
+    val peerIp: String? = null,
+    val peerPort: Int? = null,
+    val peerFingerprint: String? = null,
+    val peerProtocol: String? = null,
+    val deltaBytesSaved: Long = 0L
 )
 
 @JsonClass(generateAdapter = true)
@@ -394,6 +433,7 @@ data class AppSettings(
     val rootTurboEnabled: Boolean = false,
     val useRootInNormalMode: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val colorPalette: ColorPalettePreset = ColorPalettePreset.CYBER_MINT,
     val conflictPolicy: ConflictPolicy = ConflictPolicy.SKIP_IDENTICAL,
     val chunkedLargeFilesEnabled: Boolean = true,
     val smallFileBatchEnabled: Boolean = true,
@@ -401,5 +441,7 @@ data class AppSettings(
     val allowRemoteBrowse: Boolean = true,
     val trustedFingerprints: Set<String> = emptySet(),
     val thermalGuardEnabled: Boolean = true,
-    val thermalPauseTempC: Int = 43
+    val thermalPauseTempC: Int = 43,
+    val excludeRulesEnabled: Boolean = true,
+    val excludePatterns: String = ".thumbnails, Cache, cache, code_cache, *.tmp, *.part, *.log, .DS_Store, Thumbs.db"
 )

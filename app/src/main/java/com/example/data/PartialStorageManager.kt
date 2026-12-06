@@ -300,6 +300,51 @@ class PartialStorageManager(
         return false
     }
 
+    /**
+     * Locates an existing readable destination file matching [fileMeta] (in Downloads/LocalPulse
+     * or via the completed manifest) so Sub-Chunk Delta Block Deduplication can reuse unchanged blocks.
+     */
+    @Suppress("DEPRECATION")
+    fun findExistingDestinationFile(
+        fileMeta: FileMetaDto,
+        saveLocationMode: SaveLocationMode
+    ): File? {
+        val safeName = NetworkUtils.sanitizeFileName(fileMeta.fileName)
+        val cleanRel = NetworkUtils.sanitizeRelativePath(fileMeta.relativePath)
+
+        if (saveLocationMode != SaveLocationMode.CUSTOM_SAF) {
+            val subDirs = cleanRel?.substringBeforeLast('/', "")
+                ?.split('/')
+                ?.filter { it.isNotBlank() }
+                ?: emptyList()
+            val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            var dir = if (saveLocationMode == SaveLocationMode.DOWNLOADS_LOCALPULSE) {
+                File(publicDownloads, "LocalPulse")
+            } else {
+                publicDownloads
+            }
+            for (sub in subDirs) {
+                dir = File(dir, sub)
+            }
+            val direct = File(dir, safeName)
+            if (direct.exists() && direct.isFile && direct.canRead() && direct.length() > 0L) {
+                return direct
+            }
+        }
+
+        // Fallback: check completed manifest for any previous saved path matching fileName + relativePath
+        val snapshot = loadCompletedManifestSnapshot()
+        val match = snapshot.values
+            .filter { it.fileName == safeName && it.relativePath == cleanRel && !it.savedLocation.isNullOrBlank() }
+            .maxByOrNull { it.completedAtEpochMs }
+        val loc = match?.savedLocation
+        if (loc != null && loc.startsWith("/")) {
+            val f = File(loc)
+            if (f.exists() && f.isFile && f.canRead() && f.length() > 0L) return f
+        }
+        return null
+    }
+
     fun getCompletedChunks(stagingKey: String): Pair<Long?, List<Int>> = lock.withLock {
         val metaFile = metaFileForKey(stagingKey)
         if (!metaFile.exists()) return null to emptyList()

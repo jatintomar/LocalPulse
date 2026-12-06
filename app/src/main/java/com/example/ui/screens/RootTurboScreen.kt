@@ -1225,10 +1225,18 @@ private fun LocalPulseRestoreCard(
     onRefreshStatus: () -> Unit,
     onRestore: (Boolean, Boolean, Boolean, Boolean) -> Unit
 ) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val showBody = expanded || isRestoring
     var restoreAndroidData by rememberSaveable { mutableStateOf(true) }
     var restoreWhatsApp by rememberSaveable { mutableStateOf(true) }
     var restoreUserFolders by rememberSaveable { mutableStateOf(true) }
     val installBackedUpApks = false
+
+    val collapsedSummary = if (folderStatus.exists) {
+        "${folderStatus.totalFiles} file(s) • ${NetworkUtils.formatBytes(folderStatus.totalBytes)} ready in /LocalPulse"
+    } else {
+        "Move received /LocalPulse folders into live paths & fix UID/SELinux"
+    }
 
     Card(
         modifier = Modifier
@@ -1236,20 +1244,25 @@ private fun LocalPulseRestoreCard(
             .testTag("localpulse_restore_card"),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        border = BorderStroke(
+            1.dp,
+            if (folderStatus.exists) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+            else MaterialTheme.colorScheme.outline
+        )
     ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .testTag("localpulse_restore_card_toggle"),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(
@@ -1257,118 +1270,155 @@ private fun LocalPulseRestoreCard(
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary
                     )
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "One-Tap Restore From LocalPulse/",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = "Moves cloned Android/data, Android/obb, WhatsApp & folders from /LocalPulse into live system paths and fixes UID + SELinux contexts.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                IconButton(
-                    onClick = onRefreshStatus,
-                    enabled = rootGranted && !isRestoring,
-                    modifier = Modifier.testTag("refresh_localpulse_restore_button")
-                ) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = "Scan LocalPulse folder")
-                }
-            }
-
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    if (folderStatus.exists) {
-                        Text(
-                            text = "Found in /Internal Storage/LocalPulse: ${folderStatus.totalFiles} file(s) • ${NetworkUtils.formatBytes(folderStatus.totalBytes)}",
-                            style = MonoMetricStyle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
-                        val detectedParts = buildList {
-                            if (folderStatus.hasAndroidData) add("Android/data")
-                            if (folderStatus.hasAndroidObb) add("Android/obb")
-                            if (folderStatus.hasWhatsApp) add("WhatsApp")
-                            if (folderStatus.hasAppsApks) add("App APKs")
-                            add("User Folders")
-                        }.joinToString(" • ")
                         Text(
-                            text = "Ready to restore: $detectedParts",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    } else {
-                        Text(
-                            text = "Status: /Internal Storage/LocalPulse not yet populated (or tap Refresh after receiving a clone)",
-                            style = MonoMetricStyle,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    if (!folderStatus.lastRestoreSummary.isNullOrBlank()) {
-                        Text(
-                            text = folderStatus.lastRestoreSummary,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary
+                            text = collapsedSummary,
+                            style = if (folderStatus.exists) MonoMetricStyle else MaterialTheme.typography.bodySmall,
+                            color = if (folderStatus.exists) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
+                Icon(
+                    imageVector = if (showBody) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (showBody) "Collapse One-Tap Restore" else "Expand One-Tap Restore",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
-            CloneOptionCheckboxRow(
-                checked = restoreAndroidData,
-                onCheckedChange = { restoreAndroidData = it },
-                title = "Restore Android/data & Android/obb",
-                subtitle = "Fixes per-app UID:ext_data_rw ownership & SELinux contexts automatically",
-                testTag = "checkbox_restore_android_data"
-            )
-            CloneOptionCheckboxRow(
-                checked = restoreWhatsApp,
-                onCheckedChange = { restoreWhatsApp = it },
-                title = "Restore WhatsApp Media & Databases",
-                subtitle = "Merges into /Android/media/com.whatsapp & /WhatsApp with media_rw permissions",
-                testTag = "checkbox_restore_whatsapp"
-            )
-            CloneOptionCheckboxRow(
-                checked = restoreUserFolders,
-                onCheckedChange = { restoreUserFolders = it },
-                title = "Move User Folders (DCIM, Download, Documents, etc.) to Storage Root",
-                subtitle = "Restores top-level folders from /LocalPulse into /Internal Storage",
-                testTag = "checkbox_restore_user_folders"
-            )
-
-            FilledTonalButton(
-                onClick = {
-                    onRestore(
-                        restoreAndroidData,
-                        restoreWhatsApp,
-                        restoreUserFolders,
-                        installBackedUpApks
-                    )
-                },
-                enabled = rootGranted && !isRestoring && (restoreAndroidData || restoreWhatsApp || restoreUserFolders),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .testTag("restore_from_localpulse_button"),
-                shape = RoundedCornerShape(14.dp)
+            AnimatedVisibility(
+                visible = showBody,
+                enter = expandVertically(),
+                exit = shrinkVertically()
             ) {
-                if (isRestoring) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Restoring & Fixing UID / SELinux...")
-                } else {
-                    Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Restore From LocalPulse Folder Now")
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    HorizontalDivider()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Restores Android/data, OBB, WhatsApp & folders from /LocalPulse and repairs UID + SELinux contexts.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = onRefreshStatus,
+                            enabled = rootGranted && !isRestoring,
+                            modifier = Modifier.testTag("refresh_localpulse_restore_button")
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Scan LocalPulse folder")
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (folderStatus.exists) {
+                                Text(
+                                    text = "Found in /Internal Storage/LocalPulse: ${folderStatus.totalFiles} file(s) • ${NetworkUtils.formatBytes(folderStatus.totalBytes)}",
+                                    style = MonoMetricStyle,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                val detectedParts = buildList {
+                                    if (folderStatus.hasAndroidData) add("Android/data")
+                                    if (folderStatus.hasAndroidObb) add("Android/obb")
+                                    if (folderStatus.hasWhatsApp) add("WhatsApp")
+                                    if (folderStatus.hasAppsApks) add("App APKs")
+                                    add("User Folders")
+                                }.joinToString(" • ")
+                                Text(
+                                    text = "Ready to restore: $detectedParts",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            } else {
+                                Text(
+                                    text = "Status: /Internal Storage/LocalPulse not yet populated (tap Refresh after receiving a clone)",
+                                    style = MonoMetricStyle,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (!folderStatus.lastRestoreSummary.isNullOrBlank()) {
+                                Text(
+                                    text = folderStatus.lastRestoreSummary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+
+                    CloneOptionCheckboxRow(
+                        checked = restoreAndroidData,
+                        onCheckedChange = { restoreAndroidData = it },
+                        title = "Restore Android/data & Android/obb",
+                        subtitle = "Fixes per-app UID:ext_data_rw ownership & SELinux contexts automatically",
+                        testTag = "checkbox_restore_android_data"
+                    )
+                    CloneOptionCheckboxRow(
+                        checked = restoreWhatsApp,
+                        onCheckedChange = { restoreWhatsApp = it },
+                        title = "Restore WhatsApp Media & Databases",
+                        subtitle = "Merges into /Android/media/com.whatsapp & /WhatsApp with media_rw permissions",
+                        testTag = "checkbox_restore_whatsapp"
+                    )
+                    CloneOptionCheckboxRow(
+                        checked = restoreUserFolders,
+                        onCheckedChange = { restoreUserFolders = it },
+                        title = "Move User Folders (DCIM, Download, Documents, etc.) to Storage Root",
+                        subtitle = "Restores top-level folders from /LocalPulse into /Internal Storage",
+                        testTag = "checkbox_restore_user_folders"
+                    )
+
+                    FilledTonalButton(
+                        onClick = {
+                            onRestore(
+                                restoreAndroidData,
+                                restoreWhatsApp,
+                                restoreUserFolders,
+                                installBackedUpApks
+                            )
+                        },
+                        enabled = rootGranted && !isRestoring && (restoreAndroidData || restoreWhatsApp || restoreUserFolders),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("restore_from_localpulse_button"),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        if (isRestoring) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Restoring & Fixing UID / SELinux...")
+                        } else {
+                            Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Restore From LocalPulse Folder Now")
+                        }
+                    }
                 }
             }
         }
@@ -1733,8 +1783,8 @@ private fun SimpleCloneSelectorCard(
             // Selective App Backups (with Android folder + SSAID) live in the dedicated App Backup tab
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.3f)),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -1744,26 +1794,34 @@ private fun SimpleCloneSelectorCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                         Text(
                             text = "Need Specific Apps + SSAID?",
-                            style = MaterialTheme.typography.labelLarge,
+                            style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "Stream or restore individual apps with their data & SSAID in App Backup.",
+                            text = "Stream or restore individual apps with their data, permissions & SSAID.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    FilledTonalButton(
+                    Button(
                         onClick = onOpenAppBackupTab,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         modifier = Modifier
-                            .heightIn(min = 48.dp)
+                            .heightIn(min = 44.dp)
                             .testTag("clone_jump_to_app_backup_button")
                     ) {
-                        Text("App Backup")
+                        Icon(
+                            imageVector = Icons.Rounded.Apps,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text("App Backup", maxLines = 1)
                     }
                 }
             }
@@ -1888,6 +1946,13 @@ private fun SimpleCloneSelectorCard(
             Button(
                 onClick = onStartClone,
                 enabled = canStart,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                ),
+                border = if (!canStart) BorderStroke(1.dp, MaterialTheme.colorScheme.outline) else null,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 54.dp)

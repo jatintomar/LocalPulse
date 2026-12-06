@@ -4,24 +4,32 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -32,6 +40,7 @@ import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -40,6 +49,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -50,18 +60,51 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.ExcludePatternMatcher
 import com.example.model.AppSettings
+import com.example.model.ColorPalettePreset
 import com.example.model.ConflictPolicy
 import com.example.model.SaveLocationMode
 import com.example.model.ThemeMode
 import com.example.network.NetworkUtils
+import com.example.ui.theme.CarbonCanvasDark
+import com.example.ui.theme.CarbonCardDark
+import com.example.ui.theme.CarbonPrimaryDark
+import com.example.ui.theme.CarbonSecondaryDark
+import com.example.ui.theme.CrispCanvasLight
+import com.example.ui.theme.CrispCardLight
+import com.example.ui.theme.CrispPrimaryLight
+import com.example.ui.theme.CrispSecondaryLight
+import com.example.ui.theme.CyberCanvasDark
+import com.example.ui.theme.CyberCardDark
+import com.example.ui.theme.CyberPrimaryDark
+import com.example.ui.theme.CyberSecondaryDark
 import com.example.ui.theme.MonoMetricStyle
+import com.example.ui.theme.NordicCanvasDark
+import com.example.ui.theme.NordicCardDark
+import com.example.ui.theme.NordicPrimaryDark
+import com.example.ui.theme.NordicSecondaryDark
+import com.example.ui.theme.ObsidianCanvasDark
+import com.example.ui.theme.ObsidianCardDark
+import com.example.ui.theme.ObsidianPrimaryDark
+import com.example.ui.theme.ObsidianSecondaryDark
+import com.example.ui.theme.WarmPaperCanvasLight
+import com.example.ui.theme.WarmPaperCardLight
+import com.example.ui.theme.WarmPaperPrimaryLight
+import com.example.ui.theme.WarmPaperSecondaryLight
 
+private data class AccordionPill(
+    val text: String,
+    val active: Boolean = false
+)
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
@@ -84,19 +127,30 @@ fun SettingsScreen(
     onUpdateAllowRemoteBrowse: (Boolean) -> Unit = {},
     onUpdateThermalGuardEnabled: (Boolean) -> Unit = {},
     onUpdateThermalPauseTempC: (Int) -> Unit = {},
+    onUpdateExcludeRulesEnabled: (Boolean) -> Unit = {},
+    onUpdateExcludePatterns: (String) -> Unit = {},
     onClearTrustedPeers: () -> Unit = {},
     onUpdateThemeMode: (ThemeMode) -> Unit,
+    onUpdateColorPalette: (ColorPalettePreset) -> Unit = {},
     onClearAllPartials: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var aliasInput by remember(settings.alias) { mutableStateOf(settings.alias) }
     var portInput by remember(settings.port) { mutableStateOf(settings.port.toString()) }
     var pinInput by remember(settings.pin) { mutableStateOf(settings.pin) }
+    var excludeInput by remember(settings.excludePatterns) { mutableStateOf(settings.excludePatterns) }
 
-    var networkExpanded by rememberSaveable { mutableStateOf(true) }
+    var networkExpanded by rememberSaveable { mutableStateOf(false) }
     var speedExpanded by rememberSaveable { mutableStateOf(false) }
     var storageExpanded by rememberSaveable { mutableStateOf(false) }
     var appearanceExpanded by rememberSaveable { mutableStateOf(false) }
+
+    val aliasDirty = aliasInput.isNotBlank() && aliasInput != settings.alias
+    val parsedPort = portInput.toIntOrNull()
+    val portDirty = parsedPort in 1024..65535 && parsedPort != settings.port
+    val pinDirty = pinInput != settings.pin
+    val excludeDirty = ExcludePatternMatcher.formatPatterns(ExcludePatternMatcher.parsePatterns(excludeInput)) !=
+        ExcludePatternMatcher.formatPatterns(ExcludePatternMatcher.parsePatterns(settings.excludePatterns))
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -117,19 +171,26 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = "Device identity, speed, save folder, and theme",
+                        text = "Device identity, speed, exclude rules, and palette",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
-            // 1) Network & Identity (Collapsible)
+            // 1) Network & Identity (Collapsible with Summary Pills)
             item {
-                val pinSummary = if (settings.pin.isNotBlank()) "PIN Set" else "No PIN"
+                val networkPills = buildList {
+                    add(AccordionPill(settings.alias, active = true))
+                    add(AccordionPill("Port ${settings.port}"))
+                    add(
+                        if (settings.pin.isNotBlank()) AccordionPill("PIN Set", active = true)
+                        else AccordionPill("No PIN")
+                    )
+                }
                 CollapsibleSettingsCard(
                     title = "Network & Identity",
-                    summary = "${settings.alias} • Port ${settings.port} • $pinSummary",
+                    summaryPills = networkPills,
                     icon = Icons.Rounded.Wifi,
                     expanded = networkExpanded,
                     onToggle = { networkExpanded = !networkExpanded },
@@ -149,13 +210,12 @@ fun SettingsScreen(
                                 .weight(1f)
                                 .testTag("settings_alias_input")
                         )
-                        Button(
+                        SettingsCommitButton(
+                            actionLabel = "Save",
+                            isDirty = aliasDirty,
                             onClick = { onUpdateAlias(aliasInput) },
-                            enabled = aliasInput.isNotBlank() && aliasInput != settings.alias,
-                            modifier = Modifier.testTag("settings_save_alias_button")
-                        ) {
-                            Text("Save")
-                        }
+                            testTag = "settings_save_alias_button"
+                        )
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
@@ -169,22 +229,22 @@ fun SettingsScreen(
                             value = portInput,
                             onValueChange = { portInput = it.filter { c -> c.isDigit() }.take(5) },
                             label = { Text("Server Port (default 53317)") },
+                            textStyle = MonoMetricStyle.copy(color = MaterialTheme.colorScheme.onSurface),
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("settings_port_input")
                         )
-                        Button(
+                        SettingsCommitButton(
+                            actionLabel = "Apply",
+                            isDirty = portDirty,
                             onClick = {
-                                val parsed = portInput.toIntOrNull() ?: 53317
-                                onUpdatePort(parsed)
+                                val validPort = portInput.toIntOrNull() ?: 53317
+                                onUpdatePort(validPort)
                             },
-                            enabled = portInput.toIntOrNull() in 1024..65535 && portInput.toIntOrNull() != settings.port,
-                            modifier = Modifier.testTag("settings_save_port_button")
-                        ) {
-                            Text("Apply")
-                        }
+                            testTag = "settings_save_port_button"
+                        )
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
@@ -199,18 +259,18 @@ fun SettingsScreen(
                             onValueChange = { pinInput = it.take(8) },
                             label = { Text("Optional Receive PIN") },
                             placeholder = { Text("Leave blank for no PIN") },
+                            textStyle = MonoMetricStyle.copy(color = MaterialTheme.colorScheme.onSurface),
                             singleLine = true,
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("settings_pin_input")
                         )
-                        Button(
+                        SettingsCommitButton(
+                            actionLabel = "Set",
+                            isDirty = pinDirty,
                             onClick = { onUpdatePin(pinInput) },
-                            enabled = pinInput != settings.pin,
-                            modifier = Modifier.testTag("settings_save_pin_button")
-                        ) {
-                            Text("Set")
-                        }
+                            testTag = "settings_save_pin_button"
+                        )
                     }
 
                     HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
@@ -225,16 +285,20 @@ fun SettingsScreen(
                 }
             }
 
-            // 2) Speed & Security (Collapsible)
+            // 2) Speed & Security (Collapsible with Summary Pills)
             item {
-                val speedSummary = buildString {
-                    append("${settings.maxParallelStreams}× Streams")
-                    append(if (settings.httpsEnabled) " • HTTPS" else " • HTTP")
-                    if (settings.quickSave) append(" • Quick Save")
+                val speedPills = buildList {
+                    add(AccordionPill("${settings.maxParallelStreams}× Streams", active = true))
+                    add(
+                        if (settings.httpsEnabled) AccordionPill("HTTPS TLS", active = true)
+                        else AccordionPill("HTTP")
+                    )
+                    if (settings.quickSave) add(AccordionPill("Quick Save", active = true))
+                    if (settings.thermalGuardEnabled) add(AccordionPill("${settings.thermalPauseTempC}°C Guard", active = true))
                 }
                 CollapsibleSettingsCard(
                     title = "Transfer Speed & Security",
-                    summary = speedSummary,
+                    summaryPills = speedPills,
                     icon = Icons.Rounded.Speed,
                     expanded = speedExpanded,
                     onToggle = { speedExpanded = !speedExpanded },
@@ -260,7 +324,7 @@ fun SettingsScreen(
                                 shape = SegmentedButtonDefaults.itemShape(index = idx, count = streamOptions.size),
                                 modifier = Modifier.testTag("parallel_streams_$count")
                             ) {
-                                Text(label, maxLines = 1)
+                                Text(label, style = MonoMetricStyle, maxLines = 1, softWrap = false)
                             }
                         }
                     }
@@ -341,7 +405,7 @@ fun SettingsScreen(
                                     shape = SegmentedButtonDefaults.itemShape(index = idx, count = tempOptions.size),
                                     modifier = Modifier.testTag("settings_thermal_temp_$temp")
                                 ) {
-                                    Text(label, maxLines = 1)
+                                    Text(label, style = MonoMetricStyle, maxLines = 1, softWrap = false)
                                 }
                             }
                         }
@@ -379,16 +443,32 @@ fun SettingsScreen(
                 }
             }
 
-            // 3) Save Destination & Staging (Collapsible)
+            // 3) Save Destination, Exclude Rules (.pulseignore) & Staging
             item {
-                val stagingSummary = if (stagedPartialsCount > 0) {
-                    "${settings.saveFolderDisplayName} • $stagedPartialsCount partial(s)"
-                } else {
-                    settings.saveFolderDisplayName
+                val saveModeLabel = when (settings.saveLocationMode) {
+                    SaveLocationMode.DOWNLOADS_ROOT -> "Downloads"
+                    SaveLocationMode.DOWNLOADS_LOCALPULSE -> "LocalPulse"
+                    SaveLocationMode.CUSTOM_SAF -> settings.saveFolderDisplayName.take(14)
+                }
+                val conflictShort = when (settings.conflictPolicy) {
+                    ConflictPolicy.SKIP_IDENTICAL -> "Skip"
+                    ConflictPolicy.OVERWRITE_IF_NEWER -> "Newer"
+                    ConflictPolicy.KEEP_BOTH -> "Keep Both"
+                }
+                val activePatternCount = ExcludePatternMatcher.parsePatterns(settings.excludePatterns).size
+                val storagePills = buildList {
+                    add(AccordionPill(saveModeLabel, active = true))
+                    add(AccordionPill(conflictShort, active = true))
+                    if (settings.excludeRulesEnabled && activePatternCount > 0) {
+                        add(AccordionPill(".pulseignore ($activePatternCount)", active = true))
+                    }
+                    if (stagedPartialsCount > 0) {
+                        add(AccordionPill("$stagedPartialsCount .part"))
+                    }
                 }
                 CollapsibleSettingsCard(
-                    title = "Save Destination & Staging",
-                    summary = stagingSummary,
+                    title = "Save Destination & Exclude Rules",
+                    summaryPills = storagePills,
                     icon = Icons.Rounded.FolderOpen,
                     expanded = storageExpanded,
                     onToggle = { storageExpanded = !storageExpanded },
@@ -425,7 +505,7 @@ fun SettingsScreen(
                                 shape = SegmentedButtonDefaults.itemShape(index = idx, count = locationModes.size),
                                 modifier = Modifier.testTag("save_mode_${mode.name.lowercase()}")
                             ) {
-                                Text(label, maxLines = 1)
+                                Text(label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -445,7 +525,9 @@ fun SettingsScreen(
                                 "Change Custom Folder (${settings.saveFolderDisplayName})"
                             } else {
                                 "Pick Custom Subfolder (SAF)"
-                            }
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
 
@@ -463,8 +545,8 @@ fun SettingsScreen(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     val conflictOptions = listOf(
-                        ConflictPolicy.SKIP_IDENTICAL to "Skip Same",
-                        ConflictPolicy.OVERWRITE_IF_NEWER to "Newer Only",
+                        ConflictPolicy.SKIP_IDENTICAL to "Skip",
+                        ConflictPolicy.OVERWRITE_IF_NEWER to "Newer",
                         ConflictPolicy.KEEP_BOTH to "Keep Both"
                     )
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
@@ -475,8 +557,71 @@ fun SettingsScreen(
                                 shape = SegmentedButtonDefaults.itemShape(index = idx, count = conflictOptions.size),
                                 modifier = Modifier.testTag("settings_conflict_${policy.name.lowercase()}")
                             ) {
-                                Text(label, maxLines = 1)
+                                Text(label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                             }
+                        }
+                    }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+                    // .pulseignore Exclude Pattern Rules
+                    SettingsToggleRow(
+                        title = "Ignore / Exclude Rules (.pulseignore)",
+                        subtitle = "Automatically skip caches, thumbnails, temp files & custom glob patterns during folder sends",
+                        checked = settings.excludeRulesEnabled,
+                        onCheckedChange = onUpdateExcludeRulesEnabled,
+                        testTag = "settings_exclude_rules_switch"
+                    )
+                    if (settings.excludeRulesEnabled) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            val presets = listOf(
+                                "Thumbnails & Caches" to ExcludePatternMatcher.PRESET_THUMBNAILS_CACHE,
+                                "Temp & Logs" to ExcludePatternMatcher.PRESET_TEMP_LOGS,
+                                "System Junk" to ExcludePatternMatcher.PRESET_SYSTEM_JUNK,
+                                "Dev / Build" to ExcludePatternMatcher.PRESET_DEV_BUILD
+                            )
+                            presets.forEach { (label, presetList) ->
+                                val active = ExcludePatternMatcher.hasAllPresetPatterns(excludeInput, presetList)
+                                FilterChip(
+                                    selected = active,
+                                    onClick = {
+                                        val updated = ExcludePatternMatcher.togglePreset(excludeInput, presetList)
+                                        excludeInput = updated
+                                        onUpdateExcludePatterns(updated)
+                                    },
+                                    label = { Text(label, maxLines = 1) },
+                                    modifier = Modifier.testTag("exclude_preset_${label.lowercase().replace(" ", "_")}")
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = excludeInput,
+                                onValueChange = { excludeInput = it },
+                                label = { Text("Exclude patterns (comma-separated)") },
+                                placeholder = { Text(".thumbnails, Cache, *.tmp, *.log") },
+                                textStyle = MonoMetricStyle.copy(color = MaterialTheme.colorScheme.onSurface),
+                                maxLines = 3,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_exclude_patterns_input")
+                            )
+                            SettingsCommitButton(
+                                actionLabel = "Apply",
+                                isDirty = excludeDirty,
+                                onClick = { onUpdateExcludePatterns(excludeInput) },
+                                testTag = "settings_save_exclude_patterns_button"
+                            )
                         }
                     }
 
@@ -512,35 +657,74 @@ fun SettingsScreen(
                 }
             }
 
-            // 4) Appearance (Collapsible)
+            // 4) Appearance & 6 Color Palettes (Options A–F)
             item {
                 val themeLabel = when (settings.themeMode) {
-                    ThemeMode.SYSTEM -> "System Default"
+                    ThemeMode.SYSTEM -> "System"
                     ThemeMode.LIGHT -> "Light"
                     ThemeMode.DARK -> "Dark"
                 }
+                val appearancePills = buildList {
+                    add(AccordionPill(settings.colorPalette.displayName, active = true))
+                    if (!settings.colorPalette.isLightOnly) {
+                        add(AccordionPill(themeLabel))
+                    } else {
+                        add(AccordionPill("Light"))
+                    }
+                }
                 CollapsibleSettingsCard(
-                    title = "Appearance",
-                    summary = "Theme: $themeLabel",
+                    title = "Appearance & Color Palette",
+                    summaryPills = appearancePills,
                     icon = Icons.Rounded.Palette,
                     expanded = appearanceExpanded,
                     onToggle = { appearanceExpanded = !appearanceExpanded },
                     testTag = "settings_section_appearance"
                 ) {
-                    val modes = listOf(
-                        ThemeMode.SYSTEM to "System",
-                        ThemeMode.LIGHT to "Light",
-                        ThemeMode.DARK to "Dark"
+                    Text(
+                        text = "Color Palette (Options A–F)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
                     )
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        modes.forEachIndexed { idx, (mode, label) ->
-                            SegmentedButton(
-                                selected = settings.themeMode == mode,
-                                onClick = { onUpdateThemeMode(mode) },
-                                shape = SegmentedButtonDefaults.itemShape(index = idx, count = modes.size),
-                                modifier = Modifier.testTag("theme_mode_${mode.name.lowercase()}")
-                            ) {
-                                Text(label)
+                    Text(
+                        text = "Pick your preferred high-contrast dark or daylight palette",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ColorPalettePreset.entries.forEach { preset ->
+                            ColorPaletteOptionCard(
+                                preset = preset,
+                                selected = settings.colorPalette == preset,
+                                onClick = { onUpdateColorPalette(preset) }
+                            )
+                        }
+                    }
+
+                    if (!settings.colorPalette.isLightOnly) {
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+                        Text(
+                            text = "Brightness Mode",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        val modes = listOf(
+                            ThemeMode.SYSTEM to "System",
+                            ThemeMode.LIGHT to "Light",
+                            ThemeMode.DARK to "Dark"
+                        )
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            modes.forEachIndexed { idx, (mode, label) ->
+                                SegmentedButton(
+                                    selected = settings.themeMode == mode,
+                                    onClick = { onUpdateThemeMode(mode) },
+                                    shape = SegmentedButtonDefaults.itemShape(index = idx, count = modes.size),
+                                    modifier = Modifier.testTag("theme_mode_${mode.name.lowercase()}")
+                                ) {
+                                    Text(label, maxLines = 1, softWrap = false)
+                                }
                             }
                         }
                     }
@@ -551,9 +735,169 @@ fun SettingsScreen(
 }
 
 @Composable
+private fun SettingsCommitButton(
+    actionLabel: String,
+    isDirty: Boolean,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    if (isDirty) {
+        Button(
+            onClick = onClick,
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag(testTag)
+        ) {
+            Text(actionLabel)
+        }
+    } else {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag(testTag)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = "$actionLabel up to date",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "Saved",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ColorPaletteOptionCard(
+    preset: ColorPalettePreset,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val swatches = when (preset) {
+        ColorPalettePreset.CYBER_MINT -> listOf(
+            CyberCanvasDark,
+            CyberCardDark,
+            CyberPrimaryDark,
+            CyberSecondaryDark
+        )
+        ColorPalettePreset.OBSIDIAN_COBALT -> listOf(
+            ObsidianCanvasDark,
+            ObsidianCardDark,
+            ObsidianPrimaryDark,
+            ObsidianSecondaryDark
+        )
+        ColorPalettePreset.CRISP_LIGHT -> listOf(
+            CrispCanvasLight,
+            CrispCardLight,
+            CrispPrimaryLight,
+            CrispSecondaryLight
+        )
+        ColorPalettePreset.NORDIC_GLACIER -> listOf(
+            NordicCanvasDark,
+            NordicCardDark,
+            NordicPrimaryDark,
+            NordicSecondaryDark
+        )
+        ColorPalettePreset.CARBON_COPPER -> listOf(
+            CarbonCanvasDark,
+            CarbonCardDark,
+            CarbonPrimaryDark,
+            CarbonSecondaryDark
+        )
+        ColorPalettePreset.WARM_PAPER -> listOf(
+            WarmPaperCanvasLight,
+            WarmPaperCardLight,
+            WarmPaperPrimaryLight,
+            WarmPaperSecondaryLight
+        )
+    }
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        color = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+        },
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("color_palette_${preset.name.lowercase()}")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy((-4).dp)) {
+                swatches.forEach { swatch ->
+                    Box(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .background(swatch)
+                            .border(
+                                width = 1.dp,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f),
+                                shape = CircleShape
+                            )
+                    )
+                }
+            }
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = preset.displayName,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = preset.subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = "${preset.displayName} selected",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun CollapsibleSettingsCard(
     title: String,
-    summary: String,
+    summaryPills: List<AccordionPill>,
     icon: ImageVector,
     expanded: Boolean,
     onToggle: () -> Unit,
@@ -564,7 +908,7 @@ private fun CollapsibleSettingsCard(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -582,20 +926,62 @@ private fun CollapsibleSettingsCard(
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(22.dp)
                 )
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     Text(
                         text = title,
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    if (!expanded) {
-                        Text(
-                            text = summary,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                    if (!expanded && summaryPills.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            summaryPills.forEach { pill ->
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (pill.active) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (pill.active) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                        else MaterialTheme.colorScheme.outline
+                                    )
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        if (pill.active) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = pill.text,
+                                            style = MonoMetricStyle,
+                                            color = if (pill.active) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Icon(

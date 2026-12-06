@@ -880,7 +880,12 @@ class DirectAppStreamEngine(
                     totalSkippedFiles += appSkippedFiles
                     totalSkippedBytes += appSkippedBytes
 
-                    // 4) Build manifest.json in RAM and send FRAME_APP_COMMIT
+                    // 4) Capture Runtime Permissions + AppOps & build manifest.json in RAM
+                    val permsBundle = if (options.includePermissionsAndAppOps) {
+                        ssaidBackupManager.collectPermissionsAndAppOps(pkg)
+                    } else {
+                        RootAppSsaidBackupManager.PermissionsBundle()
+                    }
                     val manifestJson = JSONObject().apply {
                         put("packageName", pkg)
                         put("label", app.label)
@@ -892,6 +897,15 @@ class DirectAppStreamEngine(
                         put("includeApk", options.includeApk)
                         put("includeUserData", options.includeUserData)
                         put("includeExternalDataAndObb", options.includeExternalDataAndObb)
+                        put("includePermissionsAndAppOps", options.includePermissionsAndAppOps)
+                        put("permissionsCount", permsBundle.grantedRuntimePermissions.size)
+                        put("appOpsCount", permsBundle.appOps.size)
+                        if (permsBundle.grantedRuntimePermissions.isNotEmpty()) {
+                            put("runtimePermissions", JSONArray(permsBundle.grantedRuntimePermissions))
+                        }
+                        if (permsBundle.appOps.isNotEmpty()) {
+                            put("appOps", JSONArray(permsBundle.appOps.map { (op, mode) -> "$op $mode" }))
+                        }
                         put("streamedZeroTemp", true)
                         put("deltaMirrorFormat", true)
                     }.toString(2)
@@ -1978,6 +1992,25 @@ class DirectAppStreamEngine(
                         if (ssaidVal.isNotBlank()) {
                             openDirectOrRootOutput(currentStagingEmulatedDir, currentStagingRootPath, "ssaid.txt") { targetOut ->
                                 targetOut.write((ssaidVal + "\n").toByteArray(Charsets.UTF_8))
+                            }
+                        }
+                        runCatching {
+                            val obj = JSONObject(manifestJson)
+                            obj.optJSONArray("runtimePermissions")?.let { arr ->
+                                val lines = (0 until arr.length()).map { arr.optString(it).trim() }.filter { it.isNotEmpty() }
+                                if (lines.isNotEmpty()) {
+                                    openDirectOrRootOutput(currentStagingEmulatedDir, currentStagingRootPath, "permissions.txt") { targetOut ->
+                                        targetOut.write((lines.joinToString("\n") + "\n").toByteArray(Charsets.UTF_8))
+                                    }
+                                }
+                            }
+                            obj.optJSONArray("appOps")?.let { arr ->
+                                val lines = (0 until arr.length()).map { arr.optString(it).trim() }.filter { it.isNotEmpty() }
+                                if (lines.isNotEmpty()) {
+                                    openDirectOrRootOutput(currentStagingEmulatedDir, currentStagingRootPath, "appops.txt") { targetOut ->
+                                        targetOut.write((lines.joinToString("\n") + "\n").toByteArray(Charsets.UTF_8))
+                                    }
+                                }
                             }
                         }
 

@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.Cable
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FastForward
@@ -196,15 +197,16 @@ fun StatusPill(
     containerColor: Color,
     contentColor: Color,
     icon: ImageVector? = null,
+    border: BorderStroke? = null,
+    onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(999.dp),
-        color = containerColor
-    ) {
+    val content: @Composable () -> Unit = {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.padding(
+                horizontal = 10.dp,
+                vertical = if (onClick != null) 6.dp else 4.dp
+            ),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
@@ -224,6 +226,25 @@ fun StatusPill(
                 overflow = TextOverflow.Ellipsis
             )
         }
+    }
+
+    if (onClick != null) {
+        Surface(
+            onClick = onClick,
+            modifier = modifier,
+            shape = RoundedCornerShape(999.dp),
+            color = containerColor,
+            border = border ?: BorderStroke(1.dp, contentColor.copy(alpha = 0.35f)),
+            content = content
+        )
+    } else {
+        Surface(
+            modifier = modifier,
+            shape = RoundedCornerShape(999.dp),
+            color = containerColor,
+            border = border,
+            content = content
+        )
     }
 }
 
@@ -417,6 +438,7 @@ fun ActiveTransferCard(
     onResume: (() -> Unit)? = null,
     onCancel: () -> Unit,
     onCancelFile: ((String) -> Unit)? = null,
+    onExportReceipt: ((ActiveTransferSession) -> Unit)? = null,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -912,22 +934,47 @@ fun ActiveTransferCard(
                 }
             }
 
-            // Dedicated "View All Files" button to inspect every file (Active, Queued, Completed, Skipped)
+            // Dedicated "View All Files" + "Export Receipt" actions
             if (session.files.size > 1 || isFinished) {
                 Spacer(modifier = Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = { showAllFilesDialog = true },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("view_all_files_button")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.FormatListBulleted,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text("View All Files (${session.completedCount}/${session.files.size} done)")
+                    OutlinedButton(
+                        onClick = { showAllFilesDialog = true },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("view_all_files_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FormatListBulleted,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "Files (${session.completedCount}/${session.files.size})",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (isFinished && onExportReceipt != null) {
+                        FilledTonalButton(
+                            onClick = { onExportReceipt(session) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("export_session_receipt_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Description,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Receipt", maxLines = 1)
+                        }
+                    }
                 }
             }
 

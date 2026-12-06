@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,23 +28,36 @@ import androidx.compose.material.icons.rounded.Casino
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.WifiTethering
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -97,12 +111,20 @@ fun ReceiveScreen(
     thermalPausedBanner: String? = null,
     onToggleThermalGuard: (Boolean) -> Unit = {},
     onDismissThermalBanner: () -> Unit = {},
+    discoveredPeersCount: Int = 0,
+    onRunQuickBenchmark: () -> Unit = {},
+    onToggleHttps: (Boolean) -> Unit = {},
+    onUpdatePin: (String) -> Unit = {},
+    onExportReceipt: (ActiveTransferSession) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val clipboardManager = LocalClipboardManager.current
     val pulseColors = LocalPulseColors.current
     val primaryIp = localIps.firstOrNull() ?: "127.0.0.1"
     val protoLabel = if (isHttpsActive) "HTTPS" else "HTTP"
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var showQuickPinDialog by remember { mutableStateOf(false) }
+    var quickPinInput by remember(settings.pin) { mutableStateOf(settings.pin) }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -135,28 +157,8 @@ fun ReceiveScreen(
                         )
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        IconButton(
-                            onClick = onOpenWifiDirect,
-                            modifier = Modifier.testTag("receive_wifi_direct_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.WifiTethering,
-                                contentDescription = "Wi-Fi Direct P2P Mode",
-                                tint = if (isWifiDirectConnected) pulseColors.verified else MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        IconButton(
-                            onClick = onOpenUsbWizard,
-                            modifier = Modifier.testTag("receive_usb_wizard_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Cable,
-                                contentDescription = "USB Cable Transfer Setup",
-                                tint = if (!usbTetherIp.isNullOrBlank()) pulseColors.verified else MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        IconButton(
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalIconButton(
                             onClick = onShowQrPair,
                             modifier = Modifier.testTag("qr_pair_icon_button")
                         ) {
@@ -166,15 +168,78 @@ fun ReceiveScreen(
                                 tint = MaterialTheme.colorScheme.primary
                             )
                         }
-                        IconButton(
-                            onClick = onRefreshNetwork,
-                            modifier = Modifier.testTag("refresh_network_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "Refresh local network address",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
+                        Box {
+                            FilledTonalIconButton(
+                                onClick = { showOverflowMenu = true },
+                                modifier = Modifier.testTag("receive_overflow_menu_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MoreVert,
+                                    contentDescription = "More connection actions",
+                                    tint = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Wi-Fi Direct P2P") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Rounded.WifiTethering,
+                                            contentDescription = null,
+                                            tint = if (isWifiDirectConnected) pulseColors.verified else MaterialTheme.colorScheme.primary
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onOpenWifiDirect()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("USB Cable Transfer") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Rounded.Cable,
+                                            contentDescription = null,
+                                            tint = if (!usbTetherIp.isNullOrBlank()) pulseColors.verified else MaterialTheme.colorScheme.primary
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onOpenUsbWizard()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Refresh Network IPs") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Rounded.Refresh,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onRefreshNetwork()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("LAN Speed & Ping Test") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Rounded.Speed,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onRunQuickBenchmark()
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -224,24 +289,37 @@ fun ReceiveScreen(
                                     modifier = Modifier.weight(1f),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
                                         StatusPill(
                                             text = if (isServerRunning) "$protoLabel • $boundPort" else "PAUSED",
                                             containerColor = if (isServerRunning) pulseColors.verifiedContainer else MaterialTheme.colorScheme.surfaceVariant,
                                             contentColor = if (isServerRunning) pulseColors.verified else MaterialTheme.colorScheme.onSurfaceVariant,
-                                            icon = if (isHttpsActive) Icons.Rounded.Lock else Icons.Rounded.Wifi
+                                            icon = if (isHttpsActive) Icons.Rounded.Lock else Icons.Rounded.Wifi,
+                                            onClick = { onToggleHttps(!isHttpsActive) },
+                                            modifier = Modifier.testTag("hero_protocol_pill")
                                         )
-                                        if (settings.pin.isNotBlank()) {
-                                            StatusPill(
-                                                text = "PIN",
-                                                containerColor = pulseColors.checkpointContainer,
-                                                contentColor = pulseColors.checkpoint,
-                                                icon = Icons.Rounded.Lock
-                                            )
-                                        }
+                                        StatusPill(
+                                            text = if (settings.pin.isNotBlank()) "PIN ON" else "Set PIN",
+                                            containerColor = if (settings.pin.isNotBlank()) {
+                                                pulseColors.checkpointContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.surfaceVariant
+                                            },
+                                            contentColor = if (settings.pin.isNotBlank()) {
+                                                pulseColors.checkpoint
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            icon = if (settings.pin.isNotBlank()) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                                            onClick = {
+                                                quickPinInput = settings.pin
+                                                showQuickPinDialog = true
+                                            },
+                                            modifier = Modifier.testTag("hero_pin_pill")
+                                        )
                                     }
 
                                     Row(
@@ -329,32 +407,70 @@ fun ReceiveScreen(
                                 )
                             }
 
-                            // Single compact control row: Quick Save + Power + QR Pair
+                            // Single compact control row: Quick Save / Ask First + Power + QR Pair
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                FilterChip(
-                                    selected = settings.quickSave,
+                                Surface(
                                     onClick = { onToggleQuickSave(!settings.quickSave) },
-                                    label = { Text(if (settings.quickSave) "Quick Save" else "Confirm", maxLines = 1) },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Bolt,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (settings.quickSave) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant
                                     },
+                                    border = BorderStroke(
+                                        width = if (settings.quickSave) 1.5.dp else 1.dp,
+                                        color = if (settings.quickSave) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.outline
+                                        }
+                                    ),
                                     modifier = Modifier
                                         .weight(1f)
+                                        .heightIn(min = 42.dp)
                                         .testTag("quick_save_chip")
-                                )
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = if (settings.quickSave) Icons.Rounded.Bolt else Icons.Rounded.VerifiedUser,
+                                            contentDescription = if (settings.quickSave) "Quick Save enabled" else "Ask before saving",
+                                            tint = if (settings.quickSave) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface
+                                            },
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(
+                                            text = if (settings.quickSave) "Quick Save" else "Ask First",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = if (settings.quickSave) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
 
                                 FilledTonalButton(
                                     onClick = onToggleServer,
+                                    shape = RoundedCornerShape(12.dp),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                                    modifier = Modifier.testTag("toggle_server_button")
+                                    modifier = Modifier
+                                        .heightIn(min = 42.dp)
+                                        .testTag("toggle_server_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.PowerSettingsNew,
@@ -367,16 +483,21 @@ fun ReceiveScreen(
 
                                 OutlinedButton(
                                     onClick = onShowQrPair,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                                    modifier = Modifier.testTag("show_qr_pair_button")
+                                    modifier = Modifier
+                                        .heightIn(min = 42.dp)
+                                        .testTag("show_qr_pair_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.QrCode2,
                                         contentDescription = "Show QR Pair",
+                                        tint = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Spacer(Modifier.width(4.dp))
-                                    Text("QR")
+                                    Text("QR", color = MaterialTheme.colorScheme.primary)
                                 }
                             }
                         }
@@ -391,6 +512,7 @@ fun ReceiveScreen(
                         session = activeReceiveSession,
                         onCancel = { onCancelReceive(activeReceiveSession.sessionId) },
                         onCancelFile = { fileId -> onCancelReceiveFile(activeReceiveSession.sessionId, fileId) },
+                        onExportReceipt = onExportReceipt,
                         onDismiss = onDismissReceive
                     )
                 }
@@ -468,7 +590,71 @@ fun ReceiveScreen(
                     )
                 }
             }
+
+            // Active Paths, Security & Quick Benchmark Strip (Interactive Pills)
+            item {
+                ActivePathsAndBenchmarkCard(
+                    wifiBandLabel = deviceHealth.wifiBandLabel,
+                    wifiSpeedMbps = deviceHealth.wifiLinkMbps,
+                    usbTetherIp = usbTetherIp,
+                    usbCablePlugged = usbCablePlugged,
+                    isHttpsActive = isHttpsActive,
+                    hasPinSet = settings.pin.isNotBlank(),
+                    parallelStreams = settings.maxParallelStreams,
+                    discoveredPeersCount = discoveredPeersCount,
+                    onTapWifi = onOpenWifiDirect,
+                    onTapUsb = onOpenUsbWizard,
+                    onTapSecurity = { onToggleHttps(!isHttpsActive) },
+                    onTapPin = {
+                        quickPinInput = settings.pin
+                        showQuickPinDialog = true
+                    },
+                    onTapQr = onShowQrPair,
+                    onRunQuickBenchmark = onRunQuickBenchmark
+                )
+            }
         }
+    }
+
+    if (showQuickPinDialog) {
+        AlertDialog(
+            onDismissRequest = { showQuickPinDialog = false },
+            title = { Text("Receive PIN Protection") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Require a PIN before incoming devices can send or remotely browse files. Leave blank to disable.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = quickPinInput,
+                        onValueChange = { quickPinInput = it.take(8) },
+                        label = { Text("Receive PIN") },
+                        placeholder = { Text("e.g. 4829") },
+                        textStyle = MonoMetricStyle.copy(color = MaterialTheme.colorScheme.onSurface),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("quick_pin_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onUpdatePin(quickPinInput)
+                        showQuickPinDialog = false
+                    },
+                    modifier = Modifier.testTag("quick_pin_save_button")
+                ) {
+                    Text(if (quickPinInput.isBlank()) "Disable PIN" else "Save PIN")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showQuickPinDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 }
 
@@ -516,6 +702,137 @@ private fun CapabilityTile(
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ActivePathsAndBenchmarkCard(
+    wifiBandLabel: String,
+    wifiSpeedMbps: Int,
+    usbTetherIp: String?,
+    usbCablePlugged: Boolean,
+    isHttpsActive: Boolean,
+    hasPinSet: Boolean,
+    parallelStreams: Int,
+    discoveredPeersCount: Int,
+    onTapWifi: () -> Unit,
+    onTapUsb: () -> Unit,
+    onTapSecurity: () -> Unit,
+    onTapPin: () -> Unit,
+    onTapQr: () -> Unit,
+    onRunQuickBenchmark: () -> Unit
+) {
+    val pulseColors = LocalPulseColors.current
+    val hasUsbIp = !usbTetherIp.isNullOrBlank()
+    val wifiConnected = wifiSpeedMbps > 0
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Interactive Path Controls",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "${parallelStreams}× streams · ${if (discoveredPeersCount == 1) "1 peer online" else "$discoveredPeersCount peers online"} · Tap any pill",
+                        style = MonoMetricStyle,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onRunQuickBenchmark,
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .heightIn(min = 40.dp)
+                        .testTag("receive_quick_benchmark_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Speed,
+                        contentDescription = "Run LAN speed and latency benchmark",
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text("Speed Test", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StatusPill(
+                    text = if (wifiConnected) "$wifiBandLabel · ${wifiSpeedMbps} Mbps" else "Wi-Fi Direct",
+                    containerColor = if (wifiConnected) pulseColors.verifiedContainer else MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = if (wifiConnected) pulseColors.verified else MaterialTheme.colorScheme.onSurface,
+                    icon = Icons.Rounded.Wifi,
+                    onClick = onTapWifi,
+                    modifier = Modifier.testTag("path_pill_wifi")
+                )
+                StatusPill(
+                    text = when {
+                        hasUsbIp -> "USB Active"
+                        usbCablePlugged -> "USB Plugged"
+                        else -> "USB Link"
+                    },
+                    containerColor = when {
+                        hasUsbIp -> pulseColors.verifiedContainer
+                        usbCablePlugged -> pulseColors.checkpointContainer
+                        else -> MaterialTheme.colorScheme.surfaceVariant
+                    },
+                    contentColor = when {
+                        hasUsbIp -> pulseColors.verified
+                        usbCablePlugged -> pulseColors.checkpoint
+                        else -> MaterialTheme.colorScheme.onSurface
+                    },
+                    icon = Icons.Rounded.Cable,
+                    onClick = onTapUsb,
+                    modifier = Modifier.testTag("path_pill_usb")
+                )
+                StatusPill(
+                    text = if (isHttpsActive) "HTTPS TLS" else "HTTP Plain",
+                    containerColor = if (isHttpsActive) pulseColors.verifiedContainer else pulseColors.checkpointContainer.copy(alpha = 0.75f),
+                    contentColor = if (isHttpsActive) pulseColors.verified else pulseColors.checkpoint,
+                    icon = if (isHttpsActive) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                    onClick = onTapSecurity,
+                    modifier = Modifier.testTag("path_pill_https")
+                )
+                StatusPill(
+                    text = if (hasPinSet) "PIN Protected" else "PIN Off",
+                    containerColor = if (hasPinSet) pulseColors.checkpointContainer else MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = if (hasPinSet) pulseColors.checkpoint else MaterialTheme.colorScheme.onSurface,
+                    icon = Icons.Rounded.Lock,
+                    onClick = onTapPin,
+                    modifier = Modifier.testTag("path_pill_pin")
+                )
+                StatusPill(
+                    text = "QR Pair",
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    icon = Icons.Rounded.QrCode2,
+                    onClick = onTapQr,
+                    modifier = Modifier.testTag("path_pill_qr")
                 )
             }
         }

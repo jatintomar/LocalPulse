@@ -3,11 +3,14 @@ package com.example.network
 import com.example.data.DeviceHealthSnapshot
 import com.example.data.FinalizationResult
 import com.example.data.PartialStorageManager
+import com.example.data.TransferDiagnosticLog
 import com.example.model.ActiveTransferSession
 import com.example.model.AppSettings
 import com.example.model.CompletedManifestEntry
 import com.example.model.CompletedTransferRecord
 import com.example.model.ConflictPolicy
+import com.example.model.DeltaApplyResultDto
+import com.example.model.DeltaManifestResponseDto
 import com.example.model.DeviceInfoDto
 import com.example.model.FileMetaDto
 import com.example.model.FileProgressItem
@@ -99,6 +102,8 @@ class LocalSendServer(
     private val offsetErrAdapter = NetworkUtils.moshi.adapter(OffsetMismatchErrorDto::class.java)
     private val resumeStatusAdapter = NetworkUtils.moshi.adapter(ResumeStatusResponseDto::class.java)
     private val simpleErrAdapter = NetworkUtils.moshi.adapter(SimpleErrorDto::class.java)
+    private val deltaManifestAdapter = NetworkUtils.moshi.adapter(DeltaManifestResponseDto::class.java)
+    private val deltaApplyAdapter = NetworkUtils.moshi.adapter(DeltaApplyResultDto::class.java)
 
     private data class ReceiveFileSlot(
         val meta: FileMetaDto,
@@ -329,6 +334,13 @@ class LocalSendServer(
                     method == "POST" && path == "/api/localsend/v2/upload-batch" -> {
                         handleUploadBatchStream(socket, input, output, headers, queryParams, clientWantsKeepAlive)
                     }
+                    method == "GET" && path == "/api/localsend/v2/delta-manifest" -> {
+                        handleDeltaManifest(output, queryParams, clientWantsKeepAlive)
+                        clientWantsKeepAlive
+                    }
+                    method == "POST" && path == "/api/localsend/v2/upload-delta" -> {
+                        handleUploadDeltaStream(socket, input, output, headers, queryParams, clientWantsKeepAlive)
+                    }
                     method == "POST" && path == "/api/localsend/v2/benchmark/sink" -> {
                         LocalServerExtensions.handleBenchmarkSink(
                             input = input,
@@ -415,6 +427,7 @@ class LocalSendServer(
             supportsBatchStream = true,
             supportsRemoteBrowse = settings.allowRemoteBrowse,
             supportsBenchmark = true,
+            supportsDeltaBlocks = true,
             batteryPercent = health?.batteryPercent?.takeIf { it in 0..100 },
             isCharging = health?.isCharging,
             freeStorageBytes = health?.freeStorageBytes?.takeIf { it > 0L },
@@ -636,6 +649,7 @@ class LocalSendServer(
             completedFiles = completedFiles.ifEmpty { null },
             supportsChunkedUpload = true,
             supportsBatchStream = true,
+            supportsDeltaBlocks = true,
             completedChunks = completedChunksMap.ifEmpty { null },
             chunkSizeBytes = DEFAULT_CHUNK_SIZE_BYTES
         )
@@ -1273,6 +1287,244 @@ class LocalSendServer(
         }
     }
 
+    /**
+     * Sub-Chunk Delta Block Manifest Endpoint (`GET /api/localsend/v2/delta-manifest`):
+     * If a previous version of the target file exists locally, returns its 512 KB–1 MB block hashes
+     * so the sender only uploads modified blocks.
+     */
+    private fun handleDeltaManifest(
+        output: OutputStream,
+        queryParams: Map<String, String>,
+        keepAlive: Boolean
+    ) {
+        val sessionId = queryParams["sessionId"].orEmpty()
+        val fileId = queryParams["fileId"].orEmpty()
+        val token = queryParams["token"].orEmpty()
+        val ctx = activeSessions[sessionId]
+        val slot = ctx?.slots?.get(fileId)
+        if (ctx == null || slot == null || slot.token != token) {
+            writeJsonResponse(output, 404, "Not Found", simpleErrAdapter.toJson(SimpleErrorDto("Invalid session or file")), keepAlive = keepAlive)
+            return
+        }
+        val settings = settingsProvider()
+        val existing = storage.findExistingDestinationFile(slot.meta, settings.saveLocationMode)
+        if (existing == null || existing.length() < 1024L * 1024L) {
+            writeJsonResponse(
+                output,
+                200,
+                "OK",
+                deltaManifestAdapter.toJson(DeltaManifestResponseDto(available = false)),
+                keepAlive = keepAlive
+            )
+            return
+        }
+        val blockSize = DeltaBlockEngine.chooseBlockSize(maxOf(slot.meta.size, existing.length()))
+        val hashes = runCatching { DeltaBlockEngine.computeBlockHashes(existing, blockSize) }.getOrDefault(emptyList())
+        val resp = if (hashes.isNotEmpty()) {
+            DeltaManifestResponseDto(
+                available = true,
+                blockSize = blockSize,
+                existingSize = existing.length(),
+                blockHashes = hashes
+            )
+        } else {
+            DeltaManifestResponseDto(available = false)
+        }
+        writeJsonResponse(output, 200, "OK", deltaManifestAdapter.toJson(resp), keepAlive = keepAlive)
+    }
+
+    /**
+     * Sub-Chunk Delta Block Reconstruction Endpoint (`POST /api/localsend/v2/upload-delta`):
+     * Rebuilds `.part` by copying matching blocks directly from the existing local file and
+     * reading only modified literal blocks from the wire.
+     */
+    private fun handleUploadDeltaStream(
+        socket: Socket,
+        input: BufferedInputStream,
+        output: OutputStream,
+        headers: Map<String, String>,
+        queryParams: Map<String, String>,
+        clientWantsKeepAlive: Boolean
+    ): Boolean {
+        val sessionId = queryParams["sessionId"].orEmpty()
+        val fileId = queryParams["fileId"].orEmpty()
+        val token = queryParams["token"].orEmpty()
+        val blockSize = queryParams["blockSize"]?.toIntOrNull()?.coerceIn(65536, 4 * 1024 * 1024)
+            ?: DeltaBlockEngine.SMALL_BLOCK_BYTES
+        val ctx = activeSessions[sessionId]
+        val slot = ctx?.slots?.get(fileId)
+        if (ctx == null || slot == null || slot.token != token) {
+            writeJsonResponse(output, 404, "Not Found", simpleErrAdapter.toJson(SimpleErrorDto("Invalid session or file")), keepAlive = false)
+            return false
+        }
+        if (ctx.cancelled.get() || ctx.cancelledFileIds.contains(fileId)) {
+            writeJsonResponse(output, 410, "Gone", simpleErrAdapter.toJson(SimpleErrorDto("Cancelled")), keepAlive = false)
+            return false
+        }
+
+        val settings = settingsProvider()
+        val existingFile = storage.findExistingDestinationFile(slot.meta, settings.saveLocationMode)
+        if (existingFile == null || !existingFile.exists() || !existingFile.canRead()) {
+            writeJsonResponse(output, 409, "Conflict", simpleErrAdapter.toJson(SimpleErrorDto("Basis file unavailable for delta")), keepAlive = false)
+            return false
+        }
+
+        val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
+        val contentLength = headers["content-length"]?.toLongOrNull()
+        val canKeepAlive = clientWantsKeepAlive && (isChunked || contentLength != null)
+        val bodyStream: InputStream = if (isChunked) {
+            HttpChunkedInputStream(input, ::readAsciiLine)
+        } else {
+            input
+        }
+        val dataIn = DataInputStream(BufferedInputStream(bodyStream, TlsCertManager.STREAM_BUFFER_BYTES))
+
+        val partFile = storage.partFileForKey(slot.stagingKey)
+        partFile.parentFile?.mkdirs()
+        val expectedSha = slot.meta.sha256?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
+        val digest = if (settings.verifySha256 && expectedSha != null) MessageDigest.getInstance("SHA-256") else null
+
+        ctx.activeSockets.add(socket)
+        ctx.activeFileSockets[fileId] = socket
+        ctx.transportSummary = "Sub-Chunk Delta Sync"
+
+        var totalWritten = 0L
+        var copiedBlocks = 0
+        var uploadedBlocks = 0
+        var savedBytes = 0L
+        var windowBytes = 0L
+        var windowStartMs = System.currentTimeMillis()
+        var lastEmitMs = windowStartMs
+
+        try {
+            val buf = ByteArray(blockSize)
+            RandomAccessFile(existingFile, "r").use { basisRaf ->
+                RandomAccessFile(partFile, "rw").use { outRaf ->
+                    outRaf.setLength(0L)
+                    while (true) {
+                        if (ctx.cancelled.get() || ctx.cancelledFileIds.contains(fileId)) {
+                            throw InterruptedException("Transfer cancelled")
+                        }
+                        val op = dataIn.read()
+                        if (op == -1 || op == DeltaBlockEngine.OP_EOF) break
+                        when (op) {
+                            DeltaBlockEngine.OP_COPY_EXISTING -> {
+                                val basisIndex = dataIn.readInt()
+                                val len = dataIn.readInt()
+                                if (basisIndex < 0 || len <= 0 || len > buf.size) {
+                                    throw IllegalStateException("Invalid delta copy op")
+                                }
+                                val basisOffset = basisIndex.toLong() * blockSize.toLong()
+                                basisRaf.seek(basisOffset)
+                                basisRaf.readFully(buf, 0, len)
+                                outRaf.write(buf, 0, len)
+                                digest?.update(buf, 0, len)
+                                totalWritten += len
+                                savedBytes += len
+                                copiedBlocks++
+                                windowBytes += len
+                            }
+                            DeltaBlockEngine.OP_LITERAL_DATA -> {
+                                val len = dataIn.readInt()
+                                if (len <= 0 || len > buf.size) {
+                                    throw IllegalStateException("Invalid delta literal len")
+                                }
+                                dataIn.readFully(buf, 0, len)
+                                outRaf.write(buf, 0, len)
+                                digest?.update(buf, 0, len)
+                                totalWritten += len
+                                uploadedBlocks++
+                                windowBytes += len
+                            }
+                            else -> throw IllegalStateException("Unknown delta op: $op")
+                        }
+
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmitMs >= 160L) {
+                            val elapsed = (now - windowStartMs).coerceAtLeast(1L)
+                            val speed = (windowBytes * 1000L) / elapsed
+                            if (elapsed >= 1_000L) {
+                                windowBytes = 0L
+                                windowStartMs = now
+                            }
+                            ctx.fileSpeeds[fileId] = speed
+                            ctx.progressMap[fileId] = ctx.progressMap[fileId]!!.copy(
+                                bytesTransferred = totalWritten.coerceAtMost(slot.meta.size),
+                                bytesPerSecond = speed,
+                                stageLabel = "Delta (saved ${NetworkUtils.formatBytes(savedBytes)})",
+                                status = FileTransferStatus.TRANSFERRING
+                            )
+                            emitSessionUpdate(ctx, SessionStatus.ACTIVE, null)
+                            lastEmitMs = now
+                        }
+                    }
+                    outRaf.fd.sync()
+                }
+            }
+
+            ctx.fileSpeeds.remove(fileId)
+            var alreadyVerified = false
+            if (digest != null && expectedSha != null) {
+                val actual = digest.digest().toHexString()
+                if (!actual.equals(expectedSha, ignoreCase = true)) {
+                    storage.discardPartial(slot.stagingKey)
+                    writeJsonResponse(output, 422, "Unprocessable Entity", simpleErrAdapter.toJson(SimpleErrorDto("Delta SHA-256 mismatch")), keepAlive = canKeepAlive)
+                    return canKeepAlive
+                }
+                alreadyVerified = true
+            }
+
+            TransferDiagnosticLog.log(
+                "DELTA",
+                "Received ${slot.meta.fileName} via Sub-Chunk Delta: copied $copiedBlocks local blocks (${NetworkUtils.formatBytes(savedBytes)} saved), uploaded $uploadedBlocks modified blocks"
+            )
+
+            ctx.progressMap[fileId] = ctx.progressMap[fileId]!!.copy(
+                bytesTransferred = totalWritten,
+                bytesPerSecond = 0L,
+                stageLabel = "Delta Saved (${NetworkUtils.formatBytes(savedBytes)} skipped)",
+                status = FileTransferStatus.FINALIZING
+            )
+            emitSessionUpdate(ctx, SessionStatus.ACTIVE, null)
+
+            val resultDto = DeltaApplyResultDto(
+                status = "delta_ok",
+                copiedBlocks = copiedBlocks,
+                uploadedBlocks = uploadedBlocks,
+                savedBytes = savedBytes,
+                verifiedSha256 = alreadyVerified || (settings.verifySha256 && expectedSha != null)
+            )
+            writeJsonResponse(output, 200, "OK", deltaApplyAdapter.toJson(resultDto), keepAlive = canKeepAlive)
+
+            val forceOverwrite = true // Delta upload specifically updates the existing basis file
+            scope.launch(Dispatchers.IO) {
+                finalizationSemaphore.withPermit {
+                    finalizeReceivedFileAsync(
+                        ctx = ctx,
+                        fileId = fileId,
+                        slot = slot,
+                        finalBytes = totalWritten,
+                        expectedSha = if (settings.verifySha256) expectedSha else null,
+                        alreadyVerified = alreadyVerified,
+                        settingsSnapshot = settings,
+                        forceOverwriteExisting = forceOverwrite,
+                        deltaBytesSaved = savedBytes
+                    )
+                }
+            }
+            return canKeepAlive
+        } catch (e: Exception) {
+            ctx.fileSpeeds.remove(fileId)
+            storage.discardPartial(slot.stagingKey)
+            TransferDiagnosticLog.log("DELTA", "Delta upload error for ${slot.meta.fileName}: ${e.message}", isError = true)
+            writeJsonResponse(output, 500, "Internal Server Error", simpleErrAdapter.toJson(SimpleErrorDto(e.message ?: "Delta failed")), keepAlive = false)
+            return false
+        } finally {
+            ctx.activeFileSockets.remove(fileId, socket)
+            ctx.activeSockets.remove(socket)
+        }
+    }
+
     private fun finalizeReceivedFileAsync(
         ctx: ReceiveSessionContext,
         fileId: String,
@@ -1280,7 +1532,9 @@ class LocalSendServer(
         finalBytes: Long,
         expectedSha: String?,
         alreadyVerified: Boolean,
-        settingsSnapshot: AppSettings
+        settingsSnapshot: AppSettings,
+        forceOverwriteExisting: Boolean = false,
+        deltaBytesSaved: Long = 0L
     ) {
         if (ctx.cancelled.get() || ctx.cancelledFileIds.contains(fileId)) {
             storage.discardPartial(slot.stagingKey)
@@ -1298,7 +1552,7 @@ class LocalSendServer(
                 expectedSha256 = expectedSha,
                 alreadyVerified = alreadyVerified,
                 lastModified = slot.meta.lastModified,
-                overwriteExisting = ctx.conflictPolicy == ConflictPolicy.OVERWRITE_IF_NEWER
+                overwriteExisting = forceOverwriteExisting || ctx.conflictPolicy == ConflictPolicy.OVERWRITE_IF_NEWER
             )
             onPartialsChanged()
 
@@ -1317,7 +1571,11 @@ class LocalSendServer(
                     ctx.progressMap[fileId] = ctx.progressMap[fileId]!!.copy(
                         bytesTransferred = finalBytes,
                         bytesPerSecond = 0L,
-                        stageLabel = if (result.verifiedSha256) "Verified" else "Saved",
+                        stageLabel = when {
+                            deltaBytesSaved > 0L -> "Delta (-${NetworkUtils.formatBytes(deltaBytesSaved)})"
+                            result.verifiedSha256 -> "Verified"
+                            else -> "Saved"
+                        },
                         status = FileTransferStatus.COMPLETED,
                         verifiedSha256 = result.verifiedSha256,
                         savedLocation = result.savedLocation
@@ -1348,7 +1606,8 @@ class LocalSendServer(
                             savedUriOrPath = result.savedLocation,
                             verifiedSha256 = result.verifiedSha256,
                             resumedFromBytes = slot.initialOffset,
-                            completedAtEpochMs = completedNow
+                            completedAtEpochMs = completedNow,
+                            deltaBytesSaved = deltaBytesSaved
                         )
                     )
                     evaluateAndEmitSessionStatus(ctx)

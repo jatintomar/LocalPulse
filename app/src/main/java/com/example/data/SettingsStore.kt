@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AppSettings
+import com.example.model.ColorPalettePreset
 import com.example.model.ConflictPolicy
 import com.example.model.SaveLocationMode
 import com.example.model.ThemeMode
@@ -39,6 +40,7 @@ class SettingsStore(private val context: Context) {
         val ROOT_TURBO_ENABLED = booleanPreferencesKey("root_turbo_enabled")
         val USE_ROOT_IN_NORMAL_MODE = booleanPreferencesKey("use_root_in_normal_mode")
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val COLOR_PALETTE = stringPreferencesKey("color_palette")
         val CONFLICT_POLICY = stringPreferencesKey("conflict_policy")
         val CHUNKED_LARGE_FILES = booleanPreferencesKey("chunked_large_files")
         val SMALL_FILE_BATCH = booleanPreferencesKey("small_file_batch")
@@ -47,6 +49,8 @@ class SettingsStore(private val context: Context) {
         val TRUSTED_FINGERPRINTS = stringSetPreferencesKey("trusted_fingerprints")
         val THERMAL_GUARD_ENABLED = booleanPreferencesKey("thermal_guard_enabled")
         val THERMAL_PAUSE_TEMP_C = intPreferencesKey("thermal_pause_temp_c")
+        val EXCLUDE_RULES_ENABLED = booleanPreferencesKey("exclude_rules_enabled")
+        val EXCLUDE_PATTERNS = stringPreferencesKey("exclude_patterns")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -84,6 +88,9 @@ class SettingsStore(private val context: Context) {
             themeMode = runCatching {
                 ThemeMode.valueOf(prefs[Keys.THEME_MODE] ?: ThemeMode.SYSTEM.name)
             }.getOrDefault(ThemeMode.SYSTEM),
+            colorPalette = runCatching {
+                ColorPalettePreset.valueOf(prefs[Keys.COLOR_PALETTE] ?: ColorPalettePreset.CYBER_MINT.name)
+            }.getOrDefault(ColorPalettePreset.CYBER_MINT),
             conflictPolicy = runCatching {
                 ConflictPolicy.valueOf(prefs[Keys.CONFLICT_POLICY] ?: ConflictPolicy.SKIP_IDENTICAL.name)
             }.getOrDefault(ConflictPolicy.SKIP_IDENTICAL),
@@ -93,7 +100,9 @@ class SettingsStore(private val context: Context) {
             allowRemoteBrowse = prefs[Keys.ALLOW_REMOTE_BROWSE] ?: true,
             trustedFingerprints = prefs[Keys.TRUSTED_FINGERPRINTS] ?: emptySet(),
             thermalGuardEnabled = prefs[Keys.THERMAL_GUARD_ENABLED] ?: true,
-            thermalPauseTempC = (prefs[Keys.THERMAL_PAUSE_TEMP_C] ?: 43).coerceIn(39, 48)
+            thermalPauseTempC = (prefs[Keys.THERMAL_PAUSE_TEMP_C] ?: 43).coerceIn(39, 48),
+            excludeRulesEnabled = prefs[Keys.EXCLUDE_RULES_ENABLED] ?: true,
+            excludePatterns = prefs[Keys.EXCLUDE_PATTERNS] ?: ExcludePatternMatcher.DEFAULT_PATTERNS
         )
     }
 
@@ -196,6 +205,10 @@ class SettingsStore(private val context: Context) {
         context.settingsDataStore.edit { it[Keys.THEME_MODE] = mode.name }
     }
 
+    suspend fun updateColorPalette(preset: ColorPalettePreset) {
+        context.settingsDataStore.edit { it[Keys.COLOR_PALETTE] = preset.name }
+    }
+
     suspend fun updateConflictPolicy(policy: ConflictPolicy) {
         context.settingsDataStore.edit { it[Keys.CONFLICT_POLICY] = policy.name }
     }
@@ -244,6 +257,15 @@ class SettingsStore(private val context: Context) {
 
     suspend fun updateThermalPauseTempC(tempC: Int) {
         context.settingsDataStore.edit { it[Keys.THERMAL_PAUSE_TEMP_C] = tempC.coerceIn(39, 48) }
+    }
+
+    suspend fun updateExcludeRulesEnabled(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.EXCLUDE_RULES_ENABLED] = enabled }
+    }
+
+    suspend fun updateExcludePatterns(patterns: String) {
+        val clean = ExcludePatternMatcher.formatPatterns(ExcludePatternMatcher.parsePatterns(patterns))
+        context.settingsDataStore.edit { it[Keys.EXCLUDE_PATTERNS] = clean }
     }
 
     companion object {

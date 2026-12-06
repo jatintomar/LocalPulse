@@ -22,6 +22,8 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import com.example.data.TransferDiagnosticLog
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
@@ -61,6 +63,9 @@ data class AppSsaidBackupRecord(
     val hasExternalData: Boolean = false,
     val hasObb: Boolean = false,
     val hasExternalMedia: Boolean = false,
+    val hasPermissionsBundle: Boolean = false,
+    val permissionsCount: Int = 0,
+    val appOpsCount: Int = 0,
     val backupDirPath: String
 )
 
@@ -69,6 +74,7 @@ data class AppSsaidBackupOptions(
     val includeUserData: Boolean = true,
     val includeExternalDataAndObb: Boolean = true,
     val includeSsaid: Boolean = true,
+    val includePermissionsAndAppOps: Boolean = true,
     val compressArchives: Boolean = false
 )
 
@@ -76,7 +82,8 @@ data class AppSsaidRestoreOptions(
     val restoreApk: Boolean = true,
     val restoreUserData: Boolean = true,
     val restoreExternalDataAndObb: Boolean = true,
-    val restoreSsaid: Boolean = true
+    val restoreSsaid: Boolean = true,
+    val restorePermissionsAndAppOps: Boolean = true
 )
 
 enum class AppSsaidJobOperation {
@@ -489,7 +496,8 @@ class RootAppSsaidBackupManager(
                     HAS_EXT=${'$'}(( [ -f "${'$'}dir/ext_data.tar.gz" ] || [ -f "${'$'}dir/ext_data.tar" ] || ( [ -d "${'$'}dir/mirror_ext_data" ] && [ -n "${'$'}(ls -A "${'$'}dir/mirror_ext_data" 2>/dev/null)" ] ) ) && echo 1 || echo 0)
                     HAS_OBB=${'$'}(( [ -f "${'$'}dir/obb.tar.gz" ] || [ -f "${'$'}dir/obb.tar" ] || ( [ -d "${'$'}dir/mirror_obb" ] && [ -n "${'$'}(ls -A "${'$'}dir/mirror_obb" 2>/dev/null)" ] ) ) && echo 1 || echo 0)
                     HAS_MEDIA=${'$'}(( [ -f "${'$'}dir/ext_media.tar.gz" ] || [ -f "${'$'}dir/ext_media.tar" ] || ( [ -d "${'$'}dir/mirror_ext_media" ] && [ -n "${'$'}(ls -A "${'$'}dir/mirror_ext_media" 2>/dev/null)" ] ) ) && echo 1 || echo 0)
-                    echo "BK|${'$'}PKG|${'$'}{SZ_KB:-0}|${'$'}HAS_APK|${'$'}HAS_DATA|${'$'}HAS_DE|${'$'}HAS_EXT|${'$'}HAS_OBB|${'$'}HAS_MEDIA|${'$'}dir|${'$'}B64"
+                    HAS_PERMS=${'$'}(( [ -s "${'$'}dir/permissions.txt" ] || [ -s "${'$'}dir/appops.txt" ] ) && echo 1 || echo 0)
+                    echo "BK|${'$'}PKG|${'$'}{SZ_KB:-0}|${'$'}HAS_APK|${'$'}HAS_DATA|${'$'}HAS_DE|${'$'}HAS_EXT|${'$'}HAS_OBB|${'$'}HAS_MEDIA|${'$'}HAS_PERMS|${'$'}dir|${'$'}B64"
                 done
             done
         """.trimIndent()
@@ -499,8 +507,8 @@ class RootAppSsaidBackupManager(
 
         res.stdout.lineSequence().forEach { line ->
             if (!line.startsWith("BK|")) return@forEach
-            val parts = line.split('|', limit = 11)
-            if (parts.size < 11) return@forEach
+            val parts = line.split('|', limit = 12)
+            if (parts.size < 12) return@forEach
             val pkg = parts[1].trim()
             if (pkg.isBlank()) return@forEach
             val totalBytes = (parts[2].toLongOrNull() ?: 0L) * 1024L
@@ -510,8 +518,9 @@ class RootAppSsaidBackupManager(
             val hasExt = parts[6] == "1"
             val hasObb = parts[7] == "1"
             val hasExtMedia = parts[8] == "1"
-            val dirPath = parts[9].trim().ifBlank { "$APP_BACKUPS_ROOT/$pkg" }
-            val b64 = parts[10].trim()
+            var hasPerms = parts[9] == "1"
+            val dirPath = parts[10].trim().ifBlank { "$APP_BACKUPS_ROOT/$pkg" }
+            val b64 = parts[11].trim()
 
             var label = pkg.substringAfterLast('.').replaceFirstChar { it.uppercaseChar() }
             var versionName = "1.0"
@@ -519,6 +528,8 @@ class RootAppSsaidBackupManager(
             var ssaid: String? = null
             var backedUpAtMs = 0L
             var apkCount = if (hasApk) 1 else 0
+            var permissionsCount = 0
+            var appOpsCount = 0
 
             if (b64.isNotEmpty()) {
                 runCatching {
@@ -530,10 +541,15 @@ class RootAppSsaidBackupManager(
                     ssaid = obj.optString("ssaid").takeIf { it.isNotBlank() && it != "null" }
                     backedUpAtMs = obj.optLong("backedUpAtMs", 0L)
                     apkCount = obj.optInt("apkCount", apkCount)
+                    permissionsCount = obj.optJSONArray("runtimePermissions")?.length()
+                        ?: obj.optInt("permissionsCount", 0)
+                    appOpsCount = obj.optJSONArray("appOps")?.length()
+                        ?: obj.optInt("appOpsCount", 0)
+                    if (permissionsCount > 0 || appOpsCount > 0) hasPerms = true
                 }
             }
 
-            if (hasApk || hasData || hasExt || hasObb || hasExtMedia || ssaid != null) {
+            if (hasApk || hasData || hasExt || hasObb || hasExtMedia || ssaid != null || hasPerms) {
                 val candidate = AppSsaidBackupRecord(
                     packageName = pkg,
                     label = label,
@@ -549,6 +565,9 @@ class RootAppSsaidBackupManager(
                     hasExternalData = hasExt,
                     hasObb = hasObb,
                     hasExternalMedia = hasExtMedia,
+                    hasPermissionsBundle = hasPerms,
+                    permissionsCount = permissionsCount,
+                    appOpsCount = appOpsCount,
                     backupDirPath = dirPath
                 )
                 val existing = byPkg[pkg]
@@ -702,6 +721,203 @@ class RootAppSsaidBackupManager(
         val skippedBytes: Long = 0L
     )
 
+    data class PermissionsBundle(
+        val grantedRuntimePermissions: List<String> = emptyList(),
+        val appOps: List<Pair<String, String>> = emptyList()
+    )
+
+    /**
+     * Collects granted runtime permissions (`dumpsys package <pkg>`) and active special AppOps
+     * (`appops get <pkg>`) for [packageName] so restored apps don't prompt for permissions on first launch.
+     */
+    suspend fun collectPermissionsAndAppOps(packageName: String): PermissionsBundle = withContext(Dispatchers.IO) {
+        val pkgQ = rootManager.shellQuote(packageName)
+        val cmd = """
+            echo "===PERMS_START==="
+            dumpsys package $pkgQ 2>/dev/null
+            echo "===APPOPS_START==="
+            (cmd appops get $pkgQ 2>/dev/null || appops get $pkgQ 2>/dev/null) || true
+            echo "===APPOPS_END==="
+        """.trimIndent()
+        val res = rootManager.runRootCommand(cmd, timeoutSeconds = 15)
+        if (res.stdout.isBlank()) return@withContext PermissionsBundle()
+
+        val permsIdx = res.stdout.indexOf("===PERMS_START===")
+        val appOpsIdx = res.stdout.indexOf("===APPOPS_START===")
+        val endIdx = res.stdout.indexOf("===APPOPS_END===")
+
+        val dumpsysText = if (permsIdx >= 0 && appOpsIdx > permsIdx) {
+            res.stdout.substring(permsIdx + "===PERMS_START===".length, appOpsIdx)
+        } else ""
+        val appOpsText = if (appOpsIdx >= 0 && endIdx > appOpsIdx) {
+            res.stdout.substring(appOpsIdx + "===APPOPS_START===".length, endIdx)
+        } else ""
+
+        val grantedPerms = LinkedHashSet<String>()
+        var inUser0 = false
+        var inRuntimePerms = false
+        val permLineRegex = Regex("""^\s*([a-zA-Z0-9._]+):\s*granted=true\b""")
+        dumpsysText.lineSequence().forEach { line ->
+            val trimmed = line.trim()
+            if (trimmed.startsWith("User 0:")) {
+                inUser0 = true
+                inRuntimePerms = false
+                return@forEach
+            }
+            if (inUser0 && trimmed.startsWith("User ") && !trimmed.startsWith("User 0:")) {
+                inUser0 = false
+                inRuntimePerms = false
+                return@forEach
+            }
+            if (trimmed == "runtime permissions:") {
+                inRuntimePerms = true
+                return@forEach
+            }
+            if (inRuntimePerms) {
+                if (trimmed.isEmpty() ||
+                    trimmed.startsWith("install permissions:") ||
+                    trimmed.startsWith("requested permissions:") ||
+                    trimmed.startsWith("overlay paths:") ||
+                    trimmed.startsWith("Queries:") ||
+                    trimmed.startsWith("Package [") ||
+                    (!line.startsWith("      ") && !trimmed.contains("granted="))
+                ) {
+                    inRuntimePerms = false
+                } else {
+                    val m = permLineRegex.find(line)
+                    val perm = m?.groupValues?.get(1)?.trim().orEmpty()
+                    if (perm.contains('.') && perm.matches(Regex("^[a-zA-Z0-9._]+$"))) {
+                        grantedPerms.add(perm)
+                    }
+                }
+            }
+        }
+
+        val appOps = LinkedHashMap<String, String>()
+        val opRegex = Regex("""(?:Uid mode:\s*)?([A-Z][A-Z0-9_]{2,}):\s*(allow|ignore|deny|foreground)\b""")
+        appOpsText.lineSequence().forEach { line ->
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.equals("No operations.", ignoreCase = true)) return@forEach
+            val m = opRegex.find(trimmed) ?: return@forEach
+            val op = m.groupValues[1]
+            val mode = m.groupValues[2].lowercase(Locale.US)
+            appOps[op] = mode
+        }
+
+        PermissionsBundle(
+            grantedRuntimePermissions = grantedPerms.toList().sorted(),
+            appOps = appOps.entries.map { it.key to it.value }
+        )
+    }
+
+    /**
+     * Replays saved `permissions.txt` (`pm grant --user 0`) and `appops.txt` (`appops set --user 0`)
+     * from [srcDir] (falling back to `manifest.json` arrays if the text files are absent) in a single
+     * batched root shell invocation. Returns `(grantedPermsCount, appliedAppOpsCount)`.
+     */
+    suspend fun restorePermissionsAndAppOps(
+        packageName: String,
+        srcDir: String
+    ): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        val srcQ = rootManager.shellQuote(srcDir)
+        val readCmd = """
+            echo "===P==="
+            if [ -f $srcQ/permissions.txt ]; then cat $srcQ/permissions.txt; fi
+            echo "===A==="
+            if [ -f $srcQ/appops.txt ]; then cat $srcQ/appops.txt; fi
+            echo "===M==="
+            if [ ! -f $srcQ/permissions.txt ] && [ ! -f $srcQ/appops.txt ] && [ -f $srcQ/manifest.json ]; then
+                base64 $srcQ/manifest.json 2>/dev/null | tr -d '\n\r'
+            fi
+            echo ""
+            echo "===E==="
+        """.trimIndent()
+
+        val readRes = rootManager.runRootCommand(readCmd, timeoutSeconds = 12)
+        val pIdx = readRes.stdout.indexOf("===P===")
+        val aIdx = readRes.stdout.indexOf("===A===")
+        val mIdx = readRes.stdout.indexOf("===M===")
+        val eIdx = readRes.stdout.indexOf("===E===")
+
+        val perms = LinkedHashSet<String>()
+        val ops = LinkedHashMap<String, String>()
+
+        if (pIdx >= 0 && aIdx > pIdx) {
+            readRes.stdout.substring(pIdx + 7, aIdx).lineSequence().forEach { line ->
+                val p = line.trim()
+                if (p.matches(Regex("^[a-zA-Z0-9._]+$")) && p.contains('.')) perms.add(p)
+            }
+        }
+        if (aIdx >= 0 && mIdx > aIdx) {
+            readRes.stdout.substring(aIdx + 7, mIdx).lineSequence().forEach { line ->
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size >= 2) {
+                    val op = parts[0]
+                    val mode = parts[1].lowercase(Locale.US)
+                    if (op.matches(Regex("^[A-Z][A-Z0-9_]{2,}$")) && mode in setOf("allow", "ignore", "deny", "foreground")) {
+                        ops[op] = mode
+                    }
+                }
+            }
+        }
+        if (perms.isEmpty() && ops.isEmpty() && mIdx >= 0 && eIdx > mIdx) {
+            val b64 = readRes.stdout.substring(mIdx + 7, eIdx).trim()
+            if (b64.isNotEmpty()) {
+                runCatching {
+                    val jsonStr = String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
+                    val obj = JSONObject(jsonStr)
+                    obj.optJSONArray("runtimePermissions")?.let { arr ->
+                        for (i in 0 until arr.length()) {
+                            val p = arr.optString(i).trim()
+                            if (p.matches(Regex("^[a-zA-Z0-9._]+$")) && p.contains('.')) perms.add(p)
+                        }
+                    }
+                    obj.optJSONArray("appOps")?.let { arr ->
+                        for (i in 0 until arr.length()) {
+                            val parts = arr.optString(i).trim().split(Regex("\\s+"))
+                            if (parts.size >= 2) {
+                                val op = parts[0]
+                                val mode = parts[1].lowercase(Locale.US)
+                                if (op.matches(Regex("^[A-Z][A-Z0-9_]{2,}$")) && mode in setOf("allow", "ignore", "deny", "foreground")) {
+                                    ops[op] = mode
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (perms.isEmpty() && ops.isEmpty()) return@withContext 0 to 0
+
+        val pkgQ = rootManager.shellQuote(packageName)
+        val applyScript = buildString {
+            appendLine("P_OK=0")
+            appendLine("A_OK=0")
+            for (perm in perms) {
+                appendLine("if pm grant --user 0 $pkgQ ${rootManager.shellQuote(perm)} >/dev/null 2>&1; then P_OK=\$((P_OK + 1)); fi")
+            }
+            for ((op, mode) in ops) {
+                val opQ = rootManager.shellQuote(op)
+                val modeQ = rootManager.shellQuote(mode)
+                appendLine("if (cmd appops set --user 0 $pkgQ $opQ $modeQ >/dev/null 2>&1 || appops set --user 0 $pkgQ $opQ $modeQ >/dev/null 2>&1); then A_OK=\$((A_OK + 1)); fi")
+            }
+            appendLine("echo \"PERMS_RESTORED=\${P_OK}|\${A_OK}\"")
+        }
+
+        val applyRes = rootManager.runRootCommand(applyScript, timeoutSeconds = 30)
+        val line = applyRes.stdout.lines().firstOrNull { it.startsWith("PERMS_RESTORED=") }
+            ?.removePrefix("PERMS_RESTORED=")
+            ?.split('|')
+        val pOk = line?.getOrNull(0)?.trim()?.toIntOrNull() ?: 0
+        val aOk = line?.getOrNull(1)?.trim()?.toIntOrNull() ?: 0
+        TransferDiagnosticLog.log(
+            "PERMS",
+            "Restored $pOk/${perms.size} runtime perms & $aOk/${ops.size} AppOps for $packageName"
+        )
+        pOk to aOk
+    }
+
     /**
      * Backs up a single app into `<destBaseRoot>/<packageName>/` using Zero-FUSE incremental
      * `mirror_*` Delta Sync (when `!options.compressArchives`) or compressed `.tar.gz` archives.
@@ -848,7 +1064,22 @@ class RootAppSsaidBackupManager(
             }
         }
 
-        // 3) Write manifest.json + ssaid.txt (skip unnecessary chown/restorecon on external exFAT/FAT32 USB)
+        // 3) Capture Runtime Permissions & AppOps (pm grant / appops set bundle)
+        val permsBundle = if (options.includePermissionsAndAppOps) {
+            collectPermissionsAndAppOps(pkg)
+        } else {
+            PermissionsBundle()
+        }
+        if (options.includePermissionsAndAppOps &&
+            (permsBundle.grantedRuntimePermissions.isNotEmpty() || permsBundle.appOps.isNotEmpty())
+        ) {
+            TransferDiagnosticLog.log(
+                "PERMS",
+                "Bundled ${permsBundle.grantedRuntimePermissions.size} runtime perms & ${permsBundle.appOps.size} AppOps for $pkg"
+            )
+        }
+
+        // 4) Write manifest.json + ssaid.txt + permissions.txt + appops.txt
         val manifest = JSONObject().apply {
             put("packageName", pkg)
             put("label", app.label)
@@ -860,14 +1091,42 @@ class RootAppSsaidBackupManager(
             put("includeApk", options.includeApk)
             put("includeUserData", options.includeUserData)
             put("includeExternalDataAndObb", options.includeExternalDataAndObb)
+            put("includePermissionsAndAppOps", options.includePermissionsAndAppOps)
+            put("permissionsCount", permsBundle.grantedRuntimePermissions.size)
+            put("appOpsCount", permsBundle.appOps.size)
+            if (permsBundle.grantedRuntimePermissions.isNotEmpty()) {
+                put("runtimePermissions", JSONArray(permsBundle.grantedRuntimePermissions))
+            }
+            if (permsBundle.appOps.isNotEmpty()) {
+                put("appOps", JSONArray(permsBundle.appOps.map { (op, mode) -> "$op $mode" }))
+            }
             put("deltaMirrorFormat", !options.compressArchives)
         }.toString(2)
 
         val manifestB64 = Base64.encodeToString(manifest.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val permsText = permsBundle.grantedRuntimePermissions.joinToString("\n")
+        val permsB64 = if (permsText.isNotEmpty()) {
+            Base64.encodeToString((permsText + "\n").toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        } else ""
+        val appOpsText = permsBundle.appOps.joinToString("\n") { (op, mode) -> "$op $mode" }
+        val appOpsB64 = if (appOpsText.isNotEmpty()) {
+            Base64.encodeToString((appOpsText + "\n").toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        } else ""
+
         val finalizeScript = buildString {
             appendLine("echo ${rootManager.shellQuote(manifestB64)} | base64 -d > $destQ/manifest.json")
             if (!ssaidVal.isNullOrBlank()) {
                 appendLine("echo ${rootManager.shellQuote(ssaidVal)} > $destQ/ssaid.txt")
+            }
+            if (permsB64.isNotEmpty()) {
+                appendLine("echo ${rootManager.shellQuote(permsB64)} | base64 -d > $destQ/permissions.txt")
+            } else {
+                appendLine("rm -f $destQ/permissions.txt >/dev/null 2>&1 || true")
+            }
+            if (appOpsB64.isNotEmpty()) {
+                appendLine("echo ${rootManager.shellQuote(appOpsB64)} | base64 -d > $destQ/appops.txt")
+            } else {
+                appendLine("rm -f $destQ/appops.txt >/dev/null 2>&1 || true")
             }
             if (!isExternalFs) {
                 appendLine("chown -R media_rw:media_rw $destQ >/dev/null 2>&1 || true")
@@ -1175,10 +1434,18 @@ class RootAppSsaidBackupManager(
                                 }
                             }
 
+                            var permsNote = ""
+                            if (options.restorePermissionsAndAppOps) {
+                                val (pOk, aOk) = restorePermissionsAndAppOps(pkg, srcDir)
+                                if (pOk > 0 || aOk > 0) {
+                                    permsNote = " • ${pOk}p/${aOk}ops granted"
+                                }
+                            }
+
                             successCount.incrementAndGet()
                             val done = completedCount.incrementAndGet()
                             val apkNote = if (apkSkipped) " • APK up-to-date" else ""
-                            onProgress(done, backups.size, backup.label, "✓ [$done/${backups.size}] Restored ${backup.label}$apkNote$ssaidStatusNote")
+                            onProgress(done, backups.size, backup.label, "✓ [$done/${backups.size}] Restored ${backup.label}$apkNote$permsNote$ssaidStatusNote")
                         } else {
                             failedCount.incrementAndGet()
                             val done = completedCount.incrementAndGet()

@@ -14,6 +14,8 @@ import com.example.data.ActiveJobBanner
 import com.example.data.ActiveJobTargetTab
 import com.example.data.DeviceHealthMonitor
 import com.example.data.DeviceHealthSnapshot
+import com.example.data.DiagnosticLogEntry
+import com.example.data.ExcludePatternMatcher
 import com.example.data.ExternalCopyJobConfig
 import com.example.data.ExternalCopyState
 import com.example.data.ExternalCopyStatus
@@ -22,6 +24,7 @@ import com.example.data.ExternalVolumeInfo
 import com.example.data.FileResolver
 import com.example.data.PartialStorageManager
 import com.example.data.ThermalLevel
+import com.example.data.TransferDiagnosticLog
 import com.example.data.SendableApkAppItem
 import com.example.data.SettingsStore
 import com.example.data.StorageAnalyzerEngine
@@ -32,6 +35,7 @@ import com.example.data.SyncProfileStore
 import com.example.data.SyncedFileStamp
 import com.example.model.ActiveTransferSession
 import com.example.model.AppSettings
+import com.example.model.ColorPalettePreset
 import com.example.model.CompletedTransferRecord
 import com.example.model.ConflictPolicy
 import com.example.model.DiscoveredDevice
@@ -227,6 +231,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private val _history = MutableStateFlow<List<CompletedTransferRecord>>(emptyList())
     val history: StateFlow<List<CompletedTransferRecord>> = _history.asStateFlow()
 
+    val diagnosticLogs: StateFlow<List<DiagnosticLogEntry>> = TransferDiagnosticLog.entries
+
     private val _snackbarMessage = Channel<String>(Channel.BUFFERED)
     val snackbarMessage: Flow<String> = _snackbarMessage.receiveAsFlow()
 
@@ -396,6 +402,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private var lastThermalWarnElapsedMs: Long = 0L
 
     init {
+        TransferDiagnosticLog.init(appContext)
         TlsCertManager.init(appContext)
         deviceHealthMonitor.start()
         usbAoaTransport.register()
@@ -571,6 +578,24 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    // --- .pulseignore Exclude Pattern Filter ---
+
+    private fun applyExcludeRules(items: List<SelectedTransferItem>): Pair<List<SelectedTransferItem>, String?> {
+        val currentSettings = _settings.value
+        val result = ExcludePatternMatcher.filterItems(
+            items = items,
+            enabled = currentSettings.excludeRulesEnabled,
+            rawPatterns = currentSettings.excludePatterns
+        )
+        if (result.excludedCount <= 0) return result.kept to null
+        val savedLabel = NetworkUtils.formatBytes(result.excludedBytes)
+        TransferDiagnosticLog.log(
+            category = "FILTER",
+            message = "Excluded ${result.excludedCount} file(s) ($savedLabel) via .pulseignore rules"
+        )
+        return result.kept to " • skipped ${result.excludedCount} excluded ($savedLabel)"
+    }
+
     // --- Android Share Sheet Integration (ACTION_SEND / ACTION_SEND_MULTIPLE) ---
 
     fun handleSharedContent(uris: List<Uri>, sharedText: String?) {
@@ -591,11 +616,15 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             if (items.isEmpty() && cleanText != null) {
                 items.add(fileResolver.createTextItem(cleanText))
             }
-            if (items.isNotEmpty()) {
-                appendSelection(items)
+            val shouldFilter = items.size > 1 || items.any { !it.relativePath.isNullOrBlank() }
+            val (filteredItems, skippedSuffix) = if (shouldFilter) applyExcludeRules(items) else items to null
+            if (filteredItems.isNotEmpty()) {
+                appendSelection(filteredItems)
                 _sharedFromExternalCount.value = _selectedItems.value.size
                 _navigateToSendTab.value = true
-                emitMessage("Ready to send ${items.size} shared item(s) — tap a device below")
+                emitMessage("Ready to send ${filteredItems.size} shared item(s)${skippedSuffix.orEmpty()} — tap a device below")
+            } else if (items.isNotEmpty()) {
+                emitMessage("All ${items.size} shared item(s) matched .pulseignore exclude rules")
             } else {
                 emitMessage("Could not read shared item(s) — check file permissions or use Send picker")
             }
@@ -627,12 +656,17 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         if (treeUri == null) return
         viewModelScope.launch(Dispatchers.IO) {
             _isResolvingSelection.value = true
-            val items = fileResolver.resolveFolderTree(treeUri)
-            if (items.isEmpty()) {
+            val rawItems = fileResolver.resolveFolderTree(treeUri)
+            if (rawItems.isEmpty()) {
                 emitMessage("Selected folder is empty")
             } else {
-                appendSelection(items)
-                emitMessage("Added ${items.size} files with folder paths")
+                val (items, skippedSuffix) = applyExcludeRules(rawItems)
+                if (items.isEmpty()) {
+                    emitMessage("All ${rawItems.size} files matched .pulseignore exclude rules")
+                } else {
+                    appendSelection(items)
+                    emitMessage("Added ${items.size} files with folder paths${skippedSuffix.orEmpty()}")
+                }
             }
             _isResolvingSelection.value = false
         }
@@ -663,21 +697,27 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     abs.contains("/Android/data") ||
                     abs.contains("/Android/obb")
             }
-            val items = fileResolver.resolveLocalEntries(
+            val rawItems = fileResolver.resolveLocalEntries(
                 entries = entries,
                 maxFiles = 10_000,
                 useRootFallback = _settings.value.useRootInNormalMode || requiresRootRead
             )
-            if (items.isEmpty()) {
+            if (rawItems.isEmpty()) {
                 emitMessage("Selected folder(s)/file(s) are empty or unreadable")
             } else {
-                appendSelection(items)
-                val label = if (entries.size == 1) {
-                    entries.first().name.ifBlank { "Selection" }
+                val shouldFilter = entries.any { it.isDirectory } || rawItems.size > 1
+                val (items, skippedSuffix) = if (shouldFilter) applyExcludeRules(rawItems) else rawItems to null
+                if (items.isEmpty()) {
+                    emitMessage("All ${rawItems.size} file(s) matched .pulseignore exclude rules")
                 } else {
-                    "${entries.size} selected item(s)"
+                    appendSelection(items)
+                    val label = if (entries.size == 1) {
+                        entries.first().name.ifBlank { "Selection" }
+                    } else {
+                        "${entries.size} selected item(s)"
+                    }
+                    emitMessage("Added ${items.size} file(s) from $label${skippedSuffix.orEmpty()}")
                 }
-                emitMessage("Added ${items.size} file(s) from $label")
             }
             _isResolvingSelection.value = false
         }
@@ -955,7 +995,120 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         emitMessage("Transfer history cleared")
     }
 
+    fun clearDiagnosticLogs() {
+        TransferDiagnosticLog.clear()
+        emitMessage("Diagnostic logs cleared")
+    }
+
+    fun buildDiagnosticLogShareText(): String {
+        val s = _settings.value
+        val h = deviceHealth.value
+        val header = buildString {
+            appendLine("Alias: ${s.alias} | Port: ${s.port} | HTTPS: ${s.httpsEnabled}")
+            appendLine("Streams: ${s.maxParallelStreams} | Dual-Path: ${s.dualPathMultipathEnabled} | Root LAN I/O: ${s.useRootInNormalMode}")
+            appendLine("Link: ${h.wifiSummary} | USB: ${h.usbLinkLabel} | Battery: ${String.format(java.util.Locale.US, "%.1f°C", h.batteryTempC)}")
+        }
+        return TransferDiagnosticLog.buildExportText(header)
+    }
+
+    fun exportDiagnosticLogToDownloads() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val header = buildString {
+                val s = _settings.value
+                val h = deviceHealth.value
+                appendLine("Alias: ${s.alias} | Port: ${s.port} | Dual-Path: ${s.dualPathMultipathEnabled} | Root LAN: ${s.useRootInNormalMode}")
+                appendLine("Wi-Fi: ${h.wifiSummary} | USB: ${h.usbLinkLabel} | Temp: ${String.format(java.util.Locale.US, "%.1f°C", h.batteryTempC)}")
+            }
+            val (savedPath, _) = TransferDiagnosticLog.exportToDownloads(appContext, header)
+            if (!savedPath.isNullOrBlank()) {
+                emitMessage("Saved diagnostic log → $savedPath")
+            } else {
+                emitMessage("Could not save diagnostic log to Downloads")
+            }
+        }
+    }
+
+    fun retryFailedHistoryRecord(record: CompletedTransferRecord) {
+        retryFailedRecordsInternal(listOf(record))
+    }
+
+    fun retryAllFailedHistoryRecords() {
+        val failed = _history.value.filter { it.failed }
+        if (failed.isEmpty()) {
+            emitMessage("No failed transfers in history")
+            return
+        }
+        retryFailedRecordsInternal(failed)
+    }
+
+    private fun retryFailedRecordsInternal(records: List<CompletedTransferRecord>) {
+        val items = records.mapNotNull { rec ->
+            val src = rec.savedUriOrPath?.trim().takeIf { !it.isNullOrBlank() } ?: return@mapNotNull null
+            val uriString = if (src.startsWith("content://") || src.startsWith("file://")) {
+                src
+            } else {
+                Uri.fromFile(File(src)).toString()
+            }
+            SelectedTransferItem(
+                id = "retry_${rec.id}_${System.nanoTime()}",
+                fileName = rec.fileName,
+                relativePath = rec.relativePath,
+                size = rec.size,
+                mimeType = rec.mimeType.ifBlank { "application/octet-stream" },
+                uriString = uriString
+            )
+        }
+
+        if (items.isEmpty()) {
+            emitMessage("Original source file path is unavailable for retry")
+            return
+        }
+
+        TransferDiagnosticLog.log(
+            "RETRY",
+            "1-Tap Retry queued ${items.size} failed item(s) (${items.first().fileName}${if (items.size > 1) " +${items.size - 1} more" else ""})"
+        )
+
+        val firstPeerRecord = records.firstOrNull { !it.peerIp.isNullOrBlank() || !it.peerFingerprint.isNullOrBlank() }
+        val livePeer = discoveredDevices.value.firstOrNull { dev ->
+            (!firstPeerRecord?.peerFingerprint.isNullOrBlank() && dev.fingerprint == firstPeerRecord?.peerFingerprint) ||
+                (!firstPeerRecord?.peerIp.isNullOrBlank() && dev.ip == firstPeerRecord?.peerIp)
+        }
+        val targetDevice = livePeer ?: firstPeerRecord?.peerIp?.takeIf { it.isNotBlank() }?.let { ip ->
+            DiscoveredDevice(
+                alias = firstPeerRecord.peerAlias.ifBlank { ip },
+                ip = ip,
+                port = firstPeerRecord.peerPort ?: _settings.value.port,
+                fingerprint = firstPeerRecord.peerFingerprint ?: "retry-$ip",
+                deviceModel = null,
+                deviceType = "mobile",
+                protocol = firstPeerRecord.peerProtocol ?: if (_settings.value.httpsEnabled) "https" else "http",
+                supportsResume = true,
+                isManual = true
+            )
+        }
+
+        _navigateToSendTab.value = true
+        if (targetDevice != null) {
+            userManuallyPausedSend = false
+            startUploadJob(
+                device = targetDevice,
+                items = items,
+                pin = null,
+                existingSessionId = null
+            )
+            emitMessage("Retrying ${items.size} failed item(s) → ${targetDevice.alias}")
+        } else {
+            appendSelection(items)
+            emitMessage("Loaded ${items.size} failed item(s) into Send tray — tap a device to retry")
+        }
+    }
+
     fun openSavedFile(record: CompletedTransferRecord) {
+        if (record.failed) {
+            retryFailedHistoryRecord(record)
+            return
+        }
         val loc = record.savedUriOrPath
         if (loc.isNullOrBlank()) {
             emitMessage("File location unavailable")
@@ -1119,7 +1272,20 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         benchmarkJob?.cancel()
         _benchmarkResult.value = null
         benchmarkJob = viewModelScope.launch {
-            val res = linkBenchmarkEngine.runBenchmark(target) { progress ->
+            val secondaryPeerIp = discoveredDevices.value
+                .firstOrNull {
+                    it.ip != target.ip &&
+                        target.fingerprint.isNotBlank() &&
+                        it.fingerprint.equals(target.fingerprint, ignoreCase = true)
+                }?.ip
+                ?: _rootAutoConnectState.value.let { auto ->
+                    when {
+                        auto.primaryIp == target.ip && auto.secondaryIp.isNotBlank() && auto.secondaryIp != target.ip -> auto.secondaryIp
+                        auto.secondaryIp == target.ip && auto.primaryIp.isNotBlank() && auto.primaryIp != target.ip -> auto.primaryIp
+                        else -> null
+                    }
+                }
+            val res = linkBenchmarkEngine.runBenchmark(target, secondaryPeerIp) { progress ->
                 _benchmarkProgress.value = progress
             }
             res.fold(
@@ -1129,7 +1295,11 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         isRunning = false,
                         stageTitle = "Completed",
                         fraction = 1f,
-                        liveBytesPerSecond = maxOf(result.uploadBytesPerSec, result.downloadBytesPerSec)
+                        liveBytesPerSecond = maxOf(
+                            result.uploadBytesPerSec,
+                            result.downloadBytesPerSec,
+                            result.dualPathUploadBytesPerSec
+                        )
                     )
                 },
                 onFailure = { err ->
@@ -2528,6 +2698,26 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         settingsStore.updateThemeMode(mode)
     }
 
+    fun updateColorPalette(preset: ColorPalettePreset) = viewModelScope.launch {
+        settingsStore.updateColorPalette(preset)
+        emitMessage("Switched palette to ${preset.displayName}")
+    }
+
+    fun updateExcludeRulesEnabled(enabled: Boolean) = viewModelScope.launch {
+        settingsStore.updateExcludeRulesEnabled(enabled)
+        emitMessage(
+            if (enabled) ".pulseignore exclude rules enabled"
+            else ".pulseignore exclude rules paused — all folder files will be included"
+        )
+    }
+
+    fun updateExcludePatterns(patterns: String) = viewModelScope.launch {
+        val cleaned = ExcludePatternMatcher.formatPatterns(ExcludePatternMatcher.parsePatterns(patterns))
+        settingsStore.updateExcludePatterns(cleaned)
+        val count = ExcludePatternMatcher.parsePatterns(cleaned).size
+        emitMessage("Saved $count .pulseignore exclude rule(s)")
+    }
+
     fun toggleTrustedPeer(fingerprint: String, alias: String) = viewModelScope.launch {
         val trusted = settingsStore.toggleTrustedFingerprint(fingerprint)
         emitMessage(
@@ -2643,10 +2833,12 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                             pauseActiveForegroundJob()
                             val msg = "Thermal Guard paused transfer at $tempStr (limit ${s.thermalPauseTempC}°C) — tap Resume when cool"
                             _thermalPausedBanner.value = msg
+                            TransferDiagnosticLog.log("THERMAL", msg, isError = true)
                             emitMessage(msg)
                         } else {
                             val msg = "High battery temperature ($tempStr) during ${banner.title} — consider letting device cool"
                             _thermalPausedBanner.value = msg
+                            TransferDiagnosticLog.log("THERMAL", msg)
                             emitMessage(msg)
                         }
                     }

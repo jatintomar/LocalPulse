@@ -4,6 +4,9 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -11,6 +14,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -42,9 +47,12 @@ import androidx.compose.material.icons.rounded.Cable
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Radar
@@ -66,6 +74,8 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -110,6 +120,7 @@ import com.example.ui.theme.LocalPulseColors
 import com.example.ui.theme.MonoHeaderStyle
 import com.example.ui.theme.MonoMetricStyle
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SendScreen(
     selectedItems: List<SelectedTransferItem>,
@@ -146,6 +157,7 @@ fun SendScreen(
     onResumeSend: () -> Unit,
     onCancelSend: () -> Unit,
     onCancelSendFile: (String) -> Unit = {},
+    onExportReceipt: (ActiveTransferSession) -> Unit = {},
     onDismissSend: () -> Unit,
     trustedFingerprints: Set<String> = emptySet(),
     sharedFromExternalCount: Int = 0,
@@ -157,6 +169,7 @@ fun SendScreen(
     var pinPromptDevice by remember { mutableStateOf<DiscoveredDevice?>(null) }
     var pinInput by remember { mutableStateOf("") }
     var showApkPickerDialog by remember { mutableStateOf(false) }
+    var showSendOverflowMenu by remember { mutableStateOf(false) }
 
     val selectedTotalBytes = remember(selectedItems) { selectedItems.sumOf { it.size } }
     val sortedDevices = remember(discoveredDevices, trustedFingerprints) {
@@ -200,38 +213,8 @@ fun SendScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(0.dp)) {
-                        IconButton(
-                            onClick = onOpenSyncProfiles,
-                            modifier = Modifier.testTag("send_sync_presets_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Sync,
-                                contentDescription = "Saved Folder Sync Presets",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        IconButton(
-                            onClick = onOpenWifiDirect,
-                            modifier = Modifier.testTag("send_wifi_direct_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.WifiTethering,
-                                contentDescription = "Wi-Fi Direct P2P Mode",
-                                tint = if (isWifiDirectConnected) pulseColors.verified else MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        IconButton(
-                            onClick = onOpenUsbWizard,
-                            modifier = Modifier.testTag("send_usb_wizard_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Cable,
-                                contentDescription = "USB Cable Transfer Setup",
-                                tint = if (!usbTetherIp.isNullOrBlank()) pulseColors.verified else MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        IconButton(
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalIconButton(
                             onClick = onOpenQrScanner,
                             modifier = Modifier.testTag("send_scan_qr_button")
                         ) {
@@ -240,6 +223,79 @@ fun SendScreen(
                                 contentDescription = "Scan device QR code",
                                 tint = MaterialTheme.colorScheme.primary
                             )
+                        }
+                        Box {
+                            FilledTonalIconButton(
+                                onClick = { showSendOverflowMenu = true },
+                                modifier = Modifier.testTag("send_overflow_menu_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MoreVert,
+                                    contentDescription = "More send tools",
+                                    tint = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showSendOverflowMenu,
+                                onDismissRequest = { showSendOverflowMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Folder Sync Presets") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Rounded.Sync,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    },
+                                    onClick = {
+                                        showSendOverflowMenu = false
+                                        onOpenSyncProfiles()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Wi-Fi Direct P2P") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Rounded.WifiTethering,
+                                            contentDescription = null,
+                                            tint = if (isWifiDirectConnected) pulseColors.verified else MaterialTheme.colorScheme.primary
+                                        )
+                                    },
+                                    onClick = {
+                                        showSendOverflowMenu = false
+                                        onOpenWifiDirect()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("USB Cable Transfer") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Rounded.Cable,
+                                            contentDescription = null,
+                                            tint = if (!usbTetherIp.isNullOrBlank()) pulseColors.verified else MaterialTheme.colorScheme.primary
+                                        )
+                                    },
+                                    onClick = {
+                                        showSendOverflowMenu = false
+                                        onOpenUsbWizard()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Connect by Manual IP") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Rounded.AddLink,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    },
+                                    onClick = {
+                                        showSendOverflowMenu = false
+                                        onOpenManualConnect()
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -390,16 +446,56 @@ fun SendScreen(
                 }
             }
 
-            // Selection Tray Summary with Quick Category Filters & Conflict Policy
-            if (isResolvingSelection || selectedItems.isNotEmpty()) {
-                item {
-                    SelectionTrayCard(
-                        items = selectedItems,
-                        isResolving = isResolvingSelection,
-                        conflictPolicy = conflictPolicy,
-                        onUpdateConflictPolicy = onUpdateConflictPolicy,
-                        onRemove = onRemoveSelectedItem,
-                        onClear = onClearSelection
+            // Interactive Transport Path Pills (1-tap quick connect)
+            item {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StatusPill(
+                        text = if (isWifiDirectConnected) "Wi-Fi P2P On" else "Wi-Fi P2P",
+                        containerColor = if (isWifiDirectConnected) pulseColors.verifiedContainer else MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = if (isWifiDirectConnected) pulseColors.verified else MaterialTheme.colorScheme.onSurface,
+                        icon = Icons.Rounded.WifiTethering,
+                        onClick = onOpenWifiDirect,
+                        modifier = Modifier.testTag("send_path_pill_wifi_direct")
+                    )
+                    StatusPill(
+                        text = when {
+                            !usbTetherIp.isNullOrBlank() -> "USB Active"
+                            usbCablePlugged -> "USB Plugged"
+                            else -> "USB Link"
+                        },
+                        containerColor = when {
+                            !usbTetherIp.isNullOrBlank() -> pulseColors.verifiedContainer
+                            usbCablePlugged -> pulseColors.checkpointContainer
+                            else -> MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        contentColor = when {
+                            !usbTetherIp.isNullOrBlank() -> pulseColors.verified
+                            usbCablePlugged -> pulseColors.checkpoint
+                            else -> MaterialTheme.colorScheme.onSurface
+                        },
+                        icon = Icons.Rounded.Cable,
+                        onClick = onOpenUsbWizard,
+                        modifier = Modifier.testTag("send_path_pill_usb")
+                    )
+                    StatusPill(
+                        text = "QR Pair",
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        icon = Icons.Rounded.QrCodeScanner,
+                        onClick = onOpenQrScanner,
+                        modifier = Modifier.testTag("send_path_pill_qr")
+                    )
+                    StatusPill(
+                        text = "Manual IP",
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        icon = Icons.Rounded.AddLink,
+                        onClick = onOpenManualConnect,
+                        modifier = Modifier.testTag("send_path_pill_manual_ip")
                     )
                 }
             }
@@ -413,7 +509,22 @@ fun SendScreen(
                         onResume = onResumeSend,
                         onCancel = onCancelSend,
                         onCancelFile = onCancelSendFile,
+                        onExportReceipt = onExportReceipt,
                         onDismiss = onDismissSend
+                    )
+                }
+            }
+
+            // Compact Staged Payload Bar right above Nearby Devices (expandable to review/edit items)
+            if (isResolvingSelection || selectedItems.isNotEmpty()) {
+                item {
+                    SelectionTrayCard(
+                        items = selectedItems,
+                        isResolving = isResolvingSelection,
+                        conflictPolicy = conflictPolicy,
+                        onUpdateConflictPolicy = onUpdateConflictPolicy,
+                        onRemove = onRemoveSelectedItem,
+                        onClear = onClearSelection
                     )
                 }
             }
@@ -685,6 +796,7 @@ private fun SelectionTrayCard(
     val totalBytes = remember(items) { items.sumOf { it.size } }
     val folderCount = remember(items) { items.count { !it.relativePath.isNullOrBlank() } }
     var activeCategory by remember { mutableStateOf(SelectionCategory.ALL) }
+    var expanded by remember { mutableStateOf(false) }
 
     val categoryCounts = remember(items) {
         val map = mutableMapOf<SelectionCategory, Int>()
@@ -712,72 +824,108 @@ private fun SelectionTrayCard(
     }
 
     Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f))
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("staged_payload_bar"),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.22f)),
+        border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable { expanded = !expanded }
+                ) {
                     Text(
-                        text = "Ready to Send (${items.size} file${if (items.size == 1) "" else "s"})",
-                        style = MaterialTheme.typography.titleMedium,
+                        text = if (isResolving) {
+                            "Preparing selection..."
+                        } else {
+                            "Staged Payload • ${items.size} item${if (items.size == 1) "" else "s"}"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
                         text = buildString {
                             append(NetworkUtils.formatBytes(totalBytes))
                             if (folderCount > 0) append(" • $folderCount in folders")
+                            append(" • ${conflictPolicy.shortLabel}")
                         },
                         style = MonoMetricStyle,
-                        color = MaterialTheme.colorScheme.primary
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
                 if (isResolving) {
                     CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
                 } else {
-                    IconButton(
-                        onClick = onClear,
-                        modifier = Modifier.testTag("clear_selection_button")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteSweep,
-                            contentDescription = "Clear selected items",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        TextButton(
+                            onClick = { expanded = !expanded },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("toggle_staged_payload_review_button")
+                        ) {
+                            Text(if (expanded) "Hide" else "Edit")
+                            Icon(
+                                imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = if (expanded) "Collapse staged items" else "Review staged items",
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = onClear,
+                            modifier = Modifier.testTag("clear_selection_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteSweep,
+                                contentDescription = "Clear selected items",
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
                     }
                 }
             }
 
-            // Quick File Category Filter Chips (shown whenever more than 1 category exists)
-            if (availableCategories.size > 2) {
-                Spacer(modifier = Modifier.height(8.dp))
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    items(availableCategories, key = { it.name }) { cat ->
-                        val count = categoryCounts[cat] ?: 0
-                        FilterChip(
-                            selected = effectiveCategory == cat,
-                            onClick = { activeCategory = cat },
-                            label = { Text("${cat.label} ($count)", maxLines = 1) },
-                            modifier = Modifier.testTag("tray_filter_${cat.name.lowercase()}")
-                        )
+            AnimatedVisibility(
+                visible = expanded && !isResolving,
+                enter = expandVertically(),
+                exit = shrinkVertically()
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // Quick File Category Filter Chips (shown whenever more than 1 category exists)
+                    if (availableCategories.size > 2) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            items(availableCategories, key = { it.name }) { cat ->
+                                val count = categoryCounts[cat] ?: 0
+                                FilterChip(
+                                    selected = effectiveCategory == cat,
+                                    onClick = { activeCategory = cat },
+                                    label = { Text("${cat.label} ($count)", maxLines = 1) },
+                                    modifier = Modifier.testTag("tray_filter_${cat.name.lowercase()}")
+                                )
+                            }
+                        }
                     }
-                }
-            }
 
-            if (filteredItems.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    filteredItems.take(4).forEach { item ->
+                    if (filteredItems.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            filteredItems.take(4).forEach { item ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -903,8 +1051,8 @@ private fun SelectionTrayCard(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 val policyOptions = listOf(
-                    ConflictPolicy.SKIP_IDENTICAL to "Skip Same",
-                    ConflictPolicy.OVERWRITE_IF_NEWER to "Newer Only",
+                    ConflictPolicy.SKIP_IDENTICAL to "Skip",
+                    ConflictPolicy.OVERWRITE_IF_NEWER to "Newer",
                     ConflictPolicy.KEEP_BOTH to "Keep Both"
                 )
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
@@ -915,9 +1063,11 @@ private fun SelectionTrayCard(
                             shape = SegmentedButtonDefaults.itemShape(index = idx, count = policyOptions.size),
                             modifier = Modifier.testTag("tray_conflict_${policy.name.lowercase()}")
                         ) {
-                            Text(label, maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                            Text(label, maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelSmall)
                         }
                     }
+                }
+            }
                 }
             }
         }

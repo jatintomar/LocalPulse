@@ -173,6 +173,7 @@ fun AppSsaidBackupTabSection(
     var bkIncludeUserData by rememberSaveable { mutableStateOf(true) }
     var bkIncludeExtObb by rememberSaveable { mutableStateOf(true) }
     var bkIncludeSsaid by rememberSaveable { mutableStateOf(true) }
+    var bkIncludePerms by rememberSaveable { mutableStateOf(true) }
     var bkCompress by rememberSaveable { mutableStateOf(false) }
     var selectedBackupPkgs by remember { mutableStateOf<Set<String>>(emptySet()) }
 
@@ -181,6 +182,7 @@ fun AppSsaidBackupTabSection(
     var rsRestoreUserData by rememberSaveable { mutableStateOf(true) }
     var rsRestoreExtObb by rememberSaveable { mutableStateOf(true) }
     var rsRestoreSsaid by rememberSaveable { mutableStateOf(true) }
+    var rsRestorePerms by rememberSaveable { mutableStateOf(true) }
     var selectedRestorePkgs by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     var pendingDeleteBackup by remember { mutableStateOf<AppSsaidBackupRecord?>(null) }
@@ -738,6 +740,12 @@ fun AppSsaidBackupTabSection(
                             label = { Text("Same SSAID") }
                         )
                         FilterChip(
+                            selected = bkIncludePerms,
+                            onClick = { bkIncludePerms = !bkIncludePerms },
+                            label = { Text("Permissions & AppOps") },
+                            modifier = Modifier.testTag("ssaid_bk_include_perms_chip")
+                        )
+                        FilterChip(
                             selected = bkCompress,
                             onClick = { bkCompress = !bkCompress },
                             label = { Text(if (bkCompress) "Gzip On (Smaller)" else "Turbo Uncompressed") }
@@ -843,11 +851,12 @@ fun AppSsaidBackupTabSection(
                         includeUserData = bkIncludeUserData,
                         includeExternalDataAndObb = bkIncludeExtObb,
                         includeSsaid = bkIncludeSsaid,
+                        includePermissionsAndAppOps = bkIncludePerms,
                         compressArchives = bkCompress
                     )
                     val isBusy = jobState.isRunning || directStreamState.isRunning
                     val canRunBackup = rootGranted && !isBusy && chosenApps.isNotEmpty() &&
-                        (bkIncludeApk || bkIncludeUserData || bkIncludeExtObb || bkIncludeSsaid)
+                        (bkIncludeApk || bkIncludeUserData || bkIncludeExtObb || bkIncludeSsaid || bkIncludePerms)
                     val cleanTargetIp = targetPeerIp.trim()
                     val targetDisplayName = selectedTargetDevice?.takeIf { it.ip == cleanTargetIp }?.alias
                         ?: cleanTargetIp.ifBlank { "2nd Phone" }
@@ -1100,7 +1109,8 @@ fun AppSsaidBackupTabSection(
                 restoreApk = rsRestoreApk,
                 restoreUserData = rsRestoreUserData,
                 restoreExternalDataAndObb = rsRestoreExtObb,
-                restoreSsaid = rsRestoreSsaid
+                restoreSsaid = rsRestoreSsaid,
+                restorePermissionsAndAppOps = rsRestorePerms
             )
             val cleanRestorePeerIp = targetPeerIp.trim()
             val restorePeerDisplayName = selectedTargetDevice?.takeIf { it.ip == cleanRestorePeerIp }?.alias
@@ -1272,7 +1282,7 @@ fun AppSsaidBackupTabSection(
                                 )
                             },
                             enabled = rootGranted && !isRestoreBusy && chosenRemoteBackups.isNotEmpty() &&
-                                (rsRestoreApk || rsRestoreUserData || rsRestoreExtObb || rsRestoreSsaid),
+                                (rsRestoreApk || rsRestoreUserData || rsRestoreExtObb || rsRestoreSsaid || rsRestorePerms),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 50.dp)
@@ -1416,6 +1426,12 @@ fun AppSsaidBackupTabSection(
                             onClick = { rsRestoreSsaid = !rsRestoreSsaid },
                             label = { Text("Restore Same SSAID") }
                         )
+                        FilterChip(
+                            selected = rsRestorePerms,
+                            onClick = { rsRestorePerms = !rsRestorePerms },
+                            label = { Text("Grant Perms & AppOps") },
+                            modifier = Modifier.testTag("ssaid_rs_restore_perms_chip")
+                        )
                     }
 
                     HorizontalDivider()
@@ -1453,7 +1469,7 @@ fun AppSsaidBackupTabSection(
                             onStartRestore(chosenBackups, currentRestoreOptions)
                         },
                         enabled = rootGranted && !isRestoreBusy && chosenBackups.isNotEmpty() &&
-                            (rsRestoreApk || rsRestoreUserData || rsRestoreExtObb || rsRestoreSsaid),
+                            (rsRestoreApk || rsRestoreUserData || rsRestoreExtObb || rsRestoreSsaid || rsRestorePerms),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("start_ssaid_restore_button")
@@ -1657,6 +1673,12 @@ fun AppSsaidBackupTabSection(
                                                 if (bk.hasExternalData) add("Android/data")
                                                 if (bk.hasObb) add("OBB")
                                                 if (bk.hasExternalMedia) add("Media")
+                                                if (bk.hasPermissionsBundle) {
+                                                    val permLabel = if (bk.permissionsCount > 0 || bk.appOpsCount > 0) {
+                                                        "Perms(${bk.permissionsCount}/${bk.appOpsCount})"
+                                                    } else "Perms"
+                                                    add(permLabel)
+                                                }
                                             }.joinToString(" • ")
                                             val dateText = if (bk.backedUpAtMs > 0L) {
                                                 " • ${dateFormatter.format(Date(bk.backedUpAtMs))}"
