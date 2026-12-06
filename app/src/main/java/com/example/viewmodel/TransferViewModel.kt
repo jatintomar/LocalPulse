@@ -10,12 +10,18 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.ActiveJobBanner
+import com.example.data.ActiveJobTargetTab
+import com.example.data.DeviceHealthMonitor
+import com.example.data.DeviceHealthSnapshot
 import com.example.data.ExternalCopyJobConfig
 import com.example.data.ExternalCopyState
+import com.example.data.ExternalCopyStatus
 import com.example.data.ExternalDriveTurboEngine
 import com.example.data.ExternalVolumeInfo
 import com.example.data.FileResolver
 import com.example.data.PartialStorageManager
+import com.example.data.ThermalLevel
 import com.example.data.SendableApkAppItem
 import com.example.data.SettingsStore
 import com.example.data.StorageAnalyzerEngine
@@ -169,6 +175,18 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private val syncProfileStore = SyncProfileStore(appContext)
     private val externalDriveEngine = ExternalDriveTurboEngine(appContext, rootTurboManager)
     private val storageAnalyzerEngine = StorageAnalyzerEngine(appContext)
+    private val deviceHealthMonitor = DeviceHealthMonitor(appContext, viewModelScope)
+
+    val deviceHealth: StateFlow<DeviceHealthSnapshot> = deviceHealthMonitor.health
+
+    private val _thermalPausedBanner = MutableStateFlow<String?>(null)
+    val thermalPausedBanner: StateFlow<String?> = _thermalPausedBanner.asStateFlow()
+
+    private val _activeJobBanner = MutableStateFlow<ActiveJobBanner?>(null)
+    val activeJobBanner: StateFlow<ActiveJobBanner?> = _activeJobBanner.asStateFlow()
+
+    private val _sharedFromExternalCount = MutableStateFlow(0)
+    val sharedFromExternalCount: StateFlow<Int> = _sharedFromExternalCount.asStateFlow()
 
     private val _syncProfiles = MutableStateFlow<List<SyncProfile>>(emptyList())
     val syncProfiles: StateFlow<List<SyncProfile>> = _syncProfiles.asStateFlow()
@@ -323,7 +341,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private val discoveryManager = LanDiscoveryManager(
         context = appContext,
         scope = viewModelScope,
-        settingsProvider = { _settings.value }
+        settingsProvider = { _settings.value },
+        healthProvider = { deviceHealthMonitor.health.value }
     )
 
     val discoveredDevices: StateFlow<List<DiscoveredDevice>> = discoveryManager.devices
@@ -346,7 +365,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         },
         onPartialsChanged = {
             refreshPersistedState()
-        }
+        },
+        healthProvider = { deviceHealthMonitor.health.value }
     )
 
     val isServerRunning: StateFlow<Boolean> = server.isRunning
@@ -373,22 +393,24 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private var lastForegroundStatus: SessionStatus? = null
     private var userManuallyPausedSend: Boolean = false
 
+    private var lastThermalWarnElapsedMs: Long = 0L
+
     init {
         TlsCertManager.init(appContext)
+        deviceHealthMonitor.start()
         usbAoaTransport.register()
         registerUsbAutoConnectReceiver()
         observeRootAutoConnectState()
+        observeAllEnginesAndThermalGuard()
 
         TransferForegroundService.onPauseRequested = {
-            pauseActiveSend()
-            emitMessage("Transfer paused from notification — checkpoint saved")
+            pauseActiveForegroundJob()
         }
         TransferForegroundService.onCancelRequested = {
-            cancelActiveSend()
-            _activeReceiveSession.value?.let { cancelActiveReceive(it.sessionId) }
+            cancelActiveForegroundJob()
         }
         TransferForegroundService.onServiceTimeout = {
-            pauseActiveSend()
+            pauseActiveForegroundJob()
             emitMessage("System background sync limit reached — transfer checkpoint saved")
         }
 
@@ -420,6 +442,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             val initial = settingsStore.ensureInitialized()
             _settings.value = initial
+            deviceHealthMonitor.updateThermalThreshold(initial.thermalPauseTempC)
             TlsCertManager.rootTurboEnabled = initial.rootTurboEnabled
             refreshNetworkInterfaces()
             refreshPersistedState()
@@ -438,6 +461,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 val portChanged = lastBoundPort != -1 && updated.port != lastBoundPort
                 val tlsChanged = lastHttpsMode != null && updated.httpsEnabled != lastHttpsMode
                 _settings.value = updated
+                deviceHealthMonitor.updateThermalThreshold(updated.thermalPauseTempC)
                 TlsCertManager.rootTurboEnabled = updated.rootTurboEnabled
                 if ((portChanged || tlsChanged) && server.isRunning.value) {
                     lastBoundPort = updated.port
@@ -457,7 +481,15 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             _localIps.value = NetworkUtils.getLocalIpv4Addresses()
             val usbActive = NetworkUtils.getActiveLanInterfaces().any { it.isUsbTether }
-            _usbCablePlugged.value = usbActive || rootTurboManager.detectAndroidUsbPlugged() || _rootStatus.value.usbCablePlugged
+            val plugged = usbActive || rootTurboManager.detectAndroidUsbPlugged() || _rootStatus.value.usbCablePlugged
+            _usbCablePlugged.value = plugged
+            deviceHealthMonitor.updateUsbLinkInfo(
+                usbPlugged = plugged,
+                negotiatedLabel = _rootStatus.value.usbNegotiatedSpeedLabel,
+                isSuperSpeed = _rootStatus.value.usbIsSuperSpeed,
+                hasUsbTetherIp = usbActive || !_rootStatus.value.usbTetherIp.isNullOrBlank()
+            )
+            deviceHealthMonitor.refreshNow()
         }
     }
 
@@ -547,6 +579,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         if (!hasUris && cleanText == null) return
 
         _navigateToSendTab.value = true
+        discoveryManager.triggerImmediateScan()
         viewModelScope.launch(Dispatchers.IO) {
             _isResolvingSelection.value = true
             val items = mutableListOf<SelectedTransferItem>()
@@ -560,13 +593,18 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             }
             if (items.isNotEmpty()) {
                 appendSelection(items)
+                _sharedFromExternalCount.value = _selectedItems.value.size
                 _navigateToSendTab.value = true
-                emitMessage("Added ${items.size} shared file(s) — pick a nearby device to send")
+                emitMessage("Ready to send ${items.size} shared item(s) — tap a device below")
             } else {
                 emitMessage("Could not read shared item(s) — check file permissions or use Send picker")
             }
             _isResolvingSelection.value = false
         }
+    }
+
+    fun dismissSharedQueueBanner() {
+        _sharedFromExternalCount.value = 0
     }
 
     // --- Selection tray actions (Zero-permission Photo Picker, SAF Files, SAF Folder Tree, Text) ---
@@ -683,6 +721,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     fun clearSelection() {
         _selectedItems.value = emptyList()
+        _sharedFromExternalCount.value = 0
     }
 
     private fun appendSelection(newItems: List<SelectedTransferItem>) {
@@ -699,6 +738,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             emitMessage("Select at least one file, folder, or note first")
             return
         }
+        _sharedFromExternalCount.value = 0
         userManuallyPausedSend = false
         startUploadJob(device = device, items = items, pin = pin, existingSessionId = null)
     }
@@ -2488,53 +2528,312 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         settingsStore.updateThemeMode(mode)
     }
 
-    private fun syncForegroundService() {
+    fun toggleTrustedPeer(fingerprint: String, alias: String) = viewModelScope.launch {
+        val trusted = settingsStore.toggleTrustedFingerprint(fingerprint)
+        emitMessage(
+            if (trusted) "Pinned $alias as Trusted — auto-accept enabled"
+            else "Removed $alias from Trusted Devices"
+        )
+    }
+
+    fun clearTrustedPeers() = viewModelScope.launch {
+        settingsStore.clearTrustedFingerprints()
+        emitMessage("Cleared all Trusted Devices")
+    }
+
+    fun updateThermalGuardEnabled(enabled: Boolean) = viewModelScope.launch {
+        settingsStore.updateThermalGuardEnabled(enabled)
+        if (!enabled) _thermalPausedBanner.value = null
+        emitMessage(
+            if (enabled) "Thermal Guard ON (auto-pauses at ${_settings.value.thermalPauseTempC}°C)"
+            else "Thermal Guard disabled"
+        )
+    }
+
+    fun updateThermalPauseTempC(tempC: Int) = viewModelScope.launch {
+        settingsStore.updateThermalPauseTempC(tempC)
+        deviceHealthMonitor.updateThermalThreshold(tempC)
+    }
+
+    fun dismissThermalBanner() {
+        _thermalPausedBanner.value = null
+    }
+
+    fun pauseActiveForegroundJob() {
+        val send = _activeSendSession.value
+        val sendActive = send != null && (send.status == SessionStatus.ACTIVE || send.status == SessionStatus.RETRYING)
+        val extStatus = externalCopyState.value.status
+        val extActive = extStatus == ExternalCopyStatus.COPYING || extStatus == ExternalCopyStatus.SCANNING || extStatus == ExternalCopyStatus.VERIFYING
+        when {
+            sendActive -> {
+                pauseActiveSend()
+                emitMessage("Transfer paused from notification — checkpoint saved")
+            }
+            extActive -> {
+                pauseExternalDriveCopy()
+                emitMessage("USB drive copy paused — checkpoint saved")
+            }
+            else -> cancelActiveForegroundJob()
+        }
+    }
+
+    fun cancelActiveForegroundJob() {
+        val send = _activeSendSession.value
+        if (send != null && (send.status == SessionStatus.ACTIVE || send.status == SessionStatus.PREPARING || send.status == SessionStatus.WAITING_APPROVAL || send.status == SessionStatus.RETRYING)) {
+            cancelActiveSend()
+        }
+        _activeReceiveSession.value?.let { recv ->
+            if (recv.status == SessionStatus.ACTIVE || recv.status == SessionStatus.PREPARING || recv.status == SessionStatus.WAITING_APPROVAL) {
+                cancelActiveReceive(recv.sessionId)
+            }
+        }
+        if (rootTurboTransferState.value.isRunning) cancelRootTurboTransfer()
+        if (directAppStreamState.value.isRunning) cancelDirectAppStream()
+        if (appSsaidJobState.value.isRunning) cancelAppSsaidJob()
+        if (usbBackupTransferState.value.isRunning) cancelExternalUsbTransfer()
+        val extStatus = externalCopyState.value.status
+        if (extStatus == ExternalCopyStatus.SCANNING || extStatus == ExternalCopyStatus.COPYING || extStatus == ExternalCopyStatus.VERIFYING) {
+            cancelExternalDriveCopy()
+        }
+    }
+
+    private fun observeAllEnginesAndThermalGuard() {
+        // Sync USB speed into DeviceHealthMonitor whenever rootStatus or usbCablePlugged changes
+        viewModelScope.launch {
+            combine(_rootStatus, _usbCablePlugged) { rs, plugged -> rs to plugged }.collect { (rs, plugged) ->
+                deviceHealthMonitor.updateUsbLinkInfo(
+                    usbPlugged = plugged || rs.usbCablePlugged,
+                    negotiatedLabel = rs.usbNegotiatedSpeedLabel,
+                    isSuperSpeed = rs.usbIsSuperSpeed,
+                    hasUsbTetherIp = !rs.usbTetherIp.isNullOrBlank()
+                )
+            }
+        }
+
+        // Keep unified ActiveJobBanner & Foreground Service synced for ALL background engines
+        viewModelScope.launch {
+            rootTurboTransferState.collect { syncForegroundService() }
+        }
+        viewModelScope.launch {
+            directAppStreamState.collect { syncForegroundService() }
+        }
+        viewModelScope.launch {
+            appSsaidJobState.collect { syncForegroundService() }
+        }
+        viewModelScope.launch {
+            usbBackupTransferState.collect { syncForegroundService() }
+        }
+        viewModelScope.launch {
+            externalCopyState.collect { syncForegroundService() }
+        }
+
+        // Thermal Guard: auto-pause pausable jobs or alert if battery temp hits configured threshold
+        viewModelScope.launch {
+            deviceHealth.collect { h ->
+                val s = _settings.value
+                val banner = _activeJobBanner.value
+                if (!s.thermalGuardEnabled || h.batteryTempC <= 0f) return@collect
+
+                if (h.batteryTempC >= s.thermalPauseTempC.toFloat() && banner != null) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - lastThermalWarnElapsedMs >= 20_000L) {
+                        lastThermalWarnElapsedMs = now
+                        val tempStr = String.format(java.util.Locale.US, "%.1f°C", h.batteryTempC)
+                        if (banner.canPause) {
+                            pauseActiveForegroundJob()
+                            val msg = "Thermal Guard paused transfer at $tempStr (limit ${s.thermalPauseTempC}°C) — tap Resume when cool"
+                            _thermalPausedBanner.value = msg
+                            emitMessage(msg)
+                        } else {
+                            val msg = "High battery temperature ($tempStr) during ${banner.title} — consider letting device cool"
+                            _thermalPausedBanner.value = msg
+                            emitMessage(msg)
+                        }
+                    }
+                } else if (_thermalPausedBanner.value != null && h.batteryTempC <= (s.thermalPauseTempC - 3).toFloat()) {
+                    _thermalPausedBanner.value = null
+                    emitMessage("Device cooled to ${String.format(java.util.Locale.US, "%.1f°C", h.batteryTempC)} — safe to resume")
+                }
+            }
+        }
+    }
+
+    private fun buildActiveJobBanner(): ActiveJobBanner? {
         val send = _activeSendSession.value
         val recv = _activeReceiveSession.value
-
-        val running = listOfNotNull(send, recv).firstOrNull {
+        val runningLan = listOfNotNull(send, recv).firstOrNull {
             it.status == SessionStatus.ACTIVE ||
                 it.status == SessionStatus.PREPARING ||
                 it.status == SessionStatus.RETRYING ||
                 it.status == SessionStatus.WAITING_APPROVAL
         }
-
-        if (running != null) {
-            val isSend = running.direction == com.example.model.TransferDirection.SEND
-            val dirLabel = if (isSend) "Sending to" else "Receiving from"
-            val title = "$dirLabel ${running.peerAlias}"
-            val activeFiles = running.files.filter {
+        if (runningLan != null) {
+            val isSend = runningLan.direction == com.example.model.TransferDirection.SEND
+            val activeFiles = runningLan.files.filter {
                 it.status == com.example.model.FileTransferStatus.TRANSFERRING ||
                     it.status == com.example.model.FileTransferStatus.FINALIZING ||
                     it.status == com.example.model.FileTransferStatus.HASHING ||
                     it.status == com.example.model.FileTransferStatus.RETRYING
             }
             val activeLabel = when {
-                activeFiles.size > 1 -> "${activeFiles.size} files in parallel (${activeFiles.first().fileName}…)"
+                activeFiles.size > 1 -> "${activeFiles.size} files (${activeFiles.first().fileName}…)"
                 activeFiles.size == 1 -> activeFiles.first().relativePath ?: activeFiles.first().fileName
                 else -> null
             }
-            val isIndeterminate = running.status == SessionStatus.PREPARING ||
-                running.status == SessionStatus.WAITING_APPROVAL
-            val statusChanged = running.status != lastForegroundStatus
-            lastForegroundStatus = running.status
+            return ActiveJobBanner(
+                title = "${if (isSend) "Sending to" else "Receiving from"} ${runningLan.peerAlias}",
+                detail = runningLan.statusBanner,
+                currentFileName = activeLabel,
+                progressFraction = runningLan.progressFraction,
+                transferredBytes = runningLan.transferredBytes,
+                totalBytes = runningLan.totalBytes,
+                bytesPerSecond = runningLan.bytesPerSecond,
+                completedItems = runningLan.completedCount,
+                totalItems = runningLan.files.size,
+                isSending = isSend,
+                canPause = isSend,
+                indeterminate = runningLan.status == SessionStatus.PREPARING || runningLan.status == SessionStatus.WAITING_APPROVAL,
+                targetTab = if (isSend) ActiveJobTargetTab.SEND else ActiveJobTargetTab.RECEIVE
+            )
+        }
+
+        val rt = rootTurboTransferState.value
+        if (rt.isRunning) {
+            val frac = when {
+                rt.totalBytesToTransfer > 0L -> (rt.bytesTransferred.toDouble() / rt.totalBytesToTransfer.toDouble()).toFloat().coerceIn(0f, 1f)
+                rt.totalFilesToTransfer > 0 -> (rt.completedFilesCount.toFloat() / rt.totalFilesToTransfer.toFloat()).coerceIn(0f, 1f)
+                else -> 0f
+            }
+            return ActiveJobBanner(
+                title = if (rt.isSending) "Root Turbo Clone" else "Receiving Root Clone",
+                detail = rt.currentSectionLabel.ifBlank { rt.phase.name },
+                currentFileName = rt.currentSectionLabel.takeIf { it.isNotBlank() },
+                progressFraction = frac,
+                transferredBytes = rt.bytesTransferred,
+                totalBytes = rt.totalBytesToTransfer,
+                bytesPerSecond = rt.bytesPerSecond,
+                completedItems = rt.completedFilesCount,
+                totalItems = rt.totalFilesToTransfer,
+                isSending = rt.isSending,
+                canPause = false,
+                indeterminate = rt.totalBytesToTransfer <= 0L && rt.totalFilesToTransfer <= 0,
+                targetTab = ActiveJobTargetTab.ROOT
+            )
+        }
+
+        val appStream = directAppStreamState.value
+        if (appStream.isRunning) {
+            return ActiveJobBanner(
+                title = if (appStream.isSending) "Streaming Apps to ${appStream.peerLabel.ifBlank { "Peer" }}" else "Receiving Apps + SSAID",
+                detail = appStream.currentStage.ifBlank { appStream.currentAppName },
+                currentFileName = appStream.currentAppName.takeIf { it.isNotBlank() },
+                progressFraction = appStream.progressFraction,
+                transferredBytes = appStream.bytesTransferred,
+                totalBytes = appStream.expectedTotalBytes,
+                bytesPerSecond = appStream.bytesPerSecond,
+                completedItems = appStream.completedApps,
+                totalItems = appStream.totalApps,
+                isSending = appStream.isSending,
+                canPause = false,
+                indeterminate = appStream.expectedTotalBytes <= 0L && appStream.totalApps <= 0,
+                targetTab = ActiveJobTargetTab.ROOT
+            )
+        }
+
+        val usbBackup = usbBackupTransferState.value
+        if (usbBackup.isRunning) {
+            return ActiveJobBanner(
+                title = if (usbBackup.isRestoring) "USB SSD Restore" else "USB SSD Backup",
+                detail = usbBackup.phaseLabel.ifBlank { usbBackup.currentItemLabel },
+                currentFileName = usbBackup.currentItemLabel.takeIf { it.isNotBlank() },
+                progressFraction = usbBackup.progressFraction,
+                transferredBytes = usbBackup.bytesTransferred,
+                totalBytes = usbBackup.totalBytes,
+                bytesPerSecond = usbBackup.bytesPerSecond,
+                completedItems = usbBackup.completedItems,
+                totalItems = usbBackup.totalItems,
+                isSending = !usbBackup.isRestoring,
+                canPause = false,
+                indeterminate = usbBackup.totalBytes <= 0L && usbBackup.totalItems <= 0,
+                targetTab = ActiveJobTargetTab.ROOT
+            )
+        }
+
+        val appJob = appSsaidJobState.value
+        if (appJob.isRunning) {
+            return ActiveJobBanner(
+                title = "App + SSAID ${appJob.operation.name.lowercase().replaceFirstChar { it.uppercase() }}",
+                detail = appJob.statusMessage.ifBlank { appJob.currentAppName },
+                currentFileName = appJob.currentAppName.takeIf { it.isNotBlank() },
+                progressFraction = appJob.progressFraction,
+                transferredBytes = 0L,
+                totalBytes = 0L,
+                bytesPerSecond = 0L,
+                completedItems = appJob.completedCount,
+                totalItems = appJob.totalCount,
+                isSending = true,
+                canPause = false,
+                indeterminate = appJob.totalCount <= 0,
+                targetTab = ActiveJobTargetTab.ROOT
+            )
+        }
+
+        val ext = externalCopyState.value
+        if (ext.status == ExternalCopyStatus.SCANNING ||
+            ext.status == ExternalCopyStatus.COPYING ||
+            ext.status == ExternalCopyStatus.VERIFYING
+        ) {
+            return ActiveJobBanner(
+                title = "USB Copy • ${ext.driveLabel.ifBlank { "External Drive" }}",
+                detail = ext.statusBanner,
+                currentFileName = ext.currentFileName.takeIf { it.isNotBlank() },
+                progressFraction = ext.progressFraction,
+                transferredBytes = ext.transferredBytes,
+                totalBytes = ext.totalBytes,
+                bytesPerSecond = ext.bytesPerSecond,
+                completedItems = ext.completedFiles,
+                totalItems = ext.totalFiles,
+                isSending = ext.direction == com.example.data.ExternalCopyDirection.PHONE_TO_DRIVE,
+                canPause = true,
+                indeterminate = ext.status == ExternalCopyStatus.SCANNING,
+                targetTab = ActiveJobTargetTab.TRANSFERS
+            )
+        }
+
+        return null
+    }
+
+    private fun syncForegroundService() {
+        val banner = buildActiveJobBanner()
+        _activeJobBanner.value = banner
+
+        if (banner != null) {
+            val health = deviceHealth.value
+            val tempSuffix = if (health.batteryTempC >= 39f) {
+                " • ${String.format(java.util.Locale.US, "%.1f°C", health.batteryTempC)}"
+            } else ""
+            val detailWithTemp = listOfNotNull(
+                banner.detail?.takeIf { it.isNotBlank() },
+                tempSuffix.takeIf { it.isNotBlank() }?.removePrefix(" • ")?.let { "Battery $it" }
+            ).joinToString(" • ").ifBlank { null }
 
             TransferForegroundService.startOrUpdate(
                 context = appContext,
                 progress = com.example.service.TransferNotificationProgress(
-                    title = title,
-                    currentFileName = activeLabel,
-                    statusDetail = running.statusBanner,
-                    transferredBytes = running.transferredBytes,
-                    totalBytes = running.totalBytes,
-                    bytesPerSecond = running.bytesPerSecond,
-                    completedFiles = running.completedCount,
-                    totalFiles = running.files.size,
-                    isSending = isSend,
-                    canPause = isSend,
-                    indeterminate = isIndeterminate
+                    title = banner.title,
+                    currentFileName = banner.currentFileName,
+                    statusDetail = detailWithTemp,
+                    transferredBytes = banner.transferredBytes,
+                    totalBytes = banner.totalBytes,
+                    bytesPerSecond = banner.bytesPerSecond,
+                    completedFiles = banner.completedItems,
+                    totalFiles = banner.totalItems,
+                    isSending = banner.isSending,
+                    canPause = banner.canPause,
+                    indeterminate = banner.indeterminate,
+                    targetTab = banner.targetTab.name
                 ),
-                forceUpdate = statusChanged
+                forceUpdate = false
             )
         } else {
             lastForegroundStatus = null
@@ -2547,6 +2846,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
+        deviceHealthMonitor.stop()
         usbAutoRetryJob?.cancel()
         usbDebounceJob?.cancel()
         usbLinkBroadcastReceiver?.let { r -> runCatching { appContext.unregisterReceiver(r) } }

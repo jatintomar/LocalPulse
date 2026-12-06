@@ -53,12 +53,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.DeviceHealthSnapshot
 import com.example.model.ActiveTransferSession
 import com.example.model.AppSettings
 import com.example.network.NetworkUtils
 import com.example.ui.components.ActiveTransferCard
 import com.example.ui.components.RadarBeaconCanvas
 import com.example.ui.components.StatusPill
+import com.example.ui.components.ThermalAndLinkHealthCard
 import com.example.ui.theme.LocalPulseColors
 import com.example.ui.theme.MonoMetricStyle
 
@@ -91,6 +93,10 @@ fun ReceiveScreen(
     onCancelReceiveFile: (String, String) -> Unit = { _, _ -> },
     onDismissReceive: () -> Unit,
     onOpenTransfersTab: () -> Unit,
+    deviceHealth: DeviceHealthSnapshot = DeviceHealthSnapshot(),
+    thermalPausedBanner: String? = null,
+    onToggleThermalGuard: (Boolean) -> Unit = {},
+    onDismissThermalBanner: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val clipboardManager = LocalClipboardManager.current
@@ -388,6 +394,17 @@ fun ReceiveScreen(
                         onDismiss = onDismissReceive
                     )
                 }
+            }
+
+            // Live Link & Thermal Health Monitor + Auto Thermal Guard HUD
+            item {
+                ThermalAndLinkHealthCard(
+                    health = deviceHealth,
+                    thermalGuardEnabled = settings.thermalGuardEnabled,
+                    thermalAlertBanner = thermalPausedBanner,
+                    onDismissThermalAlert = onDismissThermalBanner,
+                    onToggleThermalGuard = onToggleThermalGuard
+                )
             }
 
             // Staged partials checkpoint banner

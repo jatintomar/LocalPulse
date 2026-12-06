@@ -35,6 +35,8 @@ import androidx.compose.material.icons.outlined.PermMedia
 import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material.icons.rounded.AddLink
 import androidx.compose.material.icons.rounded.Android
+import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.BatteryStd
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Cable
 import androidx.compose.material.icons.rounded.Close
@@ -49,9 +51,14 @@ import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarOutline
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.TabletAndroid
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -140,12 +147,28 @@ fun SendScreen(
     onCancelSend: () -> Unit,
     onCancelSendFile: (String) -> Unit = {},
     onDismissSend: () -> Unit,
+    trustedFingerprints: Set<String> = emptySet(),
+    sharedFromExternalCount: Int = 0,
+    onDismissSharedBanner: () -> Unit = {},
+    onToggleTrustedPeer: (String, String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val pulseColors = LocalPulseColors.current
     var pinPromptDevice by remember { mutableStateOf<DiscoveredDevice?>(null) }
     var pinInput by remember { mutableStateOf("") }
     var showApkPickerDialog by remember { mutableStateOf(false) }
+
+    val selectedTotalBytes = remember(selectedItems) { selectedItems.sumOf { it.size } }
+    val sortedDevices = remember(discoveredDevices, trustedFingerprints) {
+        discoveredDevices.sortedByDescending {
+            it.fingerprint.isNotBlank() && it.fingerprint in trustedFingerprints
+        }
+    }
+    val quickShareTarget = remember(sortedDevices, trustedFingerprints) {
+        sortedDevices.firstOrNull {
+            it.fingerprint.isNotBlank() && it.fingerprint in trustedFingerprints
+        } ?: sortedDevices.firstOrNull()
+    }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -217,6 +240,99 @@ fun SendScreen(
                                 contentDescription = "Scan device QR code",
                                 tint = MaterialTheme.colorScheme.primary
                             )
+                        }
+                    }
+                }
+            }
+
+            // Highlighted Share-Sheet Quick-Send Banner when arriving from Android Share menu
+            if (sharedFromExternalCount > 0 && selectedItems.isNotEmpty()) {
+                item {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("shared_from_app_banner"),
+                        shape = RoundedCornerShape(20.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                        ),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Share,
+                                    contentDescription = "Shared from another app",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Shared to LocalPulse ($sharedFromExternalCount item${if (sharedFromExternalCount == 1) "" else "s"})",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                    Text(
+                                        text = if (quickShareTarget != null) {
+                                            "Ready to send immediately (${NetworkUtils.formatBytes(selectedTotalBytes)})"
+                                        } else {
+                                            "Scanning nearby Wi-Fi & USB peers..."
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = onDismissSharedBanner,
+                                    modifier = Modifier.testTag("dismiss_shared_banner_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Dismiss share banner",
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            if (quickShareTarget != null) {
+                                val targetTrusted = quickShareTarget.fingerprint.isNotBlank() &&
+                                    quickShareTarget.fingerprint in trustedFingerprints
+                                Button(
+                                    onClick = {
+                                        onDismissSharedBanner()
+                                        onSendToDevice(quickShareTarget, null)
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(end = 8.dp)
+                                        .testTag("quick_send_shared_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.Send,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = if (targetTrusted) {
+                                            "1-Tap Send to Trusted: ${quickShareTarget.alias}"
+                                        } else {
+                                            "Send Now to ${quickShareTarget.alias}"
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -414,13 +530,18 @@ fun SendScreen(
                     }
                 }
             } else {
-                items(discoveredDevices, key = { "${it.fingerprint}_${it.ip}_${it.port}" }) { device ->
+                items(sortedDevices, key = { "${it.fingerprint}_${it.ip}_${it.port}" }) { device ->
                     val hasDualPath = device.fingerprint.isNotBlank() &&
-                        discoveredDevices.count { it.fingerprint == device.fingerprint } >= 2
+                        sortedDevices.count { it.fingerprint == device.fingerprint } >= 2
+                    val isTrusted = device.fingerprint.isNotBlank() &&
+                        device.fingerprint in trustedFingerprints
                     PeerDeviceCard(
                         device = device,
                         canSend = selectedItems.isNotEmpty(),
                         hasDualPath = hasDualPath,
+                        isTrusted = isTrusted,
+                        selectedTotalBytes = selectedTotalBytes,
+                        onToggleTrusted = { onToggleTrustedPeer(device.fingerprint, device.alias) },
                         onSendClick = { onSendToDevice(device, null) },
                         onSendWithPinClick = {
                             pinInput = ""
@@ -808,6 +929,9 @@ private fun PeerDeviceCard(
     device: DiscoveredDevice,
     canSend: Boolean,
     hasDualPath: Boolean,
+    isTrusted: Boolean,
+    selectedTotalBytes: Long,
+    onToggleTrusted: () -> Unit,
     onSendClick: () -> Unit,
     onSendWithPinClick: () -> Unit,
     onBrowseClick: () -> Unit,
@@ -819,6 +943,9 @@ private fun PeerDeviceCard(
         "tablet" -> Icons.Rounded.TabletAndroid
         else -> Icons.Rounded.PhoneAndroid
     }
+    val hasHealthTelemetry = device.batteryPercent != null || device.freeStorageBytes != null
+    val peerFreeBytes = device.freeStorageBytes
+    val isStorageTight = peerFreeBytes != null && selectedTotalBytes > 0L && selectedTotalBytes > peerFreeBytes
 
     Card(
         modifier = Modifier
@@ -826,7 +953,11 @@ private fun PeerDeviceCard(
             .testTag("peer_device_card"),
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        border = BorderStroke(
+            width = if (isTrusted) 1.5.dp else 1.dp,
+            color = if (isTrusted) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+            else MaterialTheme.colorScheme.outlineVariant
+        )
     ) {
         Column(
             modifier = Modifier
@@ -837,27 +968,31 @@ private fun PeerDeviceCard(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(46.dp)
+                        .size(44.dp)
                         .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primaryContainer),
+                        .background(
+                            if (isTrusted) pulseColors.verifiedContainer
+                            else MaterialTheme.colorScheme.primaryContainer
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = deviceIcon,
                         contentDescription = device.deviceType,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.size(24.dp)
+                        tint = if (isTrusted) pulseColors.verified
+                        else MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(22.dp)
                     )
                 }
 
                 Column(modifier = Modifier.weight(1f)) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Text(
                             text = device.alias,
@@ -867,6 +1002,14 @@ private fun PeerDeviceCard(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
+                        if (isTrusted) {
+                            StatusPill(
+                                text = "Trusted",
+                                containerColor = pulseColors.verifiedContainer,
+                                contentColor = pulseColors.verified,
+                                icon = Icons.Rounded.Star
+                            )
+                        }
                         val isUsbPeer = device.ip.startsWith("192.168.42.") ||
                             device.ip.startsWith("192.168.47.") ||
                             device.ip.startsWith("192.168.48.") ||
@@ -902,7 +1045,7 @@ private fun PeerDeviceCard(
                                 icon = Icons.Rounded.Lock
                             )
                         }
-                        if (device.supportsResume && !hasDualPath) {
+                        if (device.supportsResume && !hasDualPath && !isTrusted) {
                             StatusPill(
                                 text = "Resume",
                                 containerColor = pulseColors.verifiedContainer,
@@ -920,6 +1063,20 @@ private fun PeerDeviceCard(
                     )
                 }
 
+                if (device.fingerprint.isNotBlank()) {
+                    IconButton(
+                        onClick = onToggleTrusted,
+                        modifier = Modifier.testTag("peer_trust_button_${device.ip}")
+                    ) {
+                        Icon(
+                            imageVector = if (isTrusted) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+                            contentDescription = if (isTrusted) "Unpin ${device.alias} from Trusted Devices" else "Pin ${device.alias} as Trusted Device",
+                            tint = if (isTrusted) pulseColors.verified else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+
                 Button(
                     enabled = canSend,
                     onClick = onSendClick,
@@ -933,6 +1090,81 @@ private fun PeerDeviceCard(
                     )
                     Spacer(Modifier.width(6.dp))
                     Text("Send")
+                }
+            }
+
+            // Live Peer Health Badges (Battery % + Charging + Free Storage + Low-Space Warning)
+            if (hasHealthTelemetry) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    device.batteryPercent?.let { pct ->
+                        val lowBattery = pct < 20 && device.isCharging != true
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (lowBattery) MaterialTheme.colorScheme.errorContainer
+                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (device.isCharging == true) Icons.Rounded.BatteryChargingFull else Icons.Rounded.BatteryStd,
+                                    contentDescription = "Peer battery level",
+                                    tint = when {
+                                        lowBattery -> MaterialTheme.colorScheme.onErrorContainer
+                                        device.isCharging == true -> pulseColors.verified
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "$pct%" + if (device.isCharging == true) " ⚡" else "",
+                                    style = MonoMetricStyle,
+                                    color = if (lowBattery) MaterialTheme.colorScheme.onErrorContainer
+                                    else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+
+                    peerFreeBytes?.let { free ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isStorageTight) MaterialTheme.colorScheme.errorContainer
+                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isStorageTight) Icons.Rounded.WarningAmber else Icons.Rounded.Storage,
+                                    contentDescription = "Peer free storage",
+                                    tint = if (isStorageTight) MaterialTheme.colorScheme.onErrorContainer
+                                    else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = if (isStorageTight) {
+                                        "Low space: ${NetworkUtils.formatBytes(free)} free"
+                                    } else {
+                                        "${NetworkUtils.formatBytes(free)} free"
+                                    },
+                                    style = MonoMetricStyle,
+                                    color = if (isStorageTight) MaterialTheme.colorScheme.onErrorContainer
+                                    else MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
                 }
             }
 

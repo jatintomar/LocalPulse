@@ -1,5 +1,6 @@
 package com.example.network
 
+import com.example.data.DeviceHealthSnapshot
 import com.example.data.FinalizationResult
 import com.example.data.PartialStorageManager
 import com.example.model.ActiveTransferSession
@@ -67,7 +68,8 @@ class LocalSendServer(
     private val onPeerRegistered: (DeviceInfoDto, String) -> Unit,
     private val onReceiveSessionUpdated: (ActiveTransferSession?) -> Unit,
     private val onTransferCompleted: (CompletedTransferRecord) -> Unit,
-    private val onPartialsChanged: () -> Unit
+    private val onPartialsChanged: () -> Unit,
+    private val healthProvider: () -> DeviceHealthSnapshot? = { null }
 ) {
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -398,6 +400,7 @@ class LocalSendServer(
 
     private fun handleInfo(output: OutputStream, keepAlive: Boolean) {
         val settings = settingsProvider()
+        val health = healthProvider()
         val info = DeviceInfoDto(
             alias = settings.alias,
             version = "2.1",
@@ -411,7 +414,11 @@ class LocalSendServer(
             supportsChunkedUpload = true,
             supportsBatchStream = true,
             supportsRemoteBrowse = settings.allowRemoteBrowse,
-            supportsBenchmark = true
+            supportsBenchmark = true,
+            batteryPercent = health?.batteryPercent?.takeIf { it in 0..100 },
+            isCharging = health?.isCharging,
+            freeStorageBytes = health?.freeStorageBytes?.takeIf { it > 0L },
+            totalStorageBytes = health?.totalStorageBytes?.takeIf { it > 0L }
         )
         writeJsonResponse(output, 200, "OK", infoAdapter.toJson(info), keepAlive = keepAlive)
     }
@@ -560,7 +567,8 @@ class LocalSendServer(
         val lowStorageWarning = remainingBytesNeeded > 0L && availableBytes < comfortableRequired
 
         val alreadyApproved = activeSessions.containsKey(sessionId)
-        val accepted = if (settings.quickSave || alreadyApproved) {
+        val isTrustedSender = senderFp.isNotBlank() && settings.trustedFingerprints.contains(senderFp)
+        val accepted = if (settings.quickSave || isTrustedSender || alreadyApproved) {
             true
         } else {
             val deferred = CompletableDeferred<Boolean>()

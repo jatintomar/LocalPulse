@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AppSettings
 import com.example.model.ConflictPolicy
@@ -43,6 +44,9 @@ class SettingsStore(private val context: Context) {
         val SMALL_FILE_BATCH = booleanPreferencesKey("small_file_batch")
         val DUAL_PATH_MULTIPATH = booleanPreferencesKey("dual_path_multipath")
         val ALLOW_REMOTE_BROWSE = booleanPreferencesKey("allow_remote_browse")
+        val TRUSTED_FINGERPRINTS = stringSetPreferencesKey("trusted_fingerprints")
+        val THERMAL_GUARD_ENABLED = booleanPreferencesKey("thermal_guard_enabled")
+        val THERMAL_PAUSE_TEMP_C = intPreferencesKey("thermal_pause_temp_c")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -86,7 +90,10 @@ class SettingsStore(private val context: Context) {
             chunkedLargeFilesEnabled = prefs[Keys.CHUNKED_LARGE_FILES] ?: true,
             smallFileBatchEnabled = prefs[Keys.SMALL_FILE_BATCH] ?: true,
             dualPathMultipathEnabled = prefs[Keys.DUAL_PATH_MULTIPATH] ?: true,
-            allowRemoteBrowse = prefs[Keys.ALLOW_REMOTE_BROWSE] ?: true
+            allowRemoteBrowse = prefs[Keys.ALLOW_REMOTE_BROWSE] ?: true,
+            trustedFingerprints = prefs[Keys.TRUSTED_FINGERPRINTS] ?: emptySet(),
+            thermalGuardEnabled = prefs[Keys.THERMAL_GUARD_ENABLED] ?: true,
+            thermalPauseTempC = (prefs[Keys.THERMAL_PAUSE_TEMP_C] ?: 43).coerceIn(39, 48)
         )
     }
 
@@ -207,6 +214,36 @@ class SettingsStore(private val context: Context) {
 
     suspend fun updateAllowRemoteBrowse(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.ALLOW_REMOTE_BROWSE] = enabled }
+    }
+
+    suspend fun toggleTrustedFingerprint(fingerprint: String): Boolean {
+        val clean = fingerprint.trim()
+        if (clean.isBlank()) return false
+        var nowTrusted = false
+        context.settingsDataStore.edit { prefs ->
+            val current = prefs[Keys.TRUSTED_FINGERPRINTS]?.toMutableSet() ?: mutableSetOf()
+            nowTrusted = if (current.contains(clean)) {
+                current.remove(clean)
+                false
+            } else {
+                current.add(clean)
+                true
+            }
+            prefs[Keys.TRUSTED_FINGERPRINTS] = current
+        }
+        return nowTrusted
+    }
+
+    suspend fun clearTrustedFingerprints() {
+        context.settingsDataStore.edit { it.remove(Keys.TRUSTED_FINGERPRINTS) }
+    }
+
+    suspend fun updateThermalGuardEnabled(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.THERMAL_GUARD_ENABLED] = enabled }
+    }
+
+    suspend fun updateThermalPauseTempC(tempC: Int) {
+        context.settingsDataStore.edit { it[Keys.THERMAL_PAUSE_TEMP_C] = tempC.coerceIn(39, 48) }
     }
 
     companion object {

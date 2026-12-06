@@ -48,7 +48,8 @@ data class TransferNotificationProgress(
     val totalFiles: Int = 0,
     val isSending: Boolean = true,
     val canPause: Boolean = false,
-    val indeterminate: Boolean = false
+    val indeterminate: Boolean = false,
+    val targetTab: String? = null
 ) {
     val progressPromille: Int
         get() = if (totalBytes > 0L) {
@@ -131,7 +132,8 @@ class TransferForegroundService : Service() {
                     totalFiles = intent?.getIntExtra(EXTRA_TOTAL_FILES, 0) ?: 0,
                     isSending = intent?.getBooleanExtra(EXTRA_IS_SENDING, true) ?: true,
                     canPause = intent?.getBooleanExtra(EXTRA_CAN_PAUSE, false) ?: false,
-                    indeterminate = intent?.getBooleanExtra(EXTRA_INDETERMINATE, false) ?: false
+                    indeterminate = intent?.getBooleanExtra(EXTRA_INDETERMINATE, false) ?: false,
+                    targetTab = intent?.getStringExtra(EXTRA_TARGET_TAB)
                 )
 
                 ensureNotificationChannel(this)
@@ -300,6 +302,9 @@ class TransferForegroundService : Service() {
     private fun buildProgressNotification(payload: TransferNotificationProgress): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (!payload.targetTab.isNullOrBlank()) {
+                putExtra(EXTRA_TARGET_TAB, payload.targetTab)
+            }
         }
         val openPending = PendingIntent.getActivity(
             this,
@@ -439,6 +444,7 @@ class TransferForegroundService : Service() {
         private const val EXTRA_IS_SENDING = "extra_is_sending"
         private const val EXTRA_CAN_PAUSE = "extra_can_pause"
         private const val EXTRA_INDETERMINATE = "extra_indeterminate"
+        const val EXTRA_TARGET_TAB = "extra_target_tab"
 
         private const val WAKELOCK_WINDOW_MS = 30L * 60L * 1000L // 30 minutes rolling window
         private const val WAKELOCK_RENEWAL_INTERVAL_MS = 15L * 60L * 1000L // Renew every 15 minutes
@@ -555,6 +561,7 @@ class TransferForegroundService : Service() {
                 putExtra(EXTRA_IS_SENDING, progress.isSending)
                 putExtra(EXTRA_CAN_PAUSE, progress.canPause)
                 putExtra(EXTRA_INDETERMINATE, progress.indeterminate)
+                putExtra(EXTRA_TARGET_TAB, progress.targetTab)
             }
 
             try {

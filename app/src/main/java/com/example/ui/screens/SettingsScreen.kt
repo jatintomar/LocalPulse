@@ -82,6 +82,9 @@ fun SettingsScreen(
     onUpdateSmallFileBatch: (Boolean) -> Unit = {},
     onUpdateDualPathMultipath: (Boolean) -> Unit = {},
     onUpdateAllowRemoteBrowse: (Boolean) -> Unit = {},
+    onUpdateThermalGuardEnabled: (Boolean) -> Unit = {},
+    onUpdateThermalPauseTempC: (Int) -> Unit = {},
+    onClearTrustedPeers: () -> Unit = {},
     onUpdateThemeMode: (ThemeMode) -> Unit,
     onClearAllPartials: () -> Unit,
     modifier: Modifier = Modifier
@@ -319,6 +322,60 @@ fun SettingsScreen(
                         onCheckedChange = onUpdateAutoRetry,
                         testTag = "settings_autoretry_switch"
                     )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+                    SettingsToggleRow(
+                        title = "Thermal Guard Auto-Pause",
+                        subtitle = "Pause large transfers automatically if battery temperature hits the safety limit, and alert once cooled",
+                        checked = settings.thermalGuardEnabled,
+                        onCheckedChange = onUpdateThermalGuardEnabled,
+                        testTag = "settings_thermal_guard_switch"
+                    )
+                    if (settings.thermalGuardEnabled) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        val tempOptions = listOf(40 to "40°C", 43 to "43°C", 46 to "46°C")
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            tempOptions.forEachIndexed { idx, (temp, label) ->
+                                SegmentedButton(
+                                    selected = settings.thermalPauseTempC == temp,
+                                    onClick = { onUpdateThermalPauseTempC(temp) },
+                                    shape = SegmentedButtonDefaults.itemShape(index = idx, count = tempOptions.size),
+                                    modifier = Modifier.testTag("settings_thermal_temp_$temp")
+                                ) {
+                                    Text(label, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp)
+                        ) {
+                            Text(
+                                text = "Trusted Devices (${settings.trustedFingerprints.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Pinned peers on the Send tab auto-accept incoming transfers even when Quick Save is off",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onClearTrustedPeers,
+                            enabled = settings.trustedFingerprints.isNotEmpty(),
+                            modifier = Modifier.testTag("settings_clear_trusted_button")
+                        ) {
+                            Text("Clear")
+                        }
+                    }
                 }
             }
 

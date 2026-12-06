@@ -64,7 +64,11 @@ data class DeviceInfoDto(
     val supportsChunkedUpload: Boolean = true,
     val supportsBatchStream: Boolean = true,
     val supportsRemoteBrowse: Boolean = true,
-    val supportsBenchmark: Boolean = true
+    val supportsBenchmark: Boolean = true,
+    val batteryPercent: Int? = null,
+    val isCharging: Boolean? = null,
+    val freeStorageBytes: Long? = null,
+    val totalStorageBytes: Long? = null
 )
 
 /**
@@ -261,7 +265,11 @@ data class DiscoveredDevice(
     val protocol: String = "http",
     val supportsResume: Boolean = true,
     val isManual: Boolean = false,
-    val lastSeenMs: Long = System.currentTimeMillis()
+    val lastSeenMs: Long = System.currentTimeMillis(),
+    val batteryPercent: Int? = null,
+    val isCharging: Boolean? = null,
+    val freeStorageBytes: Long? = null,
+    val totalStorageBytes: Long? = null
 )
 
 data class SelectedTransferItem(
@@ -390,5 +398,8 @@ data class AppSettings(
     val chunkedLargeFilesEnabled: Boolean = true,
     val smallFileBatchEnabled: Boolean = true,
     val dualPathMultipathEnabled: Boolean = true,
-    val allowRemoteBrowse: Boolean = true
+    val allowRemoteBrowse: Boolean = true,
+    val trustedFingerprints: Set<String> = emptySet(),
+    val thermalGuardEnabled: Boolean = true,
+    val thermalPauseTempC: Int = 43
 )

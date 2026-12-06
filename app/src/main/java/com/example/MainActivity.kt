@@ -21,12 +21,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -58,6 +60,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -65,9 +68,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.ActiveJobTargetTab
 import com.example.model.DiscoveredDevice
 import com.example.model.SessionStatus
+import com.example.service.TransferForegroundService
 import com.example.ui.components.ExternalDriveCopyDialog
+import com.example.ui.components.FloatingMiniTransferBar
 import com.example.ui.components.IncomingTransferDialog
 import com.example.ui.components.LinkBenchmarkDialog
 import com.example.ui.components.LocalFolderBrowserDialog
@@ -87,6 +93,9 @@ import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.TransfersScreen
 import com.example.ui.theme.LocalPulseTheme
 import com.example.viewmodel.TransferViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 
 private enum class PulseTab(
@@ -105,6 +114,7 @@ private enum class PulseTab(
 class MainActivity : ComponentActivity() {
 
     private val transferViewModel: TransferViewModel by viewModels()
+    private val _requestedNotificationTab = MutableStateFlow<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -115,7 +125,11 @@ class MainActivity : ComponentActivity() {
         setContent {
             val settings by transferViewModel.settings.collectAsStateWithLifecycle()
             LocalPulseTheme(themeMode = settings.themeMode) {
-                LocalPulseApp(viewModel = transferViewModel)
+                LocalPulseApp(
+                    viewModel = transferViewModel,
+                    requestedNotificationTab = _requestedNotificationTab.asStateFlow(),
+                    onConsumeRequestedTab = { _requestedNotificationTab.value = null }
+                )
             }
         }
     }
@@ -129,6 +143,10 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     private fun dispatchIncomingShareIntent(intent: Intent?) {
         if (intent == null) return
+        val targetTabExtra = intent.getStringExtra(TransferForegroundService.EXTRA_TARGET_TAB)
+        if (!targetTabExtra.isNullOrBlank()) {
+            _requestedNotificationTab.value = targetTabExtra
+        }
         if (intent.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED) {
             transferViewModel.connectDirectUsbAoa()
             return
@@ -189,7 +207,11 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun LocalPulseApp(viewModel: TransferViewModel) {
+private fun LocalPulseApp(
+    viewModel: TransferViewModel,
+    requestedNotificationTab: StateFlow<String?>,
+    onConsumeRequestedTab: () -> Unit
+) {
     val context = LocalContext.current
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val localIps by viewModel.localIps.collectAsStateWithLifecycle()
@@ -250,6 +272,11 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
     val externalCopyState by viewModel.externalCopyState.collectAsStateWithLifecycle()
     val storageXRayState by viewModel.storageXRayState.collectAsStateWithLifecycle()
     val usbAoaState by viewModel.usbAoaState.collectAsStateWithLifecycle()
+    val deviceHealth by viewModel.deviceHealth.collectAsStateWithLifecycle()
+    val thermalPausedBanner by viewModel.thermalPausedBanner.collectAsStateWithLifecycle()
+    val activeJobBanner by viewModel.activeJobBanner.collectAsStateWithLifecycle()
+    val sharedFromExternalCount by viewModel.sharedFromExternalCount.collectAsStateWithLifecycle()
+    val requestedNotifTab by requestedNotificationTab.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(PulseTab.RECEIVE) }
     var showManualConnectDialog by rememberSaveable { mutableStateOf(false) }
@@ -317,7 +344,8 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
         rootTurboState.isRunning,
         directAppStreamState.isRunning,
         appSsaidJobState.isRunning,
-        usbBackupTransferState.isRunning
+        usbBackupTransferState.isRunning,
+        activeJobBanner
     ) {
         val inProgressStates = setOf(
             SessionStatus.ACTIVE,
@@ -330,7 +358,8 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
             rootTurboState.isRunning ||
             directAppStreamState.isRunning ||
             appSsaidJobState.isRunning ||
-            usbBackupTransferState.isRunning
+            usbBackupTransferState.isRunning ||
+            activeJobBanner != null
     }
 
     DisposableEffect(context, isTransferInProgress) {
@@ -376,6 +405,23 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
             currentTab = PulseTab.SEND
             viewModel.consumeNavigateToSendTab()
         }
+    }
+
+    // Deep-link directly to the active transfer tab when the user taps the live Foreground Service notification
+    LaunchedEffect(requestedNotifTab) {
+        val raw = requestedNotifTab ?: return@LaunchedEffect
+        when (raw.uppercase()) {
+            ActiveJobTargetTab.RECEIVE.name -> currentTab = PulseTab.RECEIVE
+            ActiveJobTargetTab.SEND.name -> currentTab = PulseTab.SEND
+            ActiveJobTargetTab.TRANSFERS.name -> {
+                currentTab = PulseTab.TRANSFERS
+                if (activeJobBanner?.targetTab == ActiveJobTargetTab.TRANSFERS) {
+                    showExternalDriveCopyDialog = true
+                }
+            }
+            ActiveJobTargetTab.ROOT.name -> currentTab = PulseTab.ROOT
+        }
+        onConsumeRequestedTab()
     }
 
     BackHandler(enabled = currentTab != PulseTab.RECEIVE) {
@@ -425,6 +471,38 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
 
     val resumableBadgeCount = resumableSessions.size + stagedPartials.size
 
+    val visibleMiniBanner = remember(activeJobBanner, currentTab, showExternalDriveCopyDialog) {
+        val banner = activeJobBanner ?: return@remember null
+        val onTargetScreen = when (banner.targetTab) {
+            ActiveJobTargetTab.RECEIVE -> currentTab == PulseTab.RECEIVE
+            ActiveJobTargetTab.SEND -> currentTab == PulseTab.SEND
+            ActiveJobTargetTab.TRANSFERS -> currentTab == PulseTab.TRANSFERS && showExternalDriveCopyDialog
+            ActiveJobTargetTab.ROOT -> currentTab == PulseTab.ROOT
+        }
+        if (onTargetScreen) null else banner
+    }
+
+    val openMiniBannerTarget: () -> Unit = {
+        when (activeJobBanner?.targetTab) {
+            ActiveJobTargetTab.RECEIVE -> currentTab = PulseTab.RECEIVE
+            ActiveJobTargetTab.SEND -> currentTab = PulseTab.SEND
+            ActiveJobTargetTab.TRANSFERS -> {
+                currentTab = PulseTab.TRANSFERS
+                showExternalDriveCopyDialog = true
+            }
+            ActiveJobTargetTab.ROOT -> currentTab = PulseTab.ROOT
+            null -> Unit
+        }
+    }
+
+    val onMiniBarAction: () -> Unit = {
+        if (activeJobBanner?.canPause == true) {
+            viewModel.pauseActiveForegroundJob()
+        } else {
+            viewModel.cancelActiveForegroundJob()
+        }
+    }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useNavRail = maxWidth >= 600.dp
 
@@ -435,22 +513,30 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             bottomBar = {
                 if (!useNavRail) {
-                    NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                        PulseTab.entries.forEach { tab ->
-                            val selected = currentTab == tab
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = { currentTab = tab },
-                                icon = {
-                                    TabIconWithBadge(
-                                        tab = tab,
-                                        selected = selected,
-                                        badgeCount = if (tab == PulseTab.TRANSFERS) resumableBadgeCount else 0
-                                    )
-                                },
-                                label = { Text(tab.label, maxLines = 1) },
-                                modifier = Modifier.testTag(tab.testTag)
-                            )
+                    Column {
+                        FloatingMiniTransferBar(
+                            banner = visibleMiniBanner,
+                            health = deviceHealth,
+                            onTapOpen = openMiniBannerTarget,
+                            onPauseOrCancel = onMiniBarAction
+                        )
+                        NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                            PulseTab.entries.forEach { tab ->
+                                val selected = currentTab == tab
+                                NavigationBarItem(
+                                    selected = selected,
+                                    onClick = { currentTab = tab },
+                                    icon = {
+                                        TabIconWithBadge(
+                                            tab = tab,
+                                            selected = selected,
+                                            badgeCount = if (tab == PulseTab.TRANSFERS) resumableBadgeCount else 0
+                                        )
+                                    },
+                                    label = { Text(tab.label, maxLines = 1) },
+                                    modifier = Modifier.testTag(tab.testTag)
+                                )
+                            }
                         }
                     }
                 }
@@ -513,7 +599,11 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             onCancelReceive = viewModel::cancelActiveReceive,
                             onCancelReceiveFile = viewModel::cancelSingleReceiveFile,
                             onDismissReceive = viewModel::dismissReceiveSessionCard,
-                            onOpenTransfersTab = { currentTab = PulseTab.TRANSFERS }
+                            onOpenTransfersTab = { currentTab = PulseTab.TRANSFERS },
+                            deviceHealth = deviceHealth,
+                            thermalPausedBanner = thermalPausedBanner,
+                            onToggleThermalGuard = viewModel::updateThermalGuardEnabled,
+                            onDismissThermalBanner = viewModel::dismissThermalBanner
                         )
 
                         PulseTab.SEND -> SendScreen(
@@ -555,7 +645,11 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             onResumeSend = viewModel::resumeActiveSend,
                             onCancelSend = viewModel::cancelActiveSend,
                             onCancelSendFile = viewModel::cancelSingleSendFile,
-                            onDismissSend = viewModel::dismissSendSessionCard
+                            onDismissSend = viewModel::dismissSendSessionCard,
+                            trustedFingerprints = settings.trustedFingerprints,
+                            sharedFromExternalCount = sharedFromExternalCount,
+                            onDismissSharedBanner = viewModel::dismissSharedQueueBanner,
+                            onToggleTrustedPeer = viewModel::toggleTrustedPeer
                         )
 
                         PulseTab.TRANSFERS -> TransfersScreen(
@@ -692,8 +786,24 @@ private fun LocalPulseApp(viewModel: TransferViewModel) {
                             onUpdateSmallFileBatch = viewModel::updateSmallFileBatch,
                             onUpdateDualPathMultipath = viewModel::updateDualPathMultipath,
                             onUpdateAllowRemoteBrowse = viewModel::updateAllowRemoteBrowse,
+                            onUpdateThermalGuardEnabled = viewModel::updateThermalGuardEnabled,
+                            onUpdateThermalPauseTempC = viewModel::updateThermalPauseTempC,
+                            onClearTrustedPeers = viewModel::clearTrustedPeers,
                             onUpdateThemeMode = viewModel::updateThemeMode,
                             onClearAllPartials = viewModel::clearAllStagedPartials
+                        )
+                    }
+
+                    if (useNavRail) {
+                        FloatingMiniTransferBar(
+                            banner = visibleMiniBanner,
+                            health = deviceHealth,
+                            onTapOpen = openMiniBannerTarget,
+                            onPauseOrCancel = onMiniBarAction,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .widthIn(max = 520.dp)
+                                .padding(bottom = 12.dp)
                         )
                     }
                 }

@@ -2,6 +2,7 @@ package com.example.network
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import com.example.data.DeviceHealthSnapshot
 import com.example.model.AppSettings
 import com.example.model.DeviceInfoDto
 import com.example.model.DiscoveredDevice
@@ -45,7 +46,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 class LanDiscoveryManager(
     private val context: Context,
     private val scope: CoroutineScope,
-    private val settingsProvider: () -> AppSettings
+    private val settingsProvider: () -> AppSettings,
+    private val healthProvider: () -> DeviceHealthSnapshot? = { null }
 ) {
     private val _devices = MutableStateFlow<List<DiscoveredDevice>>(emptyList())
     val devices: StateFlow<List<DiscoveredDevice>> = _devices.asStateFlow()
@@ -120,7 +122,11 @@ class LanDiscoveryManager(
                                 protocol = info.protocol,
                                 supportsResume = info.resumableV1,
                                 isManual = false,
-                                lastSeenMs = System.currentTimeMillis()
+                                lastSeenMs = System.currentTimeMillis(),
+                                batteryPercent = info.batteryPercent,
+                                isCharging = info.isCharging,
+                                freeStorageBytes = info.freeStorageBytes,
+                                totalStorageBytes = info.totalStorageBytes
                             )
                         )
 
@@ -206,7 +212,11 @@ class LanDiscoveryManager(
                 protocol = info.protocol,
                 supportsResume = info.resumableV1,
                 isManual = false,
-                lastSeenMs = System.currentTimeMillis()
+                lastSeenMs = System.currentTimeMillis(),
+                batteryPercent = info.batteryPercent,
+                isCharging = info.isCharging,
+                freeStorageBytes = info.freeStorageBytes,
+                totalStorageBytes = info.totalStorageBytes
             )
         )
     }
@@ -250,7 +260,11 @@ class LanDiscoveryManager(
                         protocol = info.protocol.ifBlank { scheme },
                         supportsResume = info.resumableV1,
                         isManual = true,
-                        lastSeenMs = System.currentTimeMillis()
+                        lastSeenMs = System.currentTimeMillis(),
+                        batteryPercent = info.batteryPercent,
+                        isCharging = info.isCharging,
+                        freeStorageBytes = info.freeStorageBytes,
+                        totalStorageBytes = info.totalStorageBytes
                     )
                     upsertDevice(device)
                     device
@@ -427,7 +441,11 @@ class LanDiscoveryManager(
                             protocol = info.protocol.ifBlank { scheme },
                             supportsResume = info.resumableV1,
                             isManual = false,
-                            lastSeenMs = System.currentTimeMillis()
+                            lastSeenMs = System.currentTimeMillis(),
+                            batteryPercent = info.batteryPercent,
+                            isCharging = info.isCharging,
+                            freeStorageBytes = info.freeStorageBytes,
+                            totalStorageBytes = info.totalStorageBytes
                         )
                     )
                     true
@@ -452,6 +470,7 @@ class LanDiscoveryManager(
 
     private fun buildAnnouncementJson(announce: Boolean): String {
         val settings = settingsProvider()
+        val health = healthProvider()
         val payload = DeviceInfoDto(
             alias = settings.alias,
             version = "2.1",
@@ -462,7 +481,11 @@ class LanDiscoveryManager(
             protocol = if (settings.httpsEnabled) "https" else "http",
             download = false,
             announce = announce,
-            resumableV1 = true
+            resumableV1 = true,
+            batteryPercent = health?.batteryPercent?.takeIf { it in 0..100 },
+            isCharging = health?.isCharging,
+            freeStorageBytes = health?.freeStorageBytes?.takeIf { it > 0L },
+            totalStorageBytes = health?.totalStorageBytes?.takeIf { it > 0L }
         )
         return dtoAdapter.toJson(payload)
     }
@@ -480,7 +503,13 @@ class LanDiscoveryManager(
         }
         if (idx >= 0) {
             val existing = current[idx]
-            current[idx] = device.copy(isManual = existing.isManual || device.isManual)
+            current[idx] = device.copy(
+                isManual = existing.isManual || device.isManual,
+                batteryPercent = device.batteryPercent ?: existing.batteryPercent,
+                isCharging = device.isCharging ?: existing.isCharging,
+                freeStorageBytes = device.freeStorageBytes ?: existing.freeStorageBytes,
+                totalStorageBytes = device.totalStorageBytes ?: existing.totalStorageBytes
+            )
         } else {
             current.add(device)
         }
