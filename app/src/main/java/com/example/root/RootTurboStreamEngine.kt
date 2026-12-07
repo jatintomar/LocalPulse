@@ -151,8 +151,56 @@ data class RootTurboHandshakeDto(
     val parallelStreams: Int = 1,
     val skipExistingFiles: Boolean = true,
     val compressAppData: Boolean = true,
-    val supportsDirectBinary: Boolean = true
+    val supportsDirectBinary: Boolean = true,
+    val isDryRun: Boolean = false
 )
+
+enum class DeltaDryRunFileStatus {
+    NEW,
+    MODIFIED
+}
+
+data class DeltaDryRunFileItem(
+    val relativePath: String,
+    val sectionName: String,
+    val sizeBytes: Long,
+    val status: DeltaDryRunFileStatus
+)
+
+data class DeltaDryRunSection(
+    val sectionName: String,
+    val totalFiles: Int,
+    val skippedFiles: Int,
+    val skippedBytes: Long,
+    val toSendFiles: Int,
+    val toSendBytes: Long,
+    val newFiles: Int,
+    val modifiedFiles: Int
+)
+
+data class DeltaDryRunReport(
+    val targetIp: String,
+    val scannedAtMs: Long,
+    val durationMs: Long,
+    val totalScannedFiles: Int,
+    val totalScannedBytes: Long,
+    val skippedFilesCount: Int,
+    val skippedBytes: Long,
+    val toSendFilesCount: Int,
+    val toSendBytes: Long,
+    val newFilesCount: Int,
+    val modifiedFilesCount: Int,
+    val receiverFreeBytes: Long?,
+    val sections: List<DeltaDryRunSection>,
+    val sampleChangedFiles: List<DeltaDryRunFileItem>,
+    val optionsSnapshot: RootCloneOptions
+) {
+    val receiverFreeAfterSyncBytes: Long?
+        get() = receiverFreeBytes?.let { (it - toSendBytes) }
+
+    val hasEnoughSpace: Boolean
+        get() = receiverFreeBytes == null || receiverFreeBytes >= toSendBytes + (256L * 1024L * 1024L)
+}
 
 private data class IndexedFileEntry(
     val relativePath: String,
@@ -1135,6 +1183,389 @@ class RootTurboStreamEngine(
                 if (ack == PROTOCOL_PROBE_SPACE) inp.readLong().takeIf { it > 0L } else null
             }
         }.getOrNull()
+    }
+
+    /**
+     * Pre-Clone Delta Dry-Run & Diff Preview:
+     * Connects over a lightweight V2 control channel (0 worker sockets, `isDryRun = true`),
+     * queries the receiver's existing index for every enabled section + free disk space,
+     * and computes the exact unchanged vs new/modified diff without transferring a single file byte.
+     */
+    suspend fun runDeltaDryRunPreview(
+        targetIp: String,
+        senderAlias: String,
+        options: RootCloneOptions
+    ): Result<DeltaDryRunReport> = withContext(Dispatchers.IO) {
+        val cleanIp = targetIp.trim()
+        if (cleanIp.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Target phone IP is empty"))
+        }
+        if (!options.hasAnythingSelected) {
+            return@withContext Result.failure(IllegalArgumentException("Select at least one item to preview"))
+        }
+
+        runCatching<DeltaDryRunReport> {
+            val startedMs = System.currentTimeMillis()
+            val freeBytesDeferred = async { queryReceiverFreeSpaceBytes(cleanIp) }
+
+            val allPackages = buildList {
+                if (options.includeWhatsAppFull) add("com.whatsapp")
+                options.selectedAppPackages.forEach { pkg ->
+                    if (pkg != "com.whatsapp") add(pkg)
+                }
+            }.distinct()
+
+            val ctrlSocket = openTurboSocket(cleanIp)
+            try {
+                ctrlSocket.soTimeout = 90_000
+                val ctrlOut = DataOutputStream(BufferedOutputStream(ctrlSocket.getOutputStream(), 64 * 1024))
+                val ctrlInp = DataInputStream(BufferedInputStream(ctrlSocket.getInputStream(), 64 * 1024))
+
+                val handshake = RootTurboHandshakeDto(
+                    sessionId = "dryrun-${UUID.randomUUID()}",
+                    senderAlias = senderAlias,
+                    includeInternalStorage = options.includeInternalStorage,
+                    includeAndroidDataAndObb = options.includeAndroidDataAndObb,
+                    includeWhatsAppFull = options.includeWhatsAppFull,
+                    totalAppPackages = allPackages.size,
+                    parallelStreams = 0,
+                    skipExistingFiles = options.skipExistingFiles,
+                    compressAppData = options.compressAppData,
+                    supportsDirectBinary = true,
+                    isDryRun = true
+                )
+                val handshakeBytes = handshakeAdapter.toJson(handshake).toByteArray(Charsets.UTF_8)
+                ctrlOut.writeInt(PROTOCOL_MAGIC_V2)
+                ctrlOut.writeInt(handshakeBytes.size)
+                ctrlOut.write(handshakeBytes)
+                ctrlOut.flush()
+
+                val magicAck = ctrlInp.readInt()
+                if (magicAck != PROTOCOL_MAGIC_V2) {
+                    throw IllegalStateException("Receiver rejected Delta Dry-Run handshake")
+                }
+
+                val sections = mutableListOf<DeltaDryRunSection>()
+                val changedCandidates = ArrayList<DeltaDryRunFileItem>(512)
+                val plannedRelPaths = HashSet<String>(4096)
+
+                suspend fun diffScope(scopeId: Byte, sectionName: String) {
+                    val localEntries = scanLocalIndexForScope(scopeId)
+                    val remoteMap = if (options.skipExistingFiles) {
+                        ctrlOut.writeByte(CMD_QUERY_INDEX.toInt())
+                        ctrlOut.writeByte(scopeId.toInt())
+                        ctrlOut.flush()
+                        val remoteLen = ctrlInp.readInt().coerceAtLeast(0)
+                        val remoteCompressed = ByteArray(remoteLen)
+                        if (remoteLen > 0) ctrlInp.readFully(remoteCompressed)
+                        parseCompressedIndex(remoteCompressed)
+                    } else {
+                        emptyMap()
+                    }
+                    val remoteLowerMap = HashMap<String, Pair<Long, Long>>(remoteMap.size)
+                    for ((k, v) in remoteMap) {
+                        remoteLowerMap.putIfAbsent(k.lowercase(java.util.Locale.ROOT), v)
+                    }
+
+                    var skippedCount = 0
+                    var skippedBytes = 0L
+                    var toSendCount = 0
+                    var toSendBytes = 0L
+                    var newCount = 0
+                    var modCount = 0
+
+                    for (entry in localEntries) {
+                        val lowerKey = entry.relativePath.lowercase(java.util.Locale.ROOT)
+                        if (!plannedRelPaths.add(lowerKey)) continue
+                        val remote = if (options.skipExistingFiles) {
+                            remoteMap[entry.relativePath] ?: remoteLowerMap[lowerKey]
+                        } else {
+                            null
+                        }
+                        if (options.skipExistingFiles && isRemoteFileUnchanged(entry, remote)) {
+                            skippedCount++
+                            skippedBytes += entry.size
+                        } else {
+                            toSendCount++
+                            toSendBytes += entry.size
+                            val status = if (remote == null) DeltaDryRunFileStatus.NEW else DeltaDryRunFileStatus.MODIFIED
+                            if (status == DeltaDryRunFileStatus.NEW) newCount++ else modCount++
+                            changedCandidates.add(
+                                DeltaDryRunFileItem(
+                                    relativePath = entry.relativePath,
+                                    sectionName = sectionName,
+                                    sizeBytes = entry.size,
+                                    status = status
+                                )
+                            )
+                        }
+                    }
+
+                    sections.add(
+                        DeltaDryRunSection(
+                            sectionName = sectionName,
+                            totalFiles = skippedCount + toSendCount,
+                            skippedFiles = skippedCount,
+                            skippedBytes = skippedBytes,
+                            toSendFiles = toSendCount,
+                            toSendBytes = toSendBytes,
+                            newFiles = newCount,
+                            modifiedFiles = modCount
+                        )
+                    )
+                }
+
+                if (options.includeInternalStorage) {
+                    diffScope(SCOPE_INTERNAL_STORAGE, "Internal Storage")
+                }
+                if (options.includeAndroidDataAndObb) {
+                    diffScope(SCOPE_ANDROID_DATA, "Android/data & OBB")
+                }
+                if (options.includeWhatsAppFull) {
+                    diffScope(SCOPE_WHATSAPP_MEDIA, "WhatsApp Media")
+                }
+
+                // Diff custom selected paths
+                if (options.selectedPaths.isNotEmpty()) {
+                    val distinctPaths = options.selectedPaths
+                        .map { rootManager.toRootStoragePath(it).trimEnd('/') }
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                    val remoteMap = if (options.skipExistingFiles && distinctPaths.isNotEmpty()) {
+                        ctrlOut.writeByte(CMD_QUERY_INDEX.toInt())
+                        ctrlOut.writeByte(SCOPE_SELECTED_ENTRIES.toInt())
+                        ctrlOut.flush()
+                        val remoteLen = ctrlInp.readInt().coerceAtLeast(0)
+                        val remoteCompressed = ByteArray(remoteLen)
+                        if (remoteLen > 0) ctrlInp.readFully(remoteCompressed)
+                        parseCompressedIndex(remoteCompressed)
+                    } else {
+                        emptyMap()
+                    }
+                    val remoteLowerMap = HashMap<String, Pair<Long, Long>>(remoteMap.size)
+                    for ((k, v) in remoteMap) {
+                        remoteLowerMap.putIfAbsent(k.lowercase(java.util.Locale.ROOT), v)
+                    }
+
+                    val groupedByBase = LinkedHashMap<String, MutableList<String>>()
+                    for (raw in distinctPaths) {
+                        val (baseDir, relArg) = when {
+                            raw == SENDER_STORAGE_ROOT -> SENDER_STORAGE_ROOT to "."
+                            raw.startsWith("$SENDER_STORAGE_ROOT/") -> SENDER_STORAGE_ROOT to raw.removePrefix("$SENDER_STORAGE_ROOT/")
+                            else -> {
+                                val f = File(raw)
+                                (f.parentFile?.absolutePath ?: "/") to f.name.ifBlank { "." }
+                            }
+                        }
+                        groupedByBase.getOrPut(baseDir) { mutableListOf() }.add(relArg)
+                    }
+
+                    var skippedCount = 0
+                    var skippedBytes = 0L
+                    var toSendCount = 0
+                    var toSendBytes = 0L
+                    var newCount = 0
+                    var modCount = 0
+
+                    for ((baseDir, targets) in groupedByBase) {
+                        val quotedTargets = targets.joinToString(" ") { rootManager.shellQuote(it) }
+                        val scanCmd = """
+                            cd ${rootManager.shellQuote(baseDir)} 2>/dev/null || exit 0
+                            find $quotedTargets -type f ! -name '*.lp_part' ! -path '*/.trashed*' ! -path '*/.thumbnails*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
+                        """.trimIndent()
+                        val entries = parseRawIndexLines(rootManager.runRootCommand(scanCmd, timeoutSeconds = 300).stdout)
+                        for (entry in entries) {
+                            val lowerKey = entry.relativePath.lowercase(java.util.Locale.ROOT)
+                            if (!plannedRelPaths.add(lowerKey)) continue
+                            val remote = if (options.skipExistingFiles) {
+                                remoteMap[entry.relativePath] ?: remoteLowerMap[lowerKey]
+                            } else {
+                                null
+                            }
+                            if (options.skipExistingFiles && isRemoteFileUnchanged(entry, remote)) {
+                                skippedCount++
+                                skippedBytes += entry.size
+                            } else {
+                                toSendCount++
+                                toSendBytes += entry.size
+                                val status = if (remote == null) DeltaDryRunFileStatus.NEW else DeltaDryRunFileStatus.MODIFIED
+                                if (status == DeltaDryRunFileStatus.NEW) newCount++ else modCount++
+                                changedCandidates.add(
+                                    DeltaDryRunFileItem(
+                                        relativePath = entry.relativePath,
+                                        sectionName = "Selected Folders",
+                                        sizeBytes = entry.size,
+                                        status = status
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    sections.add(
+                        DeltaDryRunSection(
+                            sectionName = "Selected Folders",
+                            totalFiles = skippedCount + toSendCount,
+                            skippedFiles = skippedCount,
+                            skippedBytes = skippedBytes,
+                            toSendFiles = toSendCount,
+                            toSendBytes = toSendBytes,
+                            newFiles = newCount,
+                            modifiedFiles = modCount
+                        )
+                    )
+                }
+
+                // Diff selected app packages (APKs + /data/data)
+                if (allPackages.isNotEmpty()) {
+                    var appSkippedFiles = 0
+                    var appSkippedBytes = 0L
+                    var appSendFiles = 0
+                    var appSendBytes = 0L
+                    var appNewFiles = 0
+                    var appModFiles = 0
+
+                    for (pkg in allPackages) {
+                        val safePkg = sanitizePackageName(pkg)
+                        val localScript = """
+                            VC=${'$'}(dumpsys package ${rootManager.shellQuote(safePkg)} 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/')
+                            APK_B=0
+                            for ap in ${'$'}(pm path ${rootManager.shellQuote(safePkg)} 2>/dev/null | sed 's/^package://'); do
+                                [ -f "${'$'}ap" ] || continue
+                                SZ=${'$'}(stat -c '%s' "${'$'}ap" 2>/dev/null || wc -c < "${'$'}ap")
+                                APK_B=${'$'}((APK_B + ${'$'}{SZ:-0}))
+                            done
+                            echo "META|${'$'}{VC:-0}|${'$'}{APK_B:-0}"
+                            if [ -d "/data/data/$safePkg" ]; then
+                                cd "/data/data/$safePkg" && find . -type f ! -path './cache/*' ! -path './code_cache/*' ! -path './lib/*' ! -path './no_backup/*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
+                            fi
+                        """.trimIndent()
+                        val localRes = rootManager.runRootCommand(localScript, timeoutSeconds = 45)
+                        var localVc = 0L
+                        var localApkB = 0L
+                        val dataSb = StringBuilder()
+                        localRes.stdout.lineSequence().forEach { line ->
+                            if (line.startsWith("META|")) {
+                                val p = line.split('|')
+                                localVc = p.getOrNull(1)?.trim()?.toLongOrNull() ?: 0L
+                                localApkB = p.getOrNull(2)?.trim()?.toLongOrNull() ?: 0L
+                            } else if (line.contains('|')) {
+                                dataSb.append(line).append('\n')
+                            }
+                        }
+                        val localDataEntries = parseRawIndexLines(dataSb.toString())
+
+                        var remoteInstalled = false
+                        var remoteVc = 0L
+                        var remoteDataMap: Map<String, Pair<Long, Long>> = emptyMap()
+                        if (options.skipExistingFiles) {
+                            val pkgBytes = safePkg.toByteArray(Charsets.UTF_8)
+                            ctrlOut.writeByte(CMD_QUERY_APP_STATE.toInt())
+                            ctrlOut.writeInt(pkgBytes.size)
+                            ctrlOut.write(pkgBytes)
+                            ctrlOut.flush()
+                            remoteInstalled = ctrlInp.readBoolean()
+                            remoteVc = ctrlInp.readLong()
+                            val rLen = ctrlInp.readInt().coerceAtLeast(0)
+                            val rComp = ByteArray(rLen)
+                            if (rLen > 0) ctrlInp.readFully(rComp)
+                            remoteDataMap = parseCompressedIndex(rComp)
+                        }
+
+                        if (localApkB > 0L) {
+                            if (options.skipExistingFiles && remoteInstalled && remoteVc == localVc && localVc > 0L) {
+                                appSkippedFiles++
+                                appSkippedBytes += localApkB
+                            } else {
+                                appSendFiles++
+                                appSendBytes += localApkB
+                                val status = if (remoteInstalled) DeltaDryRunFileStatus.MODIFIED else DeltaDryRunFileStatus.NEW
+                                if (status == DeltaDryRunFileStatus.NEW) appNewFiles++ else appModFiles++
+                                changedCandidates.add(
+                                    DeltaDryRunFileItem(
+                                        relativePath = "$safePkg (APK bundle)",
+                                        sectionName = "Apps & Data",
+                                        sizeBytes = localApkB,
+                                        status = status
+                                    )
+                                )
+                            }
+                        }
+
+                        val remoteLower = HashMap<String, Pair<Long, Long>>(remoteDataMap.size)
+                        for ((k, v) in remoteDataMap) remoteLower.putIfAbsent(k.lowercase(java.util.Locale.ROOT), v)
+
+                        for (entry in localDataEntries) {
+                            val remote = if (options.skipExistingFiles) {
+                                remoteDataMap[entry.relativePath] ?: remoteLower[entry.relativePath.lowercase(java.util.Locale.ROOT)]
+                            } else {
+                                null
+                            }
+                            if (options.skipExistingFiles && isRemoteFileUnchanged(entry, remote)) {
+                                appSkippedFiles++
+                                appSkippedBytes += entry.size
+                            } else {
+                                appSendFiles++
+                                appSendBytes += entry.size
+                                val status = if (remote == null) DeltaDryRunFileStatus.NEW else DeltaDryRunFileStatus.MODIFIED
+                                if (status == DeltaDryRunFileStatus.NEW) appNewFiles++ else appModFiles++
+                                changedCandidates.add(
+                                    DeltaDryRunFileItem(
+                                        relativePath = "$safePkg/${entry.relativePath}",
+                                        sectionName = "Apps & Data",
+                                        sizeBytes = entry.size,
+                                        status = status
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    sections.add(
+                        DeltaDryRunSection(
+                            sectionName = "Apps & Data (${allPackages.size})",
+                            totalFiles = appSkippedFiles + appSendFiles,
+                            skippedFiles = appSkippedFiles,
+                            skippedBytes = appSkippedBytes,
+                            toSendFiles = appSendFiles,
+                            toSendBytes = appSendBytes,
+                            newFiles = appNewFiles,
+                            modifiedFiles = appModFiles
+                        )
+                    )
+                }
+
+                val skippedFilesTotal = sections.sumOf { it.skippedFiles }
+                val skippedBytesTotal = sections.sumOf { it.skippedBytes }
+                val toSendFilesTotal = sections.sumOf { it.toSendFiles }
+                val toSendBytesTotal = sections.sumOf { it.toSendBytes }
+                val newFilesTotal = sections.sumOf { it.newFiles }
+                val modifiedFilesTotal = sections.sumOf { it.modifiedFiles }
+                val topChanged = changedCandidates
+                    .sortedByDescending { it.sizeBytes }
+                    .take(150)
+
+                DeltaDryRunReport(
+                    targetIp = cleanIp,
+                    scannedAtMs = System.currentTimeMillis(),
+                    durationMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L),
+                    totalScannedFiles = skippedFilesTotal + toSendFilesTotal,
+                    totalScannedBytes = skippedBytesTotal + toSendBytesTotal,
+                    skippedFilesCount = skippedFilesTotal,
+                    skippedBytes = skippedBytesTotal,
+                    toSendFilesCount = toSendFilesTotal,
+                    toSendBytes = toSendBytesTotal,
+                    newFilesCount = newFilesTotal,
+                    modifiedFilesCount = modifiedFilesTotal,
+                    receiverFreeBytes = freeBytesDeferred.await(),
+                    sections = sections,
+                    sampleChangedFiles = topChanged,
+                    optionsSnapshot = options
+                )
+            } finally {
+                runCatching { ctrlSocket.close() }
+            }
+        }
     }
 
     private suspend fun estimateSelectedPackagesBytes(packages: List<String>): Long {
@@ -2331,38 +2762,45 @@ class RootTurboStreamEngine(
             ?: throw IllegalStateException("Malformed Root Turbo V2 handshake")
 
         val sessionId = handshake.sessionId.ifBlank { UUID.randomUUID().toString() }
+        val isDryRun = handshake.isDryRun
         val ctx = ReceiveCloneContext(
             sessionId = sessionId,
             handshake = handshake,
             startedAtMs = System.currentTimeMillis()
         )
-        receiveSessions[sessionId] = ctx
+        if (!isDryRun) {
+            receiveSessions[sessionId] = ctx
+        }
 
-        val locks = acquireHardwareLocks()
-        val boostSession = runCatching { rootManager.boostTransferProcessPriority() }.getOrNull()
+        val locks = if (!isDryRun) acquireHardwareLocks() else (null to null)
+        val boostSession = if (!isDryRun) runCatching { rootManager.boostTransferProcessPriority() }.getOrNull() else null
 
         val remoteIp = client.inetAddress?.hostAddress ?: "Peer"
-        _state.value = _state.value.copy(
-            isRunning = true,
-            isSending = false,
-            phase = RootClonePhase.STREAMING_STORAGE,
-            peerAddress = "${handshake.senderAlias} ($remoteIp)",
-            startedAtMs = ctx.startedAtMs,
-            bytesTransferred = 0L,
-            bytesPerSecond = 0L,
-            completedAppsCount = 0,
-            totalAppsCount = handshake.totalAppPackages,
-            activeStreamsCount = handshake.parallelStreams.coerceIn(1, 6),
-            compressionSavedBytes = 0L,
-            boostActive = boostSession?.applied == true,
-            errorMessage = null,
-            currentSectionLabel = "Receiving Root Turbo V2 (${handshake.parallelStreams} streams) from ${handshake.senderAlias}..."
-        )
-        appendLog("Accepted V2 stream (${handshake.parallelStreams}x) from ${handshake.senderAlias} ($remoteIp)")
+        if (!isDryRun) {
+            _state.value = _state.value.copy(
+                isRunning = true,
+                isSending = false,
+                phase = RootClonePhase.STREAMING_STORAGE,
+                peerAddress = "${handshake.senderAlias} ($remoteIp)",
+                startedAtMs = ctx.startedAtMs,
+                bytesTransferred = 0L,
+                bytesPerSecond = 0L,
+                completedAppsCount = 0,
+                totalAppsCount = handshake.totalAppPackages,
+                activeStreamsCount = handshake.parallelStreams.coerceIn(1, 6),
+                compressionSavedBytes = 0L,
+                boostActive = boostSession?.applied == true,
+                errorMessage = null,
+                currentSectionLabel = "Receiving Root Turbo V2 (${handshake.parallelStreams} streams) from ${handshake.senderAlias}..."
+            )
+            appendLog("Accepted V2 stream (${handshake.parallelStreams}x) from ${handshake.senderAlias} ($remoteIp)")
 
-        // Ensure receiver-side symmetric Dual-Path routing + rp_filter=0 so simultaneous USB + Wi-Fi ACKs never collide
-        if (handshake.parallelStreams >= 2) {
-            runCatching { rootManager.applyReceiverDualPathSymmetry() }
+            // Ensure receiver-side symmetric Dual-Path routing + rp_filter=0 so simultaneous USB + Wi-Fi ACKs never collide
+            if (handshake.parallelStreams >= 2) {
+                runCatching { rootManager.applyReceiverDualPathSymmetry() }
+            }
+        } else {
+            appendLog("Delta Dry-Run index requested by ${handshake.senderAlias} ($remoteIp)")
         }
 
         // Send ready ACK
@@ -2379,13 +2817,17 @@ class RootTurboStreamEngine(
                 when (cmd) {
                     CMD_QUERY_INDEX -> {
                         val scopeId = inp.readByte()
-                        reportReceiveProgress(ctx, 0L, RootClonePhase.INDEXING, "Scanning LocalPulse index for incremental resume...", true)
+                        if (!isDryRun) {
+                            reportReceiveProgress(ctx, 0L, RootClonePhase.INDEXING, "Scanning LocalPulse index for incremental resume...", true)
+                        }
                         val rawStdout = rootManager.runRootCommand(
                             buildIndexShellCommand(scopeId, rootBaseDir = RECEIVER_CLONE_ROOT),
                             timeoutSeconds = 600
                         ).stdout
                         val indexedCount = rawStdout.lineSequence().count { it.isNotBlank() }
-                        appendLog("Delta Sync index (scope $scopeId): found $indexedCount existing file(s) in LocalPulse/")
+                        if (!isDryRun) {
+                            appendLog("Delta Sync index (scope $scopeId): found $indexedCount existing file(s) in LocalPulse/")
+                        }
                         val compressed = compressIndexBytes(rawStdout)
                         out.writeInt(compressed.size)
                         if (compressed.isNotEmpty()) out.write(compressed)
@@ -2396,7 +2838,9 @@ class RootTurboStreamEngine(
                         val pkgBytes = ByteArray(pkgLen)
                         inp.readFully(pkgBytes)
                         val safePkg = sanitizePackageName(String(pkgBytes, Charsets.UTF_8))
-                        reportReceiveProgress(ctx, 0L, RootClonePhase.INDEXING, "Scanning /data/data/$safePkg for Delta Sync...", true)
+                        if (!isDryRun) {
+                            reportReceiveProgress(ctx, 0L, RootClonePhase.INDEXING, "Scanning /data/data/$safePkg for Delta Sync...", true)
+                        }
                         val probeScript = """
                             if pm path ${rootManager.shellQuote(safePkg)} >/dev/null 2>&1; then
                                 VC=${'$'}(dumpsys package ${rootManager.shellQuote(safePkg)} 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/')

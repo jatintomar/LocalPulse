@@ -48,6 +48,8 @@ data class TransferNotificationProgress(
     val totalFiles: Int = 0,
     val isSending: Boolean = true,
     val canPause: Boolean = false,
+    val canResume: Boolean = false,
+    val activeLinkLabel: String? = null,
     val indeterminate: Boolean = false,
     val targetTab: String? = null
 ) {
@@ -109,7 +111,11 @@ class TransferForegroundService : Service() {
 
             ACTION_PAUSE_TRANSFER -> {
                 onPauseRequested?.invoke()
-                shutdownService()
+                return START_NOT_STICKY
+            }
+
+            ACTION_RESUME_TRANSFER -> {
+                onResumeRequested?.invoke()
                 return START_NOT_STICKY
             }
 
@@ -132,6 +138,8 @@ class TransferForegroundService : Service() {
                     totalFiles = intent?.getIntExtra(EXTRA_TOTAL_FILES, 0) ?: 0,
                     isSending = intent?.getBooleanExtra(EXTRA_IS_SENDING, true) ?: true,
                     canPause = intent?.getBooleanExtra(EXTRA_CAN_PAUSE, false) ?: false,
+                    canResume = intent?.getBooleanExtra(EXTRA_CAN_RESUME, false) ?: false,
+                    activeLinkLabel = intent?.getStringExtra(EXTRA_ACTIVE_LINK),
                     indeterminate = intent?.getBooleanExtra(EXTRA_INDETERMINATE, false) ?: false,
                     targetTab = intent?.getStringExtra(EXTRA_TARGET_TAB)
                 )
@@ -337,26 +345,50 @@ class TransferForegroundService : Service() {
         }
 
         val remainingBytes = (payload.totalBytes - payload.transferredBytes).coerceAtLeast(0L)
-        val speedAndEta = if (payload.bytesPerSecond > 0L) {
-            "${NetworkUtils.formatSpeed(payload.bytesPerSecond)} • ETA ${NetworkUtils.formatEta(remainingBytes, payload.bytesPerSecond)}"
-        } else {
-            null
-        }
+        val linkTag = payload.activeLinkLabel?.takeIf { it.isNotBlank() }
+        val speedAndEta = buildString {
+            if (payload.bytesPerSecond > 0L) {
+                append(NetworkUtils.formatSpeed(payload.bytesPerSecond))
+                if (remainingBytes > 0L) {
+                    append(" • ETA ").append(NetworkUtils.formatEta(remainingBytes, payload.bytesPerSecond))
+                }
+            }
+            if (linkTag != null) {
+                if (isNotEmpty()) append(" • ")
+                append(linkTag)
+            }
+        }.ifBlank { null }
 
-        val compactText = payload.statusDetail ?: buildString {
-            append(byteLine)
-            if (payload.totalFiles > 1) {
-                append(" • ").append(payload.completedFiles).append('/').append(payload.totalFiles).append(" files")
+        val compactText = buildString {
+            if (payload.bytesPerSecond > 0L) {
+                append(NetworkUtils.formatSpeed(payload.bytesPerSecond))
+                if (remainingBytes > 0L) {
+                    append(" • ").append(NetworkUtils.formatBytes(remainingBytes)).append(" left")
+                    append(" • ETA ").append(NetworkUtils.formatEta(remainingBytes, payload.bytesPerSecond))
+                } else {
+                    append(" • ").append(byteLine)
+                }
+            } else {
+                append(payload.statusDetail ?: byteLine)
+                if (payload.totalFiles > 1) {
+                    append(" • ").append(payload.completedFiles).append('/').append(payload.totalFiles)
+                }
             }
         }
 
         val expandedText = buildString {
+            if (linkTag != null) {
+                append("Link: ").append(linkTag).append('\n')
+            }
             if (!payload.currentFileName.isNullOrBlank()) {
                 append(payload.currentFileName).append('\n')
             }
             append(byteLine)
+            if (remainingBytes > 0L && payload.totalBytes > 0L) {
+                append(" (").append(NetworkUtils.formatBytes(remainingBytes)).append(" remaining)")
+            }
             if (payload.totalFiles > 0) {
-                append(" (").append(payload.completedFiles).append('/').append(payload.totalFiles).append(" files)")
+                append(" • ").append(payload.completedFiles).append('/').append(payload.totalFiles).append(" files")
             }
             if (speedAndEta != null) {
                 append('\n').append(speedAndEta)
@@ -397,7 +429,22 @@ class TransferForegroundService : Service() {
             builder.setProgress(PROGRESS_MAX_SCALE, payload.progressPromille, false)
         }
 
-        if (payload.canPause) {
+        if (payload.canResume) {
+            val resumeIntent = Intent(this, TransferForegroundService::class.java).apply {
+                action = ACTION_RESUME_TRANSFER
+            }
+            val resumePending = PendingIntent.getService(
+                this,
+                3,
+                resumeIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(
+                android.R.drawable.ic_media_play,
+                getString(R.string.notification_action_resume),
+                resumePending
+            )
+        } else if (payload.canPause) {
             val pauseIntent = Intent(this, TransferForegroundService::class.java).apply {
                 action = ACTION_PAUSE_TRANSFER
             }
@@ -431,6 +478,7 @@ class TransferForegroundService : Service() {
         private const val ACTION_START_OR_UPDATE = "com.example.action.TRANSFER_UPDATE"
         private const val ACTION_STOP = "com.example.action.TRANSFER_STOP"
         private const val ACTION_PAUSE_TRANSFER = "com.example.action.TRANSFER_PAUSE"
+        private const val ACTION_RESUME_TRANSFER = "com.example.action.TRANSFER_RESUME"
         private const val ACTION_CANCEL_TRANSFER = "com.example.action.TRANSFER_CANCEL"
 
         private const val EXTRA_TITLE = "extra_title"
@@ -443,6 +491,8 @@ class TransferForegroundService : Service() {
         private const val EXTRA_TOTAL_FILES = "extra_total_files"
         private const val EXTRA_IS_SENDING = "extra_is_sending"
         private const val EXTRA_CAN_PAUSE = "extra_can_pause"
+        private const val EXTRA_CAN_RESUME = "extra_can_resume"
+        private const val EXTRA_ACTIVE_LINK = "extra_active_link"
         private const val EXTRA_INDETERMINATE = "extra_indeterminate"
         const val EXTRA_TARGET_TAB = "extra_target_tab"
 
@@ -469,7 +519,13 @@ class TransferForegroundService : Service() {
         private var lastCanPause: Boolean = false
 
         @Volatile
+        private var lastCanResume: Boolean = false
+
+        @Volatile
         var onPauseRequested: (() -> Unit)? = null
+
+        @Volatile
+        var onResumeRequested: (() -> Unit)? = null
 
         @Volatile
         var onCancelRequested: (() -> Unit)? = null
@@ -524,7 +580,9 @@ class TransferForegroundService : Service() {
             val now = SystemClock.elapsedRealtime()
             val instance = activeInstance
             val promille = progress.progressPromille
-            val stateChanged = progress.title != lastTitle || progress.canPause != lastCanPause
+            val stateChanged = progress.title != lastTitle ||
+                progress.canPause != lastCanPause ||
+                progress.canResume != lastCanResume
             val meaningfulDelta = kotlin.math.abs(promille - lastPromille) >= 5
 
             if (instance != null && _serviceState.value.isRunning) {
@@ -538,6 +596,7 @@ class TransferForegroundService : Service() {
                 lastTitle = progress.title
                 lastPromille = promille
                 lastCanPause = progress.canPause
+                lastCanResume = progress.canResume
                 instance.updateProgressInPlace(progress)
                 return
             }
@@ -547,6 +606,7 @@ class TransferForegroundService : Service() {
             lastTitle = progress.title
             lastPromille = promille
             lastCanPause = progress.canPause
+            lastCanResume = progress.canResume
 
             val intent = Intent(context, TransferForegroundService::class.java).apply {
                 action = ACTION_START_OR_UPDATE
@@ -560,6 +620,8 @@ class TransferForegroundService : Service() {
                 putExtra(EXTRA_TOTAL_FILES, progress.totalFiles)
                 putExtra(EXTRA_IS_SENDING, progress.isSending)
                 putExtra(EXTRA_CAN_PAUSE, progress.canPause)
+                putExtra(EXTRA_CAN_RESUME, progress.canResume)
+                putExtra(EXTRA_ACTIVE_LINK, progress.activeLinkLabel)
                 putExtra(EXTRA_INDETERMINATE, progress.indeterminate)
                 putExtra(EXTRA_TARGET_TAB, progress.targetTab)
             }

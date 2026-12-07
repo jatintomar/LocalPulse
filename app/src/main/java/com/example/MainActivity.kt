@@ -37,6 +37,7 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SwapVert
@@ -49,6 +50,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -74,6 +76,7 @@ import com.example.model.ActiveTransferSession
 import com.example.model.DiscoveredDevice
 import com.example.model.SessionStatus
 import com.example.service.TransferForegroundService
+import com.example.ui.components.AmoledTransferSaverOverlay
 import com.example.ui.components.DiagnosticLogDialog
 import com.example.ui.components.ExternalDriveCopyDialog
 import com.example.ui.components.FloatingMiniTransferBar
@@ -241,6 +244,11 @@ private fun LocalPulseApp(
     val usbCablePlugged by viewModel.usbCablePlugged.collectAsStateWithLifecycle()
     val cloneSizeBreakdown by viewModel.cloneSizeBreakdown.collectAsStateWithLifecycle()
     val isCalculatingCloneSize by viewModel.isCalculatingCloneSize.collectAsStateWithLifecycle()
+    val deltaDryRunReport by viewModel.deltaDryRunReport.collectAsStateWithLifecycle()
+    val isRunningDeltaDryRun by viewModel.isRunningDeltaDryRun.collectAsStateWithLifecycle()
+    val deltaDryRunError by viewModel.deltaDryRunError.collectAsStateWithLifecycle()
+    val appRestoreHealthItems by viewModel.appRestoreHealthItems.collectAsStateWithLifecycle()
+    val isRunningAppHealthCheck by viewModel.isRunningAppHealthCheck.collectAsStateWithLifecycle()
     val localPulseRestoreStatus by viewModel.localPulseRestoreStatus.collectAsStateWithLifecycle()
     val isRestoringLocalPulse by viewModel.isRestoringLocalPulse.collectAsStateWithLifecycle()
     val cloneVerificationReport by viewModel.cloneVerificationReport.collectAsStateWithLifecycle()
@@ -300,6 +308,7 @@ private fun LocalPulseApp(
     var showFolderBrowserDialog by rememberSaveable { mutableStateOf(false) }
     var showDiagnosticLogDialog by rememberSaveable { mutableStateOf(false) }
     var showHistoryReceiptDialog by rememberSaveable { mutableStateOf(false) }
+    var showAmoledSaver by rememberSaveable { mutableStateOf(false) }
     var receiptSessionTarget by remember { mutableStateOf<ActiveTransferSession?>(null) }
     var benchmarkTargetDevice by remember { mutableStateOf<DiscoveredDevice?>(null) }
     var remoteBrowseTargetDevice by remember { mutableStateOf<DiscoveredDevice?>(null) }
@@ -529,7 +538,8 @@ private fun LocalPulseApp(
                             banner = visibleMiniBanner,
                             health = deviceHealth,
                             onTapOpen = openMiniBannerTarget,
-                            onPauseOrCancel = onMiniBarAction
+                            onPauseOrCancel = onMiniBarAction,
+                            onEnterAmoledSaver = { showAmoledSaver = true }
                         )
                         NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                             PulseTab.entries.forEach { tab ->
@@ -716,6 +726,11 @@ private fun LocalPulseApp(
                             pendingCheckpoint = pendingRootCheckpoint,
                             cloneSizeBreakdown = cloneSizeBreakdown,
                             isCalculatingCloneSize = isCalculatingCloneSize,
+                            deltaDryRunReport = deltaDryRunReport,
+                            isRunningDeltaDryRun = isRunningDeltaDryRun,
+                            deltaDryRunError = deltaDryRunError,
+                            appRestoreHealthItems = appRestoreHealthItems,
+                            isRunningAppHealthCheck = isRunningAppHealthCheck,
                             localPulseRestoreStatus = localPulseRestoreStatus,
                             isRestoringLocalPulse = isRestoringLocalPulse,
                             cloneVerificationReport = cloneVerificationReport,
@@ -726,6 +741,20 @@ private fun LocalPulseApp(
                             onScanStorageCleanup = viewModel::scanStorageCleanupBeforeClone,
                             onDeleteCleanupItems = viewModel::deleteSelectedCleanupItems,
                             onEstimateCloneSize = viewModel::estimatePreCloneSizeAndSpace,
+                            onRunDeltaDryRun = viewModel::runDeltaDryRunPreview,
+                            onClearDeltaDryRun = viewModel::clearDeltaDryRunReport,
+                            onRunAppHealthCheck = viewModel::runPostRestoreAppHealthCheck,
+                            onOpenHardwareProfiler = {
+                                val firstPeer = discoveredDevices.firstOrNull { dev ->
+                                    rootAutoConnectState.primaryIp.isNotBlank() && dev.ip == rootAutoConnectState.primaryIp
+                                } ?: discoveredDevices.firstOrNull()
+                                if (firstPeer != null) {
+                                    benchmarkTargetDevice = firstPeer
+                                    viewModel.runLinkBenchmark(firstPeer)
+                                } else {
+                                    viewModel.showMessage("No peer online yet — open LocalPulse on both phones first")
+                                }
+                            },
                             onRestoreFromLocalPulse = viewModel::restoreFromLocalPulseFolder,
                             onRefreshLocalPulseRestoreStatus = viewModel::refreshLocalPulseRestoreStatus,
                             onVerifyCloneIntegrity = viewModel::verifyCloneIntegrityReport,
@@ -833,14 +862,43 @@ private fun LocalPulseApp(
                             health = deviceHealth,
                             onTapOpen = openMiniBannerTarget,
                             onPauseOrCancel = onMiniBarAction,
+                            onEnterAmoledSaver = { showAmoledSaver = true },
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .widthIn(max = 520.dp)
                                 .padding(bottom = 12.dp)
                         )
                     }
+
+                    // Quick AMOLED Black Screen Saver FAB whenever any transfer/backup is running
+                    if (activeJobBanner != null && !showAmoledSaver) {
+                        SmallFloatingActionButton(
+                            onClick = { showAmoledSaver = true },
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            contentColor = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 16.dp, bottom = if (visibleMiniBanner != null) 88.dp else 16.dp)
+                                .testTag("enter_amoled_saver_fab")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DarkMode,
+                                contentDescription = "AMOLED Black Screen Transfer Mode"
+                            )
+                        }
+                    }
                 }
             }
+        }
+
+        if (showAmoledSaver) {
+            AmoledTransferSaverOverlay(
+                banner = activeJobBanner,
+                health = deviceHealth,
+                onPauseOrCancel = onMiniBarAction,
+                onResume = { viewModel.resumeActiveForegroundJob() },
+                onExitSaver = { showAmoledSaver = false }
+            )
         }
     }
 

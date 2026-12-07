@@ -8,5 +8,6 @@
     <string name="notification_channel_transfer_desc">Shows live progress and keeps LAN file transfers running while screen is off</string>
     <string name="notification_transfer_title">LocalPulse Transfer Active</string>
     <string name="notification_action_pause">Pause</string>
+    <string name="notification_action_resume">Resume</string>
     <string name="notification_action_cancel">Cancel</string>
 </resources>

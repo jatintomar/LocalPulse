@@ -18,12 +18,15 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okio.BufferedSink
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.random.Random
 
 data class LinkBenchmarkProgress(
     val isRunning: Boolean = false,
@@ -55,7 +58,11 @@ data class LinkBenchmarkResult(
     val secondaryLinkLabel: String? = null,
     val secondaryUploadBytesPerSec: Long = 0L,
     val dualPathUploadBytesPerSec: Long = 0L,
-    val dualPathGainPercent: Int = 0
+    val dualPathGainPercent: Int = 0,
+    val diskReadBytesPerSec: Long = 0L,
+    val diskRandom4kIops: Int = 0,
+    val usbNegotiatedSpeedLabel: String? = null,
+    val bottleneckStage: String = "HEALTHY"
 )
 
 /**
@@ -151,26 +158,29 @@ class LinkBenchmarkEngine(private val context: Context) {
                 )
             }
 
-            // Stage 3: Local Storage Sequential Write Ceiling (~1 second, 48 MB + fsync)
+            // Stage 3: Local UFS Storage Profile (48 MB Write + fsync, 48 MB Read, 512× 4K Random IOPS)
             val diskStartFrac = downStartFrac + downSpan
             val diskSpan = if (hasDualPath) 0.14f else 0.18f
             onProgress(
                 LinkBenchmarkProgress(
                     isRunning = true,
-                    stageTitle = "Measuring local storage write speed...",
+                    stageTitle = "Profiling UFS storage (Write, Read & 4K IOPS)...",
                     fraction = diskStartFrac
                 )
             )
-            val diskWriteBps = runLocalStorageWriteTest { frac, liveBps ->
+            val storageProfile = runLocalStorageProfileTest { frac, stageLabel, liveBps ->
                 onProgress(
                     LinkBenchmarkProgress(
                         isRunning = true,
-                        stageTitle = "Measuring local storage write speed...",
+                        stageTitle = stageLabel,
                         fraction = diskStartFrac + frac * diskSpan,
                         liveBytesPerSecond = liveBps
                     )
                 )
             }
+            val diskWriteBps = storageProfile.writeBytesPerSec
+            val diskReadBps = storageProfile.readBytesPerSec
+            val disk4kIops = storageProfile.random4kIops
 
             // Stage 4: Optional Dual-Path Multipath Benchmark (Primary + Secondary concurrent)
             var secondaryLinkLabel: String? = null
@@ -231,16 +241,20 @@ class LinkBenchmarkEngine(private val context: Context) {
             }
 
             val linkInfo = inspectLinkInfo(target.ip)
+            val usbHwSpeed = probeUsbHardwareSpeedLabel()
             val tlsActive = scheme == "https"
             val diagnosis = diagnoseBottleneck(
                 uploadBps = uploadBps,
                 downloadBps = downloadBps,
+                diskReadBps = diskReadBps,
                 diskWriteBps = diskWriteBps,
+                disk4kIops = disk4kIops,
                 avgRttMs = latency.avgMs,
                 jitterMs = latency.jitterMs,
                 dualPathUploadBps = dualPathUploadBps,
                 dualPathGainPercent = dualPathGainPercent,
                 isUsbLink = linkInfo.isUsb,
+                usbHwSpeedLabel = usbHwSpeed,
                 isWifiDirect = linkInfo.isWifiDirect,
                 wifiFreqMhz = linkInfo.wifiFreqMhz,
                 wifiLinkMbps = linkInfo.wifiLinkMbps,
@@ -251,14 +265,16 @@ class LinkBenchmarkEngine(private val context: Context) {
                 "BENCHMARK",
                 String.format(
                     Locale.US,
-                    "Peer %s (%s): RTT avg %.1f ms (jitter %.1f ms), UL %s, DL %s, Disk %s%s",
+                    "Peer %s (%s): RTT %.1f ms, UL %s, DL %s, UFS R/W %s / %s (%d 4K IOPS)%s%s",
                     target.alias,
                     target.ip,
                     latency.avgMs,
-                    latency.jitterMs,
                     NetworkUtils.formatSpeed(uploadBps),
                     NetworkUtils.formatSpeed(downloadBps),
+                    NetworkUtils.formatSpeed(diskReadBps),
                     NetworkUtils.formatSpeed(diskWriteBps),
+                    disk4kIops,
+                    usbHwSpeed?.let { ", USB=$it" }.orEmpty(),
                     if (dualPathUploadBps > 0L) ", Dual-Path ${NetworkUtils.formatSpeed(dualPathUploadBps)} (${if (dualPathGainPercent >= 0) "+" else ""}$dualPathGainPercent%)" else ""
                 )
             )
@@ -286,7 +302,11 @@ class LinkBenchmarkEngine(private val context: Context) {
                 secondaryLinkLabel = secondaryLinkLabel,
                 secondaryUploadBytesPerSec = secondaryUploadBps,
                 dualPathUploadBytesPerSec = dualPathUploadBps,
-                dualPathGainPercent = dualPathGainPercent
+                dualPathGainPercent = dualPathGainPercent,
+                diskReadBytesPerSec = diskReadBps,
+                diskRandom4kIops = disk4kIops,
+                usbNegotiatedSpeedLabel = usbHwSpeed,
+                bottleneckStage = diagnosis.stageKey
             )
         }
     }
@@ -469,28 +489,132 @@ class LinkBenchmarkEngine(private val context: Context) {
         (totalRead.get() * 1000L) / elapsed
     }
 
-    private fun runLocalStorageWriteTest(onUpdate: (Float, Long) -> Unit): Long {
+    private data class StorageProfileMetrics(
+        val writeBytesPerSec: Long,
+        val readBytesPerSec: Long,
+        val random4kIops: Int
+    )
+
+    private fun runLocalStorageProfileTest(
+        onUpdate: (Float, String, Long) -> Unit
+    ): StorageProfileMetrics {
         val tempFile = File(context.cacheDir, "localpulse_bench_${System.currentTimeMillis()}.tmp")
-        val targetBytes = 48L * 1024L * 1024L // 48 MB sequential write
-        val startMs = System.currentTimeMillis()
-        var written = 0L
+        val targetBytes = 48L * 1024L * 1024L // 48 MB sequential write & read
+        var writeBps = 0L
+        var readBps = 0L
+        var iops = 0
+
         try {
+            // 1) Sequential Write + fsync (0.0 -> 0.55)
+            val writeStartMs = System.currentTimeMillis()
+            var written = 0L
             FileOutputStream(tempFile).use { fos ->
                 while (written < targetBytes) {
                     val toWrite = minOf(patternChunk.size.toLong(), targetBytes - written).toInt()
                     fos.write(patternChunk, 0, toWrite)
                     written += toWrite
-                    val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-                    onUpdate((written.toFloat() / targetBytes.toFloat()).coerceIn(0f, 1f), (written * 1000L) / elapsed)
+                    val elapsed = (System.currentTimeMillis() - writeStartMs).coerceAtLeast(1L)
+                    val bps = (written * 1000L) / elapsed
+                    onUpdate(
+                        ((written.toFloat() / targetBytes.toFloat()) * 0.55f).coerceIn(0f, 0.55f),
+                        "Profiling UFS sequential write + fsync...",
+                        bps
+                    )
                 }
                 fos.flush()
                 runCatching { fos.fd.sync() }
             }
+            val writeElapsed = (System.currentTimeMillis() - writeStartMs).coerceAtLeast(1L)
+            writeBps = (written * 1000L) / writeElapsed
+
+            // 2) Sequential Read back (0.55 -> 0.85)
+            val readStartMs = System.currentTimeMillis()
+            var readTotal = 0L
+            val readBuf = ByteArray(TlsCertManager.STREAM_BUFFER_BYTES)
+            FileInputStream(tempFile).use { fis ->
+                while (true) {
+                    val n = fis.read(readBuf)
+                    if (n <= 0) break
+                    readTotal += n
+                    val elapsed = (System.currentTimeMillis() - readStartMs).coerceAtLeast(1L)
+                    val bps = (readTotal * 1000L) / elapsed
+                    onUpdate(
+                        (0.55f + (readTotal.toFloat() / targetBytes.toFloat()) * 0.30f).coerceIn(0.55f, 0.85f),
+                        "Profiling UFS sequential read...",
+                        bps
+                    )
+                }
+            }
+            val readElapsed = (System.currentTimeMillis() - readStartMs).coerceAtLeast(1L)
+            readBps = (readTotal * 1000L) / readElapsed
+
+            // 3) Random 4 KB Read IOPS (512 random seeks across the 48 MB file, 0.85 -> 1.0)
+            val opsCount = 512
+            val blockBuf = ByteArray(4096)
+            val maxBlockIndex = ((targetBytes / 4096L) - 1L).toInt().coerceAtLeast(1)
+            val rng = Random(System.nanoTime())
+            val iopsStartNs = System.nanoTime()
+            onUpdate(0.90f, "Measuring UFS random 4K IOPS...", readBps)
+            RandomAccessFile(tempFile, "r").use { raf ->
+                repeat(opsCount) {
+                    val blockIdx = rng.nextInt(maxBlockIndex)
+                    raf.seek(blockIdx.toLong() * 4096L)
+                    raf.read(blockBuf)
+                }
+            }
+            val iopsElapsedSec = ((System.nanoTime() - iopsStartNs) / 1_000_000_000.0).coerceAtLeast(0.001)
+            iops = (opsCount / iopsElapsedSec).roundToInt().coerceAtLeast(1)
+            onUpdate(1f, "Storage profile complete", readBps)
         } finally {
             runCatching { tempFile.delete() }
         }
-        val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-        return (written * 1000L) / elapsed
+        return StorageProfileMetrics(
+            writeBytesPerSec = writeBps,
+            readBytesPerSec = readBps,
+            random4kIops = iops
+        )
+    }
+
+    /**
+     * Reads Linux sysfs USB gadget (`udc`) and host (`bus/usb`) speed nodes to detect whether
+     * the physical USB-C port/cable negotiated USB 2.0 (480 Mbps) or USB 3.2 (5/10 Gbps).
+     */
+    private fun probeUsbHardwareSpeedLabel(): String? {
+        runCatching {
+            val udcDir = File("/sys/class/udc")
+            if (udcDir.isDirectory) {
+                udcDir.listFiles()?.forEach { ctrl ->
+                    val speedFile = File(ctrl, "current_speed")
+                    if (speedFile.isFile && speedFile.canRead()) {
+                        val raw = speedFile.readText().trim().lowercase(Locale.US)
+                        when {
+                            raw.contains("super-speed-plus") -> return "USB 3.2 Gen 2 (10 Gbps)"
+                            raw.contains("super-speed") -> return "USB 3.2 Gen 1 (5 Gbps)"
+                            raw.contains("high-speed") -> return "USB 2.0 (480 Mbps)"
+                            raw.contains("full-speed") -> return "USB 1.1 (12 Mbps)"
+                        }
+                    }
+                }
+            }
+        }
+        runCatching {
+            val usbDevicesDir = File("/sys/bus/usb/devices")
+            if (usbDevicesDir.isDirectory) {
+                var bestMbps = 0
+                usbDevicesDir.listFiles()?.forEach { dev ->
+                    if (dev.name.startsWith("usb")) return@forEach // skip root hubs
+                    val speedFile = File(dev, "speed")
+                    if (speedFile.isFile && speedFile.canRead()) {
+                        val mbps = speedFile.readText().trim().toIntOrNull() ?: 0
+                        if (mbps > bestMbps) bestMbps = mbps
+                    }
+                }
+                if (bestMbps >= 10000) return "USB 3.2 Gen 2 (10 Gbps)"
+                if (bestMbps >= 5000) return "USB 3.2 Gen 1 (5 Gbps)"
+                if (bestMbps >= 480) return "USB 2.0 (480 Mbps)"
+            }
+        }
+        return null
     }
 
     private data class LinkInspection(
@@ -535,6 +659,7 @@ class LinkBenchmarkEngine(private val context: Context) {
     }
 
     private data class BottleneckDiagnosis(
+        val stageKey: String,
         val title: String,
         val detail: String,
         val recommendedStreams: Int,
@@ -544,66 +669,86 @@ class LinkBenchmarkEngine(private val context: Context) {
     private fun diagnoseBottleneck(
         uploadBps: Long,
         downloadBps: Long,
+        diskReadBps: Long,
         diskWriteBps: Long,
+        disk4kIops: Int,
         avgRttMs: Double,
         jitterMs: Double,
         dualPathUploadBps: Long,
         dualPathGainPercent: Int,
         isUsbLink: Boolean,
+        usbHwSpeedLabel: String?,
         isWifiDirect: Boolean,
         wifiFreqMhz: Int,
         wifiLinkMbps: Int,
         tlsActive: Boolean
     ): BottleneckDiagnosis {
         val netPeakMBs = maxOf(uploadBps, downloadBps, dualPathUploadBps) / (1024.0 * 1024.0)
-        val diskMBs = diskWriteBps / (1024.0 * 1024.0)
+        val diskWriteMBs = diskWriteBps / (1024.0 * 1024.0)
+        val diskReadMBs = diskReadBps / (1024.0 * 1024.0)
+        val isHardwareUsb2 = usbHwSpeedLabel?.contains("USB 2.0", ignoreCase = true) == true
 
         return when {
             dualPathUploadBps > 0L && dualPathGainPercent >= 18 -> BottleneckDiagnosis(
+                stageKey = "HEALTHY",
                 title = "Dual-Path Multipath Boost (+$dualPathGainPercent% · ${netPeakMBs.toInt()} MB/s)",
-                detail = "Combining both paths delivered ${NetworkUtils.formatSpeed(dualPathUploadBps)} with ${String.format(Locale.US, "%.1f", avgRttMs)} ms RTT. Keep Dual-Path Multipath ON with 6 streams to saturate both radios.",
+                detail = "Combining both paths delivered ${NetworkUtils.formatSpeed(dualPathUploadBps)} while UFS reads at ${diskReadMBs.toInt()} MB/s and writes at ${diskWriteMBs.toInt()} MB/s. Keep Dual-Path ON with 6 streams.",
                 recommendedStreams = 6,
                 recommendedHttps = false
             )
-            avgRttMs >= 30.0 || jitterMs >= 15.0 -> BottleneckDiagnosis(
-                title = "High LAN Latency / Jitter (${String.format(Locale.US, "%.1f", avgRttMs)} ms RTT)",
-                detail = "Peer ping jitter reached ${String.format(Locale.US, "%.1f", jitterMs)} ms, indicating router congestion or weak Wi-Fi signal. Moving closer, using Wi-Fi Direct, or connecting via USB-C will stabilize speeds.",
-                recommendedStreams = 3,
-                recommendedHttps = tlsActive
-            )
-            isUsbLink && netPeakMBs < 45.0 -> BottleneckDiagnosis(
-                title = "USB 2.0 Cable or Port Cap (~${netPeakMBs.toInt()} MB/s)",
-                detail = "Your USB link topped out under 45 MB/s (typical USB 2.0 480 Mbps ceiling). Swap to a USB 3.2 Gen 1/2 cable or enable Dual-Path (USB + 5 GHz Wi-Fi) for higher speed.",
+            isUsbLink && (isHardwareUsb2 || netPeakMBs < 45.0) -> BottleneckDiagnosis(
+                stageKey = "LINK",
+                title = "Bottleneck: USB 2.0 Hardware Cap (~${netPeakMBs.toInt()} MB/s)",
+                detail = "Detected ${usbHwSpeedLabel ?: "USB 2.0 (~480 Mbps)"} ceiling while UFS storage can read at ${diskReadMBs.toInt()} MB/s. Use a USB 3.2 Gen 1/2 cable or enable Dual-Path (USB + 5 GHz Wi-Fi) to break past 45 MB/s.",
                 recommendedStreams = 4,
                 recommendedHttps = false
             )
             !isUsbLink && !isWifiDirect && wifiFreqMhz in 2400..2500 -> BottleneckDiagnosis(
-                title = "2.4 GHz Wi-Fi Bottleneck",
-                detail = "Connected on 2.4 GHz (${wifiLinkMbps} Mbps link, ${String.format(Locale.US, "%.1f", avgRttMs)} ms RTT). Switching both devices to 5 GHz / 6 GHz Wi-Fi or Wi-Fi Direct will typically boost speeds 3×–5×.",
+                stageKey = "LINK",
+                title = "Bottleneck: 2.4 GHz Wi-Fi Radio (${wifiLinkMbps} Mbps)",
+                detail = "Your storage reads at ${diskReadMBs.toInt()} MB/s, but 2.4 GHz Wi-Fi caps throughput. Switch both phones to 5 GHz / 6 GHz Wi-Fi, Wi-Fi Direct, or USB-C for a 3×–5× jump.",
                 recommendedStreams = 3,
                 recommendedHttps = false
             )
-            tlsActive && netPeakMBs < 55.0 && diskMBs > 90.0 -> BottleneckDiagnosis(
-                title = "HTTPS/TLS CPU Overhead Detected",
-                detail = "Encryption is limiting throughput on a trusted home/cable link while storage can write at ${diskMBs.toInt()} MB/s. Disabling HTTPS for trusted offline transfers can unlock extra speed.",
-                recommendedStreams = 5,
-                recommendedHttps = false
-            )
-            diskMBs < netPeakMBs * 0.85 -> BottleneckDiagnosis(
-                title = "Phone Storage Write Limit (${diskMBs.toInt()} MB/s)",
-                detail = "Your network link (${netPeakMBs.toInt()} MB/s) is already faster than local storage write speed. Keeping 3–4 parallel streams with chunked transfers avoids flash contention.",
+            avgRttMs >= 30.0 || jitterMs >= 15.0 -> BottleneckDiagnosis(
+                stageKey = "LATENCY",
+                title = "Bottleneck: High LAN Jitter (${String.format(Locale.US, "%.1f", avgRttMs)} ms RTT)",
+                detail = "Ping jitter hit ±${String.format(Locale.US, "%.1f", jitterMs)} ms due to Wi-Fi interference or router queuing. Moving closer, using Wi-Fi Direct, or plugging in USB-C will stabilize throughput.",
                 recommendedStreams = 3,
                 recommendedHttps = tlsActive
             )
+            tlsActive && netPeakMBs < 55.0 && diskWriteMBs > 90.0 -> BottleneckDiagnosis(
+                stageKey = "TLS_CPU",
+                title = "Bottleneck: HTTPS/TLS CPU Overhead",
+                detail = "TLS encryption is capping the link below 55 MB/s even though UFS writes at ${diskWriteMBs.toInt()} MB/s. Disable HTTPS for trusted home/cable transfers to unlock extra speed.",
+                recommendedStreams = 5,
+                recommendedHttps = false
+            )
+            diskWriteMBs < netPeakMBs * 0.85 -> BottleneckDiagnosis(
+                stageKey = "STORAGE_WRITE",
+                title = "Bottleneck: Storage Write Ceiling (${diskWriteMBs.toInt()} MB/s)",
+                detail = "Your network (${netPeakMBs.toInt()} MB/s) is faster than local flash write speed (${diskWriteMBs.toInt()} MB/s, $disk4kIops 4K IOPS). Using 3–4 streams avoids flash write contention.",
+                recommendedStreams = 3,
+                recommendedHttps = tlsActive
+            )
+            diskReadMBs > 0.0 && diskReadMBs < netPeakMBs * 0.85 -> BottleneckDiagnosis(
+                stageKey = "STORAGE_READ",
+                title = "Bottleneck: Source UFS Read Ceiling (${diskReadMBs.toInt()} MB/s)",
+                detail = "Local sequential read (${diskReadMBs.toInt()} MB/s, $disk4kIops 4K IOPS) is currently the slowest stage. Close background disk-heavy apps during large clones.",
+                recommendedStreams = 4,
+                recommendedHttps = tlsActive
+            )
             netPeakMBs >= 90.0 -> BottleneckDiagnosis(
-                title = "High-Speed Link Healthy (${netPeakMBs.toInt()} MB/s)",
-                detail = "Excellent ${if (isUsbLink) "USB 3.x" else "Wi-Fi 5/6"} link with ${String.format(Locale.US, "%.1f", avgRttMs)} ms ping! Use 6 parallel streams with Multi-Stream Chunking to saturate the full pipe.",
+                stageKey = "HEALTHY",
+                title = "All 3 Stages Fast & Healthy (${netPeakMBs.toInt()} MB/s)",
+                detail = "UFS Read (${diskReadMBs.toInt()} MB/s), ${usbHwSpeedLabel ?: if (isUsbLink) "USB 3.x" else "Wi-Fi 5/6"} link (${netPeakMBs.toInt()} MB/s), and Write (${diskWriteMBs.toInt()} MB/s) are all strong. Use 6 streams + Chunking.",
                 recommendedStreams = 6,
                 recommendedHttps = tlsActive
             )
             else -> BottleneckDiagnosis(
-                title = "Balanced Local Link (${netPeakMBs.toInt()} MB/s)",
-                detail = "Network (${String.format(Locale.US, "%.1f", avgRttMs)} ms RTT) and storage are balanced. Enabling 4 parallel streams + Multi-Stream Chunking + Small-File Batching will maximize folder speed.",
+                stageKey = "LINK",
+                title = "Bottleneck: Network Link (${netPeakMBs.toInt()} MB/s vs ${diskReadMBs.toInt()} MB/s UFS)",
+                detail = "Storage is fast (Read ${diskReadMBs.toInt()} MB/s, Write ${diskWriteMBs.toInt()} MB/s, $disk4kIops 4K IOPS) — the ${if (isUsbLink) "USB" else "Wi-Fi"} link is the limiting stage. Use 4 parallel streams + Chunking.",
                 recommendedStreams = 4,
                 recommendedHttps = tlsActive
             )

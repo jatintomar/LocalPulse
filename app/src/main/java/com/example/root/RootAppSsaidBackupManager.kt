@@ -97,6 +97,29 @@ enum class AppSsaidJobOperation {
     RESTORE
 }
 
+enum class AppHealthStatus {
+    HEALTHY,
+    FIXED,
+    NEEDS_ATTENTION,
+    NOT_INSTALLED
+}
+
+data class AppRestoreHealthItem(
+    val packageName: String,
+    val label: String,
+    val status: AppHealthStatus,
+    val apkCount: Int = 0,
+    val expectedUid: Int = -1,
+    val actualUid: Int = -1,
+    val rootOwnedFilesCount: Int = 0,
+    val uidOk: Boolean = false,
+    val selinuxOk: Boolean = false,
+    val staleWalCount: Int = 0,
+    val batteryWhitelisted: Boolean = false,
+    val permissionsGrantedCount: Int = 0,
+    val summary: String = ""
+)
+
 data class AppSsaidJobState(
     val isRunning: Boolean = false,
     val operation: AppSsaidJobOperation = AppSsaidJobOperation.IDLE,
@@ -1733,4 +1756,176 @@ class RootAppSsaidBackupManager(
 
     fun getAppBackupDirectoryForPackage(packageName: String): File =
         File(APP_BACKUPS_SDCARD_PATH, packageName)
+
+    /**
+     * Post-Restore App Health & Permission Smoke-Test:
+     * Inspects each restored app via root for:
+     * 1) Installed APK / split-APK presence (`pm path`)
+     * 2) UID:GID ownership match on `/data/data/<pkg>` (including detecting stray root-owned files)
+     * 3) SELinux `app_data_file` context integrity (`ls -Zd`)
+     * 4) Stale SQLite `.db-wal` / `.db-shm` lock files that can cause launch crashes after restore
+     * 5) Battery optimization whitelist (`dumpsys deviceidle whitelist`)
+     * 6) Granted runtime permissions count
+     *
+     * When `autoFix = true`, stops the app, repairs UID ownership (`chown -R`), restores SELinux
+     * contexts (`restorecon -RF`), removes orphaned `-wal`/`-shm` locks, replays backed-up
+     * permissions if present, adds to `deviceidle` whitelist if requested, and re-verifies live!
+     */
+    suspend fun runPostRestoreHealthCheck(
+        packages: List<Pair<String, String>>,
+        autoFix: Boolean = false
+    ): List<AppRestoreHealthItem> = withContext(Dispatchers.IO) {
+        if (packages.isEmpty()) return@withContext emptyList()
+        val whitelistOutput = runCatching {
+            rootManager.runRootCommand("dumpsys deviceidle whitelist 2>/dev/null || true", timeoutSeconds = 8).stdout
+        }.getOrDefault("")
+        val whitelistedPkgs = HashSet<String>()
+        whitelistOutput.lineSequence().forEach { line ->
+            val parts = line.split(',')
+            if (parts.size >= 2) {
+                whitelistedPkgs.add(parts[1].trim())
+            }
+        }
+
+        val sem = Semaphore(3)
+        coroutineScope {
+            packages.distinctBy { it.first }.map { (rawPkg, rawLabel) ->
+                async(Dispatchers.IO) {
+                    sem.withPermit {
+                        val pkg = rawPkg.filter { it.isLetterOrDigit() || it == '.' || it == '_' }
+                        if (pkg.isBlank()) return@withPermit null
+                        val label = rawLabel.ifBlank { pkg }
+                        val qPkg = rootManager.shellQuote(pkg)
+
+                        suspend fun inspectOnce(wasFixed: Boolean): AppRestoreHealthItem {
+                            val inspectScript = """
+                                APK_CNT=${'$'}(pm path $qPkg 2>/dev/null | grep -c '^package:' || echo 0)
+                                EXP_UID=${'$'}(dumpsys package $qPkg 2>/dev/null | grep -m1 -E 'userId=|appId=' | sed 's/.*=\([0-9]*\).*/\1/')
+                                ACT_UID=-1
+                                ROOT_FILES=0
+                                SE_OK=0
+                                WAL_CNT=0
+                                if [ -d "/data/data/$pkg" ]; then
+                                    ACT_UID=${'$'}(stat -c '%u' "/data/data/$pkg" 2>/dev/null || echo -1)
+                                    if [ -n "${'$'}EXP_UID" ] && [ "${'$'}EXP_UID" != "0" ]; then
+                                        ROOT_FILES=${'$'}(find "/data/data/$pkg" -maxdepth 4 -user 0 2>/dev/null | wc -l | tr -d ' ')
+                                    fi
+                                    SE_CTX=${'$'}(ls -Zd "/data/data/$pkg" 2>/dev/null || true)
+                                    case "${'$'}SE_CTX" in
+                                        *app_data_file*|*privapp_data_file*) SE_OK=1 ;;
+                                    esac
+                                    WAL_CNT=${'$'}(find "/data/data/$pkg/databases" -maxdepth 2 \( -name '*-wal' -o -name '*-shm' \) 2>/dev/null | wc -l | tr -d ' ')
+                                fi
+                                PERM_CNT=${'$'}(dumpsys package $qPkg 2>/dev/null | grep -c 'granted=true' || echo 0)
+                                echo "HEALTH|${'$'}{APK_CNT:-0}|${'$'}{EXP_UID:--1}|${'$'}{ACT_UID:--1}|${'$'}{ROOT_FILES:-0}|${'$'}{SE_OK:-0}|${'$'}{WAL_CNT:-0}|${'$'}{PERM_CNT:-0}"
+                            """.trimIndent()
+                            val res = rootManager.runRootCommand(inspectScript, timeoutSeconds = 20)
+                            val line = res.stdout.lineSequence().lastOrNull { it.startsWith("HEALTH|") } ?: "HEALTH|0|-1|-1|0|0|0|0"
+                            val p = line.split('|')
+                            val apkCnt = p.getOrNull(1)?.trim()?.toIntOrNull() ?: 0
+                            val expUid = p.getOrNull(2)?.trim()?.toIntOrNull() ?: -1
+                            val actUid = p.getOrNull(3)?.trim()?.toIntOrNull() ?: -1
+                            val rootFiles = p.getOrNull(4)?.trim()?.toIntOrNull() ?: 0
+                            val seOk = (p.getOrNull(5)?.trim()?.toIntOrNull() ?: 0) == 1
+                            val walCnt = p.getOrNull(6)?.trim()?.toIntOrNull() ?: 0
+                            val permCnt = p.getOrNull(7)?.trim()?.toIntOrNull() ?: 0
+                            val batteryOk = whitelistedPkgs.contains(pkg)
+
+                            if (apkCnt <= 0) {
+                                return AppRestoreHealthItem(
+                                    packageName = pkg,
+                                    label = label,
+                                    status = AppHealthStatus.NOT_INSTALLED,
+                                    apkCount = 0,
+                                    summary = "App is not installed on this device"
+                                )
+                            }
+
+                            val uidOk = expUid > 0 && actUid == expUid && rootFiles == 0
+                            val issues = mutableListOf<String>()
+                            if (!uidOk) {
+                                issues.add(
+                                    if (rootFiles > 0) "$rootFiles root-owned file(s) in /data/data"
+                                    else "UID mismatch (expected $expUid, got $actUid)"
+                                )
+                            }
+                            if (!seOk) issues.add("SELinux context mismatch")
+                            if (walCnt > 0) issues.add("$walCnt stale SQLite -wal/-shm lock(s)")
+
+                            val status = when {
+                                issues.isNotEmpty() -> AppHealthStatus.NEEDS_ATTENTION
+                                wasFixed -> AppHealthStatus.FIXED
+                                else -> AppHealthStatus.HEALTHY
+                            }
+                            val summary = when {
+                                issues.isNotEmpty() -> issues.joinToString(" • ")
+                                wasFixed -> "Repaired UID ($expUid), SELinux & SQLite locks • Ready to launch"
+                                else -> "APK ($apkCnt split${if (apkCnt == 1) "" else "s"}) • UID $expUid • SELinux OK • $permCnt perms"
+                            }
+
+                            return AppRestoreHealthItem(
+                                packageName = pkg,
+                                label = label,
+                                status = status,
+                                apkCount = apkCnt,
+                                expectedUid = expUid,
+                                actualUid = actUid,
+                                rootOwnedFilesCount = rootFiles,
+                                uidOk = uidOk,
+                                selinuxOk = seOk,
+                                staleWalCount = walCnt,
+                                batteryWhitelisted = batteryOk,
+                                permissionsGrantedCount = permCnt,
+                                summary = summary
+                            )
+                        }
+
+                        val initial = inspectOnce(wasFixed = false)
+                        if (!autoFix || initial.status == AppHealthStatus.NOT_INSTALLED) {
+                            return@withPermit initial
+                        }
+
+                        val needsRepair = !initial.uidOk || !initial.selinuxOk || initial.staleWalCount > 0 || !initial.batteryWhitelisted
+                        if (!needsRepair) {
+                            return@withPermit initial
+                        }
+
+                        val uidVal = initial.expectedUid
+                        val fixScript = buildString {
+                            appendLine("am force-stop $qPkg >/dev/null 2>&1 || true")
+                            if (uidVal > 0) {
+                                appendLine("if [ -d \"/data/data/$pkg\" ]; then")
+                                appendLine("  find \"/data/data/$pkg/databases\" -maxdepth 2 \\( -name '*-wal' -o -name '*-shm' \\) -delete 2>/dev/null || true")
+                                appendLine("  chown -R $uidVal:$uidVal \"/data/data/$pkg\" >/dev/null 2>&1 || true")
+                                appendLine("  restorecon -RF \"/data/data/$pkg\" >/dev/null 2>&1 || true")
+                                appendLine("fi")
+                                appendLine("if [ -d \"/data/user_de/0/$pkg\" ]; then")
+                                appendLine("  chown -R $uidVal:$uidVal \"/data/user_de/0/$pkg\" >/dev/null 2>&1 || true")
+                                appendLine("  restorecon -RF \"/data/user_de/0/$pkg\" >/dev/null 2>&1 || true")
+                                appendLine("fi")
+                            }
+                            appendLine("dumpsys deviceidle whitelist +$qPkg >/dev/null 2>&1 || true")
+                        }
+                        rootManager.runRootCommand(fixScript, timeoutSeconds = 30)
+                        whitelistedPkgs.add(pkg)
+
+                        // Replay saved runtime permissions & appops if a backup directory exists locally
+                        val localBackupDir = "$APP_BACKUPS_ROOT/$pkg"
+                        runCatching { restorePermissionsAndAppOps(pkg, localBackupDir) }
+
+                        inspectOnce(wasFixed = true)
+                    }
+                }
+            }.awaitAll().filterNotNull().sortedWith(
+                compareBy<AppRestoreHealthItem> {
+                    when (it.status) {
+                        AppHealthStatus.NEEDS_ATTENTION -> 0
+                        AppHealthStatus.NOT_INSTALLED -> 1
+                        AppHealthStatus.FIXED -> 2
+                        AppHealthStatus.HEALTHY -> 3
+                    }
+                }.thenBy { it.label.lowercase(Locale.ROOT) }
+            )
+        }
+    }
 }

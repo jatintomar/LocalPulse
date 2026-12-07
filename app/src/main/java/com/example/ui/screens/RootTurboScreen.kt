@@ -99,11 +99,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.material.icons.rounded.Difference
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.ui.graphics.Brush
 import com.example.model.DiscoveredDevice
 import com.example.network.NetworkUtils
+import com.example.root.AppRestoreHealthItem
 import com.example.root.AppSsaidBackupOptions
 import com.example.root.AppSsaidBackupRecord
 import com.example.root.AppSsaidJobState
@@ -113,6 +115,7 @@ import com.example.root.CleanableStorageItem
 import com.example.root.CleanupCategory
 import com.example.root.CloneSizeBreakdown
 import com.example.root.CloneVerificationReport
+import com.example.root.DeltaDryRunReport
 import com.example.root.DirectAppStreamState
 import com.example.root.ExternalBackupSnapshot
 import com.example.root.ExternalUsbCloneOptions
@@ -132,6 +135,7 @@ import com.example.root.RootEnvironmentStatus
 import com.example.root.RootTurboStreamEngine
 import com.example.root.RootTurboTransferState
 import com.example.root.StorageCleanupScanResult
+import com.example.ui.components.DeltaDryRunDialog
 import com.example.ui.components.LocalFolderBrowserDialog
 import com.example.ui.theme.MonoHeaderStyle
 import com.example.ui.theme.MonoMetricStyle
@@ -151,6 +155,11 @@ fun RootTurboScreen(
     pendingCheckpoint: RootCloneCheckpoint? = null,
     cloneSizeBreakdown: CloneSizeBreakdown? = null,
     isCalculatingCloneSize: Boolean = false,
+    deltaDryRunReport: DeltaDryRunReport? = null,
+    isRunningDeltaDryRun: Boolean = false,
+    deltaDryRunError: String? = null,
+    appRestoreHealthItems: List<AppRestoreHealthItem> = emptyList(),
+    isRunningAppHealthCheck: Boolean = false,
     localPulseRestoreStatus: LocalPulseFolderStatus = LocalPulseFolderStatus(),
     isRestoringLocalPulse: Boolean = false,
     cloneVerificationReport: CloneVerificationReport? = null,
@@ -161,6 +170,10 @@ fun RootTurboScreen(
     onScanStorageCleanup: () -> Unit = {},
     onDeleteCleanupItems: (List<String>) -> Unit = {},
     onEstimateCloneSize: (String, RootCloneOptions) -> Unit = { _, _ -> },
+    onRunDeltaDryRun: (String, RootCloneOptions) -> Unit = { _, _ -> },
+    onClearDeltaDryRun: () -> Unit = {},
+    onRunAppHealthCheck: (List<Pair<String, String>>, Boolean) -> Unit = { _, _ -> },
+    onOpenHardwareProfiler: () -> Unit = {},
     onRestoreFromLocalPulse: (Boolean, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _ -> },
     onRefreshLocalPulseRestoreStatus: () -> Unit = {},
     onVerifyCloneIntegrity: () -> Unit = {},
@@ -246,6 +259,7 @@ fun RootTurboScreen(
     var selectedClonePaths by rememberSaveable { mutableStateOf(listOf<String>()) }
     var showClonePathBrowser by remember { mutableStateOf(false) }
     var showStorageCleanupDialog by remember { mutableStateOf(false) }
+    var showDeltaDryRunDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         if (!rootStatus.checked) {
@@ -434,7 +448,10 @@ fun RootTurboScreen(
                             onQueueBackupsToSend = onQueueSsaidBackupsToSend,
                             onRebootDevice = onRebootDeviceForSsaid,
                             usbDrives = usbBackupDrives,
-                            onBackupToUsbDrive = onBackupAppsToUsbDrive
+                            onBackupToUsbDrive = onBackupAppsToUsbDrive,
+                            healthItems = appRestoreHealthItems,
+                            isRunningHealthCheck = isRunningAppHealthCheck,
+                            onRunHealthCheck = onRunAppHealthCheck
                         )
                     }
                     item { Spacer(Modifier.height(16.dp)) }
@@ -460,6 +477,7 @@ fun RootTurboScreen(
                             isBusy = transferState.isRunning,
                             manualOverride = manualConnectionOverride,
                             onReconnect = onAutoConnect,
+                            onOpenHardwareProfiler = onOpenHardwareProfiler,
                             onSelectPeer = { peer ->
                                 manualConnectionOverride = false
                                 onSelectAutoPeer(peer)
@@ -527,6 +545,11 @@ fun RootTurboScreen(
                                 if (storageCleanupResult == null && !isScanningCleanup) {
                                     onScanStorageCleanup()
                                 }
+                            },
+                            isRunningDeltaPreview = isRunningDeltaDryRun,
+                            onOpenDeltaPreview = {
+                                showDeltaDryRunDialog = true
+                                onRunDeltaDryRun(effectiveTargetIp, currentOptions)
                             },
                             onStartClone = {
                                 onStartCloneSend(effectiveTargetIp, currentOptions)
@@ -666,6 +689,34 @@ fun RootTurboScreen(
             onRescan = onScanStorageCleanup,
             onDeleteSelected = onDeleteCleanupItems,
             onDismiss = { showStorageCleanupDialog = false }
+        )
+    }
+
+    if (showDeltaDryRunDialog) {
+        val dryRunOpts = RootCloneOptions(
+            includeInternalStorage = includeInternalStorage,
+            includeAndroidDataAndObb = includeAndroidData,
+            includeWhatsAppFull = includeWhatsApp,
+            selectedAppPackages = emptyList(),
+            selectedPaths = selectedClonePaths,
+            skipExistingFiles = skipExistingFiles,
+            compressAppData = compressAppData,
+            parallelStreams = effectiveStreams,
+            secondaryTargetIp = effectiveSecondaryIp
+        )
+        DeltaDryRunDialog(
+            report = deltaDryRunReport,
+            isScanning = isRunningDeltaDryRun,
+            errorMessage = deltaDryRunError,
+            onRescan = { onRunDeltaDryRun(effectiveTargetIp, dryRunOpts) },
+            onStartCloneNow = {
+                showDeltaDryRunDialog = false
+                onStartCloneSend(effectiveTargetIp, dryRunOpts)
+            },
+            onDismiss = {
+                showDeltaDryRunDialog = false
+                onClearDeltaDryRun()
+            }
         )
     }
 
@@ -1434,6 +1485,7 @@ private fun RootAutoConnectBannerCard(
     isBusy: Boolean,
     manualOverride: Boolean,
     onReconnect: () -> Unit,
+    onOpenHardwareProfiler: () -> Unit = {},
     onSelectPeer: (DiscoveredDevice) -> Unit,
     onRestoreUsbMtp: () -> Unit
 ) {
@@ -1571,6 +1623,16 @@ private fun RootAutoConnectBannerCard(
                             active = true
                         )
                     }
+                    if (isConnected || discoveredDevices.isNotEmpty()) {
+                        AssistChip(
+                            onClick = onOpenHardwareProfiler,
+                            label = { Text("Speed Profiler") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Speed, contentDescription = null, modifier = Modifier.size(15.dp))
+                            },
+                            modifier = Modifier.testTag("root_hub_hardware_profiler_chip")
+                        )
+                    }
                     if (rootStatus.usbDirectNcmActive && !isBusy) {
                         AssistChip(
                             onClick = onRestoreUsbMtp,
@@ -1673,6 +1735,8 @@ private fun SimpleCloneSelectorCard(
     storageCleanupResult: StorageCleanupScanResult? = null,
     isScanningCleanup: Boolean = false,
     onOpenStorageCleaner: () -> Unit = {},
+    isRunningDeltaPreview: Boolean = false,
+    onOpenDeltaPreview: () -> Unit = {},
     onStartClone: () -> Unit
 ) {
     val hasSelection = includeInternalStorage || includeAndroidData || includeWhatsApp || selectedClonePaths.isNotEmpty()
@@ -1826,7 +1890,7 @@ private fun SimpleCloneSelectorCard(
                 }
             }
 
-            // Compact Utility Actions Row (Cleaner + Size Check)
+            // Compact Utility Actions Row (Cleaner + Size Check + Delta Diff Preview)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1839,15 +1903,15 @@ private fun SimpleCloneSelectorCard(
                         .heightIn(min = 48.dp)
                         .testTag("open_storage_cleaner_button"),
                     shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
                 ) {
-                    Icon(Icons.Rounded.Warning, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
+                    Icon(Icons.Rounded.Warning, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
                     val cleanerLabel = when {
-                        isScanningCleanup -> "Scanning..."
+                        isScanningCleanup -> "Scan..."
                         storageCleanupResult != null && storageCleanupResult.items.isNotEmpty() ->
                             "Clean (${NetworkUtils.formatBytes(storageCleanupResult.totalReclaimableBytes)})"
-                        else -> "Clean Junk"
+                        else -> "Junk"
                     }
                     Text(cleanerLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -1860,16 +1924,39 @@ private fun SimpleCloneSelectorCard(
                         .heightIn(min = 48.dp)
                         .testTag("calculate_pre_clone_size_button"),
                     shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
                 ) {
                     if (isCalculatingSize) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
                     } else {
-                        Icon(Icons.Rounded.Storage, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Rounded.Storage, contentDescription = null, modifier = Modifier.size(15.dp))
                     }
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(4.dp))
                     Text(
-                        if (isCalculatingSize) "Checking..." else "Check Size",
+                        if (isCalculatingSize) "Check..." else "Size",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onOpenDeltaPreview,
+                    enabled = canStart && !isRunningDeltaPreview,
+                    modifier = Modifier
+                        .weight(1.15f)
+                        .heightIn(min = 48.dp)
+                        .testTag("open_delta_dry_run_preview_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                ) {
+                    if (isRunningDeltaPreview) {
+                        CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Rounded.Difference, contentDescription = null, modifier = Modifier.size(15.dp))
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        if (isRunningDeltaPreview) "Diff..." else "Delta Diff",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )

@@ -62,6 +62,7 @@ import com.example.network.UsbAoaBulkTransport
 import com.example.network.UsbAoaLinkState
 import com.example.network.WifiDirectManager
 import com.example.network.WifiDirectState
+import com.example.root.AppRestoreHealthItem
 import com.example.root.AppSsaidBackupOptions
 import com.example.root.AppSsaidBackupRecord
 import com.example.root.AppSsaidJobState
@@ -69,6 +70,7 @@ import com.example.root.AppSsaidRestoreOptions
 import com.example.root.AutoLinkMode
 import com.example.root.CloneSizeBreakdown
 import com.example.root.CloneVerificationReport
+import com.example.root.DeltaDryRunReport
 import com.example.root.DirectAppStreamEngine
 import com.example.root.DirectAppStreamState
 import com.example.root.ExternalBackupSnapshot
@@ -273,6 +275,21 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private val _isCalculatingCloneSize = MutableStateFlow(false)
     val isCalculatingCloneSize: StateFlow<Boolean> = _isCalculatingCloneSize.asStateFlow()
 
+    private val _deltaDryRunReport = MutableStateFlow<DeltaDryRunReport?>(null)
+    val deltaDryRunReport: StateFlow<DeltaDryRunReport?> = _deltaDryRunReport.asStateFlow()
+
+    private val _isRunningDeltaDryRun = MutableStateFlow(false)
+    val isRunningDeltaDryRun: StateFlow<Boolean> = _isRunningDeltaDryRun.asStateFlow()
+
+    private val _deltaDryRunError = MutableStateFlow<String?>(null)
+    val deltaDryRunError: StateFlow<String?> = _deltaDryRunError.asStateFlow()
+
+    private val _appRestoreHealthItems = MutableStateFlow<List<AppRestoreHealthItem>>(emptyList())
+    val appRestoreHealthItems: StateFlow<List<AppRestoreHealthItem>> = _appRestoreHealthItems.asStateFlow()
+
+    private val _isRunningAppHealthCheck = MutableStateFlow(false)
+    val isRunningAppHealthCheck: StateFlow<Boolean> = _isRunningAppHealthCheck.asStateFlow()
+
     private val _localPulseRestoreStatus = MutableStateFlow(LocalPulseFolderStatus())
     val localPulseRestoreStatus: StateFlow<LocalPulseFolderStatus> = _localPulseRestoreStatus.asStateFlow()
 
@@ -412,6 +429,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
         TransferForegroundService.onPauseRequested = {
             pauseActiveForegroundJob()
+        }
+        TransferForegroundService.onResumeRequested = {
+            resumeActiveForegroundJob()
         }
         TransferForegroundService.onCancelRequested = {
             cancelActiveForegroundJob()
@@ -2257,6 +2277,66 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         emitMessage("Root Turbo transfer cancelled")
     }
 
+    fun runDeltaDryRunPreview(targetIp: String, options: RootCloneOptions) {
+        val cleanIp = targetIp.trim()
+        if (cleanIp.isEmpty()) {
+            _deltaDryRunError.value = "No 2nd phone detected yet — connect Wi-Fi or USB cable first"
+            emitMessage("No 2nd phone detected yet — open LocalPulse on both phones first")
+            return
+        }
+        if (!options.hasAnythingSelected) {
+            _deltaDryRunError.value = "Select at least one folder or category first"
+            return
+        }
+        viewModelScope.launch {
+            _isRunningDeltaDryRun.value = true
+            _deltaDryRunError.value = null
+            val res = rootTurboEngine.runDeltaDryRunPreview(
+                targetIp = cleanIp,
+                senderAlias = _settings.value.alias,
+                options = options
+            )
+            res.fold(
+                onSuccess = { report ->
+                    _deltaDryRunReport.value = report
+                    _deltaDryRunError.value = null
+                },
+                onFailure = { err ->
+                    _deltaDryRunError.value = err.message ?: "Could not query index from $cleanIp — ensure Root Receiver is ready on 2nd phone"
+                }
+            )
+            _isRunningDeltaDryRun.value = false
+        }
+    }
+
+    fun clearDeltaDryRunReport() {
+        _deltaDryRunReport.value = null
+        _deltaDryRunError.value = null
+    }
+
+    fun runPostRestoreAppHealthCheck(
+        packages: List<Pair<String, String>>,
+        autoFix: Boolean = false
+    ) {
+        if (packages.isEmpty()) {
+            emitMessage("No restored apps selected to verify")
+            return
+        }
+        viewModelScope.launch {
+            _isRunningAppHealthCheck.value = true
+            val items = runCatching {
+                appSsaidBackupManager.runPostRestoreHealthCheck(packages, autoFix = autoFix)
+            }.getOrDefault(emptyList())
+            _appRestoreHealthItems.value = items
+            _isRunningAppHealthCheck.value = false
+            if (autoFix) {
+                val fixed = items.count { it.status == com.example.root.AppHealthStatus.FIXED }
+                val healthy = items.count { it.status == com.example.root.AppHealthStatus.HEALTHY }
+                emitMessage("Health check complete: $healthy healthy, $fixed repaired")
+            }
+        }
+    }
+
     // --- Separate Root App Backup & Restore (Same SSAID) ---
 
     fun loadSsaidInstalledApps() {
@@ -2767,9 +2847,30 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun resumeActiveForegroundJob() {
+        val send = _activeSendSession.value
+        if (send != null && send.status == SessionStatus.PAUSED) {
+            resumeActiveSend()
+            emitMessage("Resuming paused transfer from notification...")
+            return
+        }
+        val cp = pendingRootCloneCheckpoint.value
+        if (cp != null && !rootTurboTransferState.value.isRunning) {
+            resumeRootCloneCheckpoint(cp)
+            return
+        }
+        val extStatus = externalCopyState.value.status
+        if (extStatus == ExternalCopyStatus.PAUSED) {
+            val vol = externalVolumes.value.firstOrNull()
+            if (vol != null) {
+                emitMessage("Open USB Copy panel to resume external drive transfer")
+            }
+        }
+    }
+
     fun cancelActiveForegroundJob() {
         val send = _activeSendSession.value
-        if (send != null && (send.status == SessionStatus.ACTIVE || send.status == SessionStatus.PREPARING || send.status == SessionStatus.WAITING_APPROVAL || send.status == SessionStatus.RETRYING)) {
+        if (send != null && (send.status == SessionStatus.ACTIVE || send.status == SessionStatus.PREPARING || send.status == SessionStatus.WAITING_APPROVAL || send.status == SessionStatus.RETRYING || send.status == SessionStatus.PAUSED)) {
             cancelActiveSend()
         }
         _activeReceiveSession.value?.let { recv ->
@@ -2857,10 +2958,12 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             it.status == SessionStatus.ACTIVE ||
                 it.status == SessionStatus.PREPARING ||
                 it.status == SessionStatus.RETRYING ||
-                it.status == SessionStatus.WAITING_APPROVAL
+                it.status == SessionStatus.WAITING_APPROVAL ||
+                it.status == SessionStatus.PAUSED
         }
         if (runningLan != null) {
             val isSend = runningLan.direction == com.example.model.TransferDirection.SEND
+            val isPaused = runningLan.status == SessionStatus.PAUSED
             val activeFiles = runningLan.files.filter {
                 it.status == com.example.model.FileTransferStatus.TRANSFERRING ||
                     it.status == com.example.model.FileTransferStatus.FINALIZING ||
@@ -2872,18 +2975,22 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 activeFiles.size == 1 -> activeFiles.first().relativePath ?: activeFiles.first().fileName
                 else -> null
             }
+            val linkLabel = TlsCertManager.classifyPeerLinkLabel(runningLan.peerIp)
             return ActiveJobBanner(
-                title = "${if (isSend) "Sending to" else "Receiving from"} ${runningLan.peerAlias}",
+                title = "${if (isSend) (if (isPaused) "Paused Send to" else "Sending to") else "Receiving from"} ${runningLan.peerAlias}",
                 detail = runningLan.statusBanner,
                 currentFileName = activeLabel,
                 progressFraction = runningLan.progressFraction,
                 transferredBytes = runningLan.transferredBytes,
                 totalBytes = runningLan.totalBytes,
-                bytesPerSecond = runningLan.bytesPerSecond,
+                bytesPerSecond = if (isPaused) 0L else runningLan.bytesPerSecond,
                 completedItems = runningLan.completedCount,
                 totalItems = runningLan.files.size,
                 isSending = isSend,
-                canPause = isSend,
+                canPause = isSend && !isPaused,
+                canResume = isSend && isPaused,
+                isPaused = isPaused,
+                activeLinkLabel = linkLabel,
                 indeterminate = runningLan.status == SessionStatus.PREPARING || runningLan.status == SessionStatus.WAITING_APPROVAL,
                 targetTab = if (isSend) ActiveJobTargetTab.SEND else ActiveJobTargetTab.RECEIVE
             )
@@ -2893,8 +3000,11 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         if (rt.isRunning) {
             val frac = when {
                 rt.totalBytesToTransfer > 0L -> (rt.bytesTransferred.toDouble() / rt.totalBytesToTransfer.toDouble()).toFloat().coerceIn(0f, 1f)
-                rt.totalFilesToTransfer > 0 -> (rt.completedFilesCount.toFloat() / rt.totalFilesToTransfer.toFloat()).coerceIn(0f, 1f)
+                rt.totalFilesToTransfer > 0 -> (rt.completedFilesCount.toFloat() / rt.totalFilesToTransfer.toFloat()).toFloat().coerceIn(0f, 1f)
                 else -> 0f
+            }
+            val linkLabel = rt.multipathSummary.ifBlank {
+                rt.primaryLinkLabel.takeIf { it.isNotBlank() }
             }
             return ActiveJobBanner(
                 title = if (rt.isSending) "Root Turbo Clone" else "Receiving Root Clone",
@@ -2908,6 +3018,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 totalItems = rt.totalFilesToTransfer,
                 isSending = rt.isSending,
                 canPause = false,
+                activeLinkLabel = linkLabel,
                 indeterminate = rt.totalBytesToTransfer <= 0L && rt.totalFilesToTransfer <= 0,
                 targetTab = ActiveJobTargetTab.ROOT
             )
@@ -2927,6 +3038,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 totalItems = appStream.totalApps,
                 isSending = appStream.isSending,
                 canPause = false,
+                activeLinkLabel = appStream.activePathsSummary.ifBlank { "${appStream.activeStreamsCount}× Direct Stream" },
                 indeterminate = appStream.expectedTotalBytes <= 0L && appStream.totalApps <= 0,
                 targetTab = ActiveJobTargetTab.ROOT
             )
@@ -2946,6 +3058,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 totalItems = usbBackup.totalItems,
                 isSending = !usbBackup.isRestoring,
                 canPause = false,
+                activeLinkLabel = "USB-C SSD Storage",
                 indeterminate = usbBackup.totalBytes <= 0L && usbBackup.totalItems <= 0,
                 targetTab = ActiveJobTargetTab.ROOT
             )
@@ -2958,14 +3071,15 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 detail = appJob.statusMessage.ifBlank { appJob.currentAppName },
                 currentFileName = appJob.currentAppName.takeIf { it.isNotBlank() },
                 progressFraction = appJob.progressFraction,
-                transferredBytes = 0L,
-                totalBytes = 0L,
-                bytesPerSecond = 0L,
+                transferredBytes = appJob.bytesProcessed,
+                totalBytes = appJob.expectedTotalBytes,
+                bytesPerSecond = appJob.bytesPerSecond,
                 completedItems = appJob.completedCount,
                 totalItems = appJob.totalCount,
-                isSending = true,
+                isSending = appJob.operation == com.example.root.AppSsaidJobOperation.BACKUP,
                 canPause = false,
-                indeterminate = appJob.totalCount <= 0,
+                activeLinkLabel = "Local UFS Direct I/O",
+                indeterminate = appJob.totalCount <= 0 && appJob.expectedTotalBytes <= 0L,
                 targetTab = ActiveJobTargetTab.ROOT
             )
         }
@@ -2987,6 +3101,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 totalItems = ext.totalFiles,
                 isSending = ext.direction == com.example.data.ExternalCopyDirection.PHONE_TO_DRIVE,
                 canPause = true,
+                activeLinkLabel = "External USB Drive",
                 indeterminate = ext.status == ExternalCopyStatus.SCANNING,
                 targetTab = ActiveJobTargetTab.TRANSFERS
             )
@@ -3022,6 +3137,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     totalFiles = banner.totalItems,
                     isSending = banner.isSending,
                     canPause = banner.canPause,
+                    canResume = banner.canResume,
+                    activeLinkLabel = banner.activeLinkLabel,
                     indeterminate = banner.indeterminate,
                     targetTab = banner.targetTab.name
                 ),
@@ -3058,6 +3175,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         rootTurboEngine.stopReceiver()
         reconnectMonitor.stop()
         TransferForegroundService.onPauseRequested = null
+        TransferForegroundService.onResumeRequested = null
         TransferForegroundService.onCancelRequested = null
         TransferForegroundService.onServiceTimeout = null
         TransferForegroundService.stop(appContext)

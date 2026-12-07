@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BatteryStd
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeviceThermostat
 import androidx.compose.material.icons.rounded.PauseCircle
 import androidx.compose.material.icons.rounded.Shield
@@ -70,6 +71,7 @@ fun FloatingMiniTransferBar(
     health: DeviceHealthSnapshot,
     onTapOpen: () -> Unit,
     onPauseOrCancel: () -> Unit,
+    onEnterAmoledSaver: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val pulseColors = LocalPulseColors.current
@@ -183,6 +185,20 @@ fun FloatingMiniTransferBar(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+
+                    if (onEnterAmoledSaver != null) {
+                        IconButton(
+                            onClick = onEnterAmoledSaver,
+                            modifier = Modifier.testTag("floating_mini_bar_oled_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DarkMode,
+                                contentDescription = "Enter AMOLED Black Screen Transfer Mode",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
 
                     IconButton(

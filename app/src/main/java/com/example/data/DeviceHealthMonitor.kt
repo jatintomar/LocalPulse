@@ -78,11 +78,17 @@ data class ActiveJobBanner(
     val totalItems: Int = 0,
     val isSending: Boolean = true,
     val canPause: Boolean = false,
+    val canResume: Boolean = false,
+    val isPaused: Boolean = false,
+    val activeLinkLabel: String? = null,
     val indeterminate: Boolean = false,
     val targetTab: ActiveJobTargetTab = ActiveJobTargetTab.SEND
 ) {
     val progressPercent: Int
         get() = (progressFraction * 100f).toInt().coerceIn(0, 100)
+
+    val remainingBytes: Long
+        get() = (totalBytes - transferredBytes).coerceAtLeast(0L)
 }
 
 /**

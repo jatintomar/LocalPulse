@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -124,7 +125,7 @@ fun LinkBenchmarkDialog(
                         }
                         Column {
                             Text(
-                                text = "LAN Benchmark & Latency",
+                                text = "Hardware Bottleneck Profiler",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -224,11 +225,98 @@ fun LinkBenchmarkDialog(
                                 contentColor = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                        result.usbNegotiatedSpeedLabel?.let { usbLabel ->
+                            val isUsb2 = usbLabel.contains("USB 2.0", ignoreCase = true)
+                            StatusPill(
+                                text = usbLabel,
+                                containerColor = if (isUsb2) pulseColors.checkpointContainer else pulseColors.verifiedContainer,
+                                contentColor = if (isUsb2) pulseColors.checkpoint else pulseColors.verified,
+                                icon = Icons.Rounded.Usb
+                            )
+                        }
+                        if (result.diskRandom4kIops > 0) {
+                            StatusPill(
+                                text = "${result.diskRandom4kIops} 4K IOPS",
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         StatusPill(
                             text = if (result.tlsActive) "HTTPS TLS" else "Plain HTTP",
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,
                             contentColor = MaterialTheme.colorScheme.onSecondaryContainer
                         )
+                    }
+
+                    // 3-Stage Hardware Bottleneck Breakdown Bars ("Why Am I Getting X MB/s?")
+                    val netPeakBps = maxOf(
+                        result.uploadBytesPerSec,
+                        result.downloadBytesPerSec,
+                        result.dualPathUploadBytesPerSec
+                    )
+                    val maxStageBps = maxOf(
+                        result.diskReadBytesPerSec,
+                        netPeakBps,
+                        result.diskWriteBytesPerSec,
+                        1L
+                    )
+                    val limitingStage = when {
+                        result.bottleneckStage == "STORAGE_READ" -> "READ"
+                        result.bottleneckStage == "STORAGE_WRITE" -> "WRITE"
+                        result.bottleneckStage == "LINK" || result.bottleneckStage == "TLS_CPU" || result.bottleneckStage == "LATENCY" -> "LINK"
+                        else -> {
+                            val minVal = minOf(
+                                result.diskReadBytesPerSec.takeIf { it > 0L } ?: Long.MAX_VALUE,
+                                netPeakBps.takeIf { it > 0L } ?: Long.MAX_VALUE,
+                                result.diskWriteBytesPerSec.takeIf { it > 0L } ?: Long.MAX_VALUE
+                            )
+                            when (minVal) {
+                                result.diskReadBytesPerSec -> "READ"
+                                result.diskWriteBytesPerSec -> "WRITE"
+                                else -> "LINK"
+                            }
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("benchmark_3stage_bars_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "3-Stage Speed Pipeline",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            ProfilerStageBarRow(
+                                label = "1. Source UFS Read",
+                                speedBps = result.diskReadBytesPerSec,
+                                maxBps = maxStageBps,
+                                isLimiter = limitingStage == "READ" && result.bottleneckStage != "HEALTHY",
+                                accentColor = if (limitingStage == "READ" && result.bottleneckStage != "HEALTHY") pulseColors.checkpoint else MaterialTheme.colorScheme.primary
+                            )
+                            ProfilerStageBarRow(
+                                label = "2. ${result.linkTypeLabel} Link",
+                                speedBps = netPeakBps,
+                                maxBps = maxStageBps,
+                                isLimiter = limitingStage == "LINK" && result.bottleneckStage != "HEALTHY",
+                                accentColor = if (limitingStage == "LINK" && result.bottleneckStage != "HEALTHY") pulseColors.checkpoint else MaterialTheme.colorScheme.primary
+                            )
+                            ProfilerStageBarRow(
+                                label = "3. Local Storage Write",
+                                speedBps = result.diskWriteBytesPerSec,
+                                maxBps = maxStageBps,
+                                isLimiter = limitingStage == "WRITE" && result.bottleneckStage != "HEALTHY",
+                                accentColor = if (limitingStage == "WRITE" && result.bottleneckStage != "HEALTHY") pulseColors.checkpoint else MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
 
                     // Primary Throughput Metrics (Tabular Monospace)
@@ -249,7 +337,7 @@ fun LinkBenchmarkDialog(
                             modifier = Modifier.weight(1f)
                         )
                         BenchmarkMetricBox(
-                            label = "Disk Write",
+                            label = "UFS Write",
                             value = NetworkUtils.formatSpeed(result.diskWriteBytesPerSec),
                             icon = Icons.Rounded.Storage,
                             modifier = Modifier.weight(1f)
@@ -527,5 +615,68 @@ private fun BenchmarkMetricBox(
                 overflow = TextOverflow.Ellipsis
             )
         }
+    }
+}
+
+@Composable
+private fun ProfilerStageBarRow(
+    label: String,
+    speedBps: Long,
+    maxBps: Long,
+    isLimiter: Boolean,
+    accentColor: androidx.compose.ui.graphics.Color
+) {
+    val fraction = if (maxBps > 0L) (speedBps.toFloat() / maxBps.toFloat()).coerceIn(0.06f, 1f) else 0f
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (isLimiter) FontWeight.Bold else FontWeight.Medium,
+                    color = if (isLimiter) accentColor else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (isLimiter) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = accentColor.copy(alpha = 0.16f)
+                    ) {
+                        Text(
+                            text = "BOTTLENECK",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = accentColor,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
+            Text(
+                text = if (speedBps > 0L) NetworkUtils.formatSpeed(speedBps) else "—",
+                style = MonoMetricStyle,
+                fontWeight = FontWeight.SemiBold,
+                color = if (isLimiter) accentColor else MaterialTheme.colorScheme.onSurface
+            )
+        }
+        LinearProgressIndicator(
+            progress = { fraction },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(8.dp)
+                .clip(RoundedCornerShape(999.dp)),
+            color = accentColor,
+            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+            strokeCap = StrokeCap.Round
+        )
     }
 }

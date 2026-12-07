@@ -83,8 +83,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.rounded.HealthAndSafety
 import com.example.model.DiscoveredDevice
 import com.example.network.NetworkUtils
+import com.example.root.AppRestoreHealthItem
 import com.example.root.AppSsaidBackupOptions
 import com.example.root.AppSsaidBackupRecord
 import com.example.root.AppSsaidJobOperation
@@ -97,6 +99,7 @@ import com.example.root.InstalledAppSsaidInfo
 import com.example.root.RemoteAppBackupEntry
 import com.example.root.RootAppSsaidBackupManager
 import com.example.root.RootAutoConnectState
+import com.example.ui.components.AppRestoreHealthDialog
 import com.example.ui.theme.MonoHeaderStyle
 import com.example.ui.theme.MonoMetricStyle
 import java.text.SimpleDateFormat
@@ -136,7 +139,10 @@ fun AppSsaidBackupTabSection(
     onQueueBackupsToSend: () -> Unit,
     onRebootDevice: () -> Unit,
     usbDrives: List<ExternalUsbDrive> = emptyList(),
-    onBackupToUsbDrive: (ExternalUsbDrive, List<InstalledAppSsaidInfo>, AppSsaidBackupOptions) -> Unit = { _, _, _ -> }
+    onBackupToUsbDrive: (ExternalUsbDrive, List<InstalledAppSsaidInfo>, AppSsaidBackupOptions) -> Unit = { _, _, _ -> },
+    healthItems: List<AppRestoreHealthItem> = emptyList(),
+    isRunningHealthCheck: Boolean = false,
+    onRunHealthCheck: (List<Pair<String, String>>, Boolean) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     var modeTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Backup, 1 = Restore
@@ -147,6 +153,7 @@ fun AppSsaidBackupTabSection(
     var deleteLocalCopyAfterPullRestore by rememberSaveable { mutableStateOf(true) }
     var deleteOnPeerAfterPushRestore by rememberSaveable { mutableStateOf(true) }
     var selectedRemotePullPkgs by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showAppHealthDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(autoConnectState.primaryIp, discoveredDevices, localUsbIp, userEditedPeerIp) {
         if (!userEditedPeerIp || targetPeerIp.isBlank()) {
@@ -1504,6 +1511,45 @@ fun AppSsaidBackupTabSection(
                         Text(
                             if (chosenBackups.isEmpty()) "Select Local Backups to Restore Here"
                             else "Restore ${chosenBackups.size} App(s) on This Phone (Same SSAID)"
+                        )
+                    }
+
+                    // Post-Restore App Health & Permission Smoke-Test trigger
+                    val healthTargetPairs = remember(chosenBackups, backups, installedApps) {
+                        when {
+                            chosenBackups.isNotEmpty() -> chosenBackups.map { it.packageName to it.label }
+                            backups.isNotEmpty() -> backups.map { it.packageName to it.label }
+                            else -> installedApps.take(25).map { it.packageName to it.label }
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showAppHealthDialog = true
+                            onRunHealthCheck(healthTargetPairs, false)
+                        },
+                        enabled = rootGranted && !isRestoreBusy && healthTargetPairs.isNotEmpty(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("open_app_health_smoke_test_button")
+                    ) {
+                        Icon(Icons.Rounded.HealthAndSafety, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        val targetLabel = when {
+                            chosenBackups.isNotEmpty() -> "${chosenBackups.size} Selected App(s)"
+                            backups.isNotEmpty() -> "${backups.size} Restored App(s)"
+                            else -> "Installed Apps"
+                        }
+                        Text("Health Smoke-Test ($targetLabel)")
+                    }
+
+                    if (showAppHealthDialog) {
+                        AppRestoreHealthDialog(
+                            items = healthItems,
+                            isRunning = isRunningHealthCheck,
+                            onRescan = { onRunHealthCheck(healthTargetPairs, false) },
+                            onAutoFixAll = { onRunHealthCheck(healthTargetPairs, true) },
+                            onDismiss = { showAppHealthDialog = false }
                         )
                     }
 
