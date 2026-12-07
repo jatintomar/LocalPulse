@@ -1381,7 +1381,7 @@ private fun FileProgressRow(
 
                 if (canCancel) {
                     IconButton(
-                        onClick = { onCancel?.invoke() },
+                        onClick = { onCancel.invoke() },
                         modifier = Modifier.testTag("cancel_single_file_button")
                     ) {
                         Icon(
