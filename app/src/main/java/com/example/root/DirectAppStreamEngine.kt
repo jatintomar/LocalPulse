@@ -82,7 +82,7 @@ data class DirectAppStreamState(
     val progressFraction: Float
         get() = when {
             expectedTotalBytes > 0L -> (bytesTransferred.toDouble() / expectedTotalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
-            totalApps > 0 -> (completedApps.toFloat() / totalApps.toFloat()).toFloat().coerceIn(0f, 1f)
+            totalApps > 0 -> (completedApps.toFloat() / totalApps.toFloat()).coerceIn(0f, 1f)
             else -> 0f
         }
 }
@@ -145,6 +145,7 @@ class DirectAppStreamEngine(
         private const val FRAME_WORKER_DIRECT_FILES = 11
         private const val FRAME_WORKER_FILE_CHUNK = 12
         private const val FRAME_DIRECT_FILES = 13
+        private const val FRAME_APP_COMMIT_LARGE = 14
 
         private const val ACK_APP_OK = 1
         private const val ACK_SESSION_DONE = 2
@@ -898,7 +899,7 @@ class DirectAppStreamEngine(
                             sourceDir = "/data/user/0/$pkg",
                             archiveName = "data.tar",
                             tarFlags = "cf",
-                            excludes = listOf("./cache", "./code_cache", "./lib", "./no_backup", "cache", "code_cache", "lib", "no_backup"),
+                            excludes = listOf("./cache", "./code_cache", "./lib", "./no_backup"),
                             stageLabel = "${app.label} • Streaming /data/data (POSIX tar)...",
                             onBytes = ::reportBytes
                         )
@@ -908,7 +909,7 @@ class DirectAppStreamEngine(
                             sourceDir = "/data/user_de/0/$pkg",
                             archiveName = "data_de.tar",
                             tarFlags = "cf",
-                            excludes = listOf("./cache", "./code_cache", "cache", "code_cache"),
+                            excludes = listOf("./cache", "./code_cache"),
                             stageLabel = "${app.label} • Streaming /data/user_de (POSIX tar)...",
                             onBytes = ::reportBytes
                         )
@@ -997,8 +998,15 @@ class DirectAppStreamEngine(
                         put("deltaMirrorFormat", true)
                     }.toString(2)
 
-                    out.writeByte(FRAME_APP_COMMIT)
-                    out.writeUTF(manifestJson)
+                    val manifestBytes = manifestJson.toByteArray(Charsets.UTF_8)
+                    if (manifestBytes.size <= 60_000) {
+                        out.writeByte(FRAME_APP_COMMIT)
+                        out.writeUTF(manifestJson)
+                    } else {
+                        out.writeByte(FRAME_APP_COMMIT_LARGE)
+                        out.writeInt(manifestBytes.size)
+                        out.write(manifestBytes)
+                    }
                     out.writeUTF(ssaidVal)
                     out.writeInt(apkCount)
                     out.flush()
@@ -1236,8 +1244,15 @@ class DirectAppStreamEngine(
                 put("includeExternalDataAndObb", bk.hasExternalData || bk.hasObb || bk.hasExternalMedia)
             }.toString(2)
 
-            out.writeByte(FRAME_APP_COMMIT)
-            out.writeUTF(manifestJson)
+            val manifestBytes = manifestJson.toByteArray(Charsets.UTF_8)
+            if (manifestBytes.size <= 60_000) {
+                out.writeByte(FRAME_APP_COMMIT)
+                out.writeUTF(manifestJson)
+            } else {
+                out.writeByte(FRAME_APP_COMMIT_LARGE)
+                out.writeInt(manifestBytes.size)
+                out.write(manifestBytes)
+            }
             out.writeUTF(ssaidVal)
             out.writeInt(apkCount)
             out.flush()
@@ -1276,7 +1291,11 @@ class DirectAppStreamEngine(
 
         _state.update { it.copy(currentStage = stageLabel) }
         val excludeArgs = excludes.joinToString(" ") { "--exclude=${rootManager.shellQuote(it)}" }
-        val tarCmd = "tar -$tarFlags - $excludeArgs -C $dirQ . 2>/dev/null || tar -$tarFlags - -C $dirQ . 2>/dev/null"
+        val tarCmd = if (excludes.isEmpty()) {
+            "tar -$tarFlags - -C $dirQ ."
+        } else {
+            "if tar --help 2>&1 | grep -q -- '--exclude'; then tar -$tarFlags - $excludeArgs -C $dirQ .; else tar -$tarFlags - -C $dirQ .; fi"
+        }
         val process = rootManager.buildRootProcess(tarCmd).start()
         var wroteHeader = false
         try {
@@ -1539,7 +1558,8 @@ class DirectAppStreamEngine(
                                 ack == ACK_BATCH_OK
                             }.getOrDefault(false)
                             if (!sentOk) {
-                                // Worker socket dropped (e.g., Wi-Fi blip) — fall back seamlessly to control stream!
+                                // Close dropped worker socket immediately so receiver doesn't stall waiting for remaining bytes
+                                runCatching { worker.socket.close() }
                                 fallbackTasks.add(task)
                                 break
                             }
@@ -1693,14 +1713,15 @@ class DirectAppStreamEngine(
             val inputStream = runCatching {
                 if (canReadDirect) FileInputStream(directFile)
                 else rootManager.openRootReadStream(rootFullPath)
-            }.getOrNull() ?: continue
-
-            targetOut.writeInt(relBytes.size)
-            targetOut.write(relBytes)
-            targetOut.writeLong(entry.mtimeSec)
-            targetOut.writeLong(actualSize)
+            }.getOrElse {
+                rootManager.openRootReadStream(rootFullPath)
+            }
 
             inputStream.use { fis ->
+                targetOut.writeInt(relBytes.size)
+                targetOut.write(relBytes)
+                targetOut.writeLong(entry.mtimeSec)
+                targetOut.writeLong(actualSize)
                 if (actualSize > 0L) {
                     copyExactBytesToOut(fis, targetOut, actualSize, copyBuf, onBytes)
                 }
@@ -1722,46 +1743,57 @@ class DirectAppStreamEngine(
     ) {
         if (cancelled) throw CancellationException("Cancelled")
         val cleanRel = stripe.relPath.trimStart('/')
-        targetOut.writeByte(FRAME_WORKER_FILE_CHUNK)
-        targetOut.writeUTF(pkgName)
-        targetOut.writeUTF(mirrorSubdir)
-        targetOut.writeUTF(cleanRel)
-        targetOut.writeLong(stripe.totalSize)
-        targetOut.writeLong(stripe.mtimeSec)
-        targetOut.writeLong(stripe.offset)
-        targetOut.writeLong(stripe.length)
-
         val directFile = File(emulatedBaseDir, cleanRel)
-        var remaining = stripe.length
-        if (directFile.isFile && directFile.canRead()) {
-            RandomAccessFile(directFile, "r").use { raf ->
-                raf.seek(stripe.offset)
-                while (remaining > 0L) {
-                    if (cancelled) throw CancellationException("Cancelled")
-                    val toRead = minOf(remaining, copyBuf.size.toLong()).toInt()
-                    val n = raf.read(copyBuf, 0, toRead)
-                    if (n <= 0) break
-                    targetOut.write(copyBuf, 0, n)
-                    remaining -= n
-                    onBytes(n.toLong())
-                }
-            }
-        } else {
+        val useDirectRaf = directFile.isFile && directFile.canRead()
+        val openedRaf: RandomAccessFile? = if (useDirectRaf) {
+            RandomAccessFile(directFile, "r")
+        } else null
+        val openedRoot: InputStream? = if (openedRaf == null) {
             val rootFullPath = "${sourceDir.trimEnd('/')}/$cleanRel"
-            rootManager.openRootReadStream(rootFullPath, offset = stripe.offset).use { ris ->
+            rootManager.openRootReadStream(rootFullPath, offset = stripe.offset)
+        } else null
+
+        try {
+            if (openedRaf != null) {
+                openedRaf.seek(stripe.offset)
+            }
+            targetOut.writeByte(FRAME_WORKER_FILE_CHUNK)
+            targetOut.writeUTF(pkgName)
+            targetOut.writeUTF(mirrorSubdir)
+            targetOut.writeUTF(cleanRel)
+            targetOut.writeLong(stripe.totalSize)
+            targetOut.writeLong(stripe.mtimeSec)
+            targetOut.writeLong(stripe.offset)
+            targetOut.writeLong(stripe.length)
+
+            var remaining = stripe.length
+            if (openedRaf != null) {
                 while (remaining > 0L) {
                     if (cancelled) throw CancellationException("Cancelled")
                     val toRead = minOf(remaining, copyBuf.size.toLong()).toInt()
-                    val n = ris.read(copyBuf, 0, toRead)
+                    val n = openedRaf.read(copyBuf, 0, toRead)
+                    if (n <= 0) break
+                    targetOut.write(copyBuf, 0, n)
+                    remaining -= n
+                    onBytes(n.toLong())
+                }
+            } else if (openedRoot != null) {
+                while (remaining > 0L) {
+                    if (cancelled) throw CancellationException("Cancelled")
+                    val toRead = minOf(remaining, copyBuf.size.toLong()).toInt()
+                    val n = openedRoot.read(copyBuf, 0, toRead)
                     if (n <= 0) break
                     targetOut.write(copyBuf, 0, n)
                     remaining -= n
                     onBytes(n.toLong())
                 }
             }
-        }
-        if (remaining > 0L) {
-            throw IllegalStateException("Unexpected EOF while streaming ${stripe.relPath} ($remaining bytes missing)")
+            if (remaining > 0L) {
+                throw IllegalStateException("Unexpected EOF while streaming ${stripe.relPath} ($remaining bytes missing)")
+            }
+        } finally {
+            runCatching { openedRaf?.close() }
+            runCatching { openedRoot?.close() }
         }
     }
 
@@ -2162,13 +2194,14 @@ class DirectAppStreamEngine(
         }
     }
 
-    private fun receiveDirectFileBatchFromStream(
+    private suspend fun receiveDirectFileBatchFromStream(
         inp: DataInputStream,
         copyBuf: ByteArray,
         mirrorEmulatedDir: File,
         mirrorRootPath: String,
         onBytes: (Long) -> Unit
     ) {
+        val rootMtimeFixes = ArrayList<Pair<String, Long>>()
         while (true) {
             val relLen = inp.readInt()
             if (relLen <= 0) break
@@ -2192,12 +2225,29 @@ class DirectAppStreamEngine(
                 }
             }
             if (mtimeSec > 0L) {
-                runCatching { File(mirrorEmulatedDir, relPath).setLastModified(mtimeSec * 1000L) }
+                val applied = runCatching { File(mirrorEmulatedDir, relPath).setLastModified(mtimeSec * 1000L) }.getOrDefault(false)
+                if (!applied) {
+                    rootMtimeFixes.add("${mirrorRootPath.trimEnd('/')}/$relPath" to mtimeSec)
+                }
+            }
+        }
+        if (rootMtimeFixes.isNotEmpty()) {
+            val scriptFile = File(context.cacheDir, "lp_app_mt_${android.os.Process.myPid()}_${System.nanoTime()}.sh")
+            try {
+                scriptFile.bufferedWriter(Charsets.UTF_8).use { w ->
+                    for ((fullPath, mt) in rootMtimeFixes) {
+                        w.write("touch -d \"@$mt\" ${rootManager.shellQuote(fullPath)} 2>/dev/null || true\n")
+                    }
+                }
+                scriptFile.setReadable(true, false)
+                rootManager.runRootCommand("sh ${rootManager.shellQuote(scriptFile.absolutePath)}", timeoutSeconds = 45)
+            } finally {
+                runCatching { scriptFile.delete() }
             }
         }
     }
 
-    private fun receiveFileChunkStripeFromStream(
+    private suspend fun receiveFileChunkStripeFromStream(
         inp: DataInputStream,
         copyBuf: ByteArray,
         mirrorEmulatedDir: File,
@@ -2235,16 +2285,25 @@ class DirectAppStreamEngine(
                 }
             }
             if (mtimeSec > 0L && offset + chunkLen >= totalSize) {
-                runCatching { targetFile.setLastModified(mtimeSec * 1000L) }
+                val applied = runCatching { targetFile.setLastModified(mtimeSec * 1000L) }.getOrDefault(false)
+                if (!applied) {
+                    val fullRootPath = "${mirrorRootPath.trimEnd('/')}/$relPath"
+                    rootManager.runRootCommand("touch -d \"@$mtimeSec\" ${rootManager.shellQuote(fullRootPath)} 2>/dev/null || true", timeoutSeconds = 6)
+                }
             }
             return
         }
 
         // Root dd fallback if emulated path isn't directly writable
-        val fullRootPath = "$mirrorRootPath/$relPath"
+        val fullRootPath = "${mirrorRootPath.trimEnd('/')}/$relPath"
         val parentRoot = fullRootPath.substringBeforeLast('/')
-        val seekBlocks = offset / 65536L
-        val ddCmd = "mkdir -p ${rootManager.shellQuote(parentRoot)} && dd of=${rootManager.shellQuote(fullRootPath)} bs=65536 seek=$seekBlocks conv=notrunc 2>/dev/null"
+        val blockSize = when {
+            offset % 65536L == 0L -> 65536L
+            offset % 4096L == 0L -> 4096L
+            else -> 1L
+        }
+        val seekBlocks = offset / blockSize
+        val ddCmd = "mkdir -p ${rootManager.shellQuote(parentRoot)} && dd of=${rootManager.shellQuote(fullRootPath)} bs=$blockSize seek=$seekBlocks conv=notrunc 2>/dev/null"
         val proc = rootManager.buildRootProcess(ddCmd).start()
         try {
             BufferedOutputStream(proc.outputStream, STREAM_BUF_BYTES).use { out ->
@@ -2259,8 +2318,14 @@ class DirectAppStreamEngine(
                 }
                 out.flush()
             }
+            val exitCode = proc.waitFor()
+            if (exitCode != 0) {
+                throw IllegalStateException("Root chunk write failed for $relPath (exit $exitCode)")
+            }
+            if (mtimeSec > 0L && offset + chunkLen >= totalSize) {
+                rootManager.runRootCommand("touch -d \"@$mtimeSec\" ${rootManager.shellQuote(fullRootPath)} 2>/dev/null || true", timeoutSeconds = 6)
+            }
         } finally {
-            runCatching { proc.waitFor() }
             runCatching { proc.destroy() }
         }
     }
@@ -2540,7 +2605,9 @@ class DirectAppStreamEngine(
                         val mirrorSubdir = inp.readUTF().trim()
                         require(ALLOWED_MIRROR_SUBDIRS.contains(mirrorSubdir)) { "Invalid mirror subdir: $mirrorSubdir" }
                         val mirrorDir = "$currentStagingRootPath/$mirrorSubdir"
-                        val mirrorEmulatedDir = File("${RootAppSsaidBackupManager.APP_BACKUPS_SDCARD_PATH}/$currentPkg/$mirrorSubdir")
+                        val stagingEmulated = currentStagingEmulatedDir
+                            ?: File("${RootAppSsaidBackupManager.APP_BACKUPS_SDCARD_PATH}/$currentPkg")
+                        val mirrorEmulatedDir = File(stagingEmulated, mirrorSubdir)
                         _state.update { it.copy(currentStage = "$currentLabel • Writing ($mirrorSubdir)...") }
                         receiveDirectFileBatchFromStream(
                             inp = inp,
@@ -2551,8 +2618,15 @@ class DirectAppStreamEngine(
                         )
                     }
 
-                    FRAME_APP_COMMIT -> {
-                        val manifestJson = inp.readUTF()
+                    FRAME_APP_COMMIT, FRAME_APP_COMMIT_LARGE -> {
+                        val manifestJson = if (frameType == FRAME_APP_COMMIT_LARGE) {
+                            val jsonLen = inp.readInt().coerceIn(0, 16 * 1024 * 1024)
+                            val bytes = ByteArray(jsonLen)
+                            if (jsonLen > 0) inp.readFully(bytes)
+                            String(bytes, Charsets.UTF_8)
+                        } else {
+                            inp.readUTF()
+                        }
                         val ssaidVal = inp.readUTF()
                         inp.readInt() // apkCount
 

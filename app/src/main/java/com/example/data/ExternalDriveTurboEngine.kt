@@ -640,10 +640,17 @@ class ExternalDriveTurboEngine(
                 )
                 rm.runRootCommand("sync", timeoutSeconds = 60)
                 if (!isDestExternal) {
+                    val destQ = rm.shellQuote(destRootPath)
                     rm.runRootCommand(
-                        "chown -R media_rw:media_rw ${rm.shellQuote(destRootPath)} >/dev/null 2>&1 || true",
-                        timeoutSeconds = 20
+                        """
+                        chown -R 1023:1023 $destQ >/dev/null 2>&1 || chown -R media_rw:media_rw $destQ >/dev/null 2>&1 || true
+                        find $destQ -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 $destQ >/dev/null 2>&1 || true
+                        find $destQ -type f -exec chmod 0660 {} + 2>/dev/null || true
+                        restorecon -RF $destQ >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 $destQ >/dev/null 2>&1 || true
+                        """.trimIndent(),
+                        timeoutSeconds = 40
                     )
+                    rm.scanRestoredPathsWithMediaStore(listOf(destRootPath))
                 }
 
                 val doneAt = System.currentTimeMillis()
@@ -988,16 +995,19 @@ class ExternalDriveTurboEngine(
             if (createdDirs.add(parent)) {
                 sb.append("mkdir -p ").append(rm.shellQuote(parent)).append('\n')
             }
+            val dstQ = rm.shellQuote(dst)
+            val srcQ = rm.shellQuote(src)
             // cp -f uses kernel copy_file_range/sendfile in Android toybox!
-            sb.append("cp -f ").append(rm.shellQuote(src)).append(' ').append(rm.shellQuote(dst)).append(" || exit 1\n")
+            sb.append("cp -f ").append(srcQ).append(' ').append(dstQ).append(" || exit 1\n")
             if (!isDestExternal) {
-                sb.append("touch -r ").append(rm.shellQuote(src)).append(' ').append(rm.shellQuote(dst)).append(" 2>/dev/null || true\n")
+                sb.append("touch -r ").append(srcQ).append(' ').append(dstQ).append(" 2>/dev/null || true\n")
             }
         }
         val b64 = Base64.encodeToString(sb.toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         val tmpScript = "/data/local/tmp/lp_otg_batch_${android.os.Process.myPid()}_${System.nanoTime()}.sh"
+        val tmpQ = rm.shellQuote(tmpScript)
         val res = rm.runRootCommand(
-            "echo '$b64' | base64 -d > '$tmpScript' && sh '$tmpScript'; RC=\$?; rm -f '$tmpScript'; exit \$RC",
+            "printf '%s' ${rm.shellQuote(b64)} | base64 -d > $tmpQ && sh $tmpQ; RC=\$?; rm -f $tmpQ; exit \$RC",
             timeoutSeconds = 300
         )
         return res.exitCode == 0
@@ -1147,7 +1157,10 @@ class ExternalDriveTurboEngine(
         if (commitRes.exitCode != 0) return FileCopyOutcome.FAILED
 
         if (!isDestExternal) {
-            rm.runRootCommand("chown media_rw:media_rw $dstQ 2>/dev/null || true", timeoutSeconds = 5)
+            rm.runRootCommand(
+                "chown 1023:1023 $dstQ >/dev/null 2>&1 || chown media_rw:media_rw $dstQ >/dev/null 2>&1 || true; chmod 0660 $dstQ >/dev/null 2>&1 || true; restorecon $dstQ >/dev/null 2>&1 || true",
+                timeoutSeconds = 5
+            )
         }
 
         return when {

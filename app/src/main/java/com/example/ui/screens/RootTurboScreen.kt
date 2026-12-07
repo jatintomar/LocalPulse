@@ -753,7 +753,7 @@ fun RootTurboScreen(
                             onToggleUsbTethering = onToggleUsbTethering,
                             onToggleDirectUsbNcm = onToggleDirectUsbNcm,
                             onToggleReceiver = onToggleReceiver,
-                            onOpenGuide = { activeTab = 2 },
+                            onOpenGuide = { activeTab = 3 },
                             showRestoreCardInside = !hasReceivedCloneData,
                             localPulseRestoreStatus = localPulseRestoreStatus,
                             isRestoringLocalPulse = isRestoringLocalPulse,

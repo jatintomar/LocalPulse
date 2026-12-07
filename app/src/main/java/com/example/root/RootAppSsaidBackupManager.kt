@@ -405,8 +405,10 @@ class RootAppSsaidBackupManager(
                     APK_KB=${'$'}(du -sk "${'$'}APK_DIR" 2>/dev/null | awk '{print $1}')
                 fi
                 DATA_KB=0
-                if [ -d "/data/data/${'$'}pkg" ]; then
-                    DATA_KB=${'$'}(du -sk "/data/data/${'$'}pkg" 2>/dev/null | awk '{print $1}')
+                if [ -d "/data/user/0/${'$'}pkg" ]; then
+                    DATA_KB=${'$'}(du -sk "/data/user/0/${'$'}pkg" 2>/dev/null | awk '{print $1}')
+                elif [ -d "/data/data/${'$'}pkg" ]; then
+                    DATA_KB=${'$'}(du -skL "/data/data/${'$'}pkg" 2>/dev/null | awk '{print $1}')
                 fi
                 EXT_KB=0
                 if [ -d "/data/media/0/Android/data/${'$'}pkg" ]; then
@@ -742,6 +744,8 @@ class RootAppSsaidBackupManager(
             (emulatedDstRoot.isDirectory || emulatedDstRoot.mkdirs()) &&
             emulatedDstRoot.canWrite()
 
+        val pendingMtimeFixes = ConcurrentLinkedQueue<Pair<String, Long>>()
+
         if (canTryDirectNio) {
             val directQueue = ConcurrentLinkedQueue<Triple<String, Long, Long>>(toCopy)
             val nioWorkers = minOf(4, toCopy.size.coerceAtLeast(1))
@@ -770,7 +774,8 @@ class RootAppSsaidBackupManager(
                                     }
                                 }
                                 if (mtimeSec > 0L) {
-                                    dstFile.setLastModified(mtimeSec * 1000L)
+                                    val applied = runCatching { dstFile.setLastModified(mtimeSec * 1000L) }.getOrDefault(false)
+                                    if (!applied) pendingMtimeFixes.add(rel to mtimeSec)
                                 }
                                 copiedFilesAtomic.incrementAndGet()
                                 copiedBytesAtomic.addAndGet(if (fileBytes > 0L) fileBytes else expectedSz)
@@ -782,6 +787,22 @@ class RootAppSsaidBackupManager(
                         }
                     }
                 }.awaitAll()
+            }
+            if (pendingMtimeFixes.isNotEmpty()) {
+                val cleanDst = dstDir.trimEnd('/')
+                val mtimeScript = File(context.cacheDir, "lp_dm_mt_${android.os.Process.myPid()}_${System.nanoTime()}.sh")
+                try {
+                    mtimeScript.bufferedWriter(Charsets.UTF_8).use { w ->
+                        for ((rel, mtSec) in pendingMtimeFixes) {
+                            val qTarget = rootManager.shellQuote("$cleanDst/$rel")
+                            w.write("touch -d \"@$mtSec\" $qTarget 2>/dev/null || true\n")
+                        }
+                    }
+                    mtimeScript.setReadable(true, false)
+                    rootManager.runRootCommand("sh ${rootManager.shellQuote(mtimeScript.absolutePath)}", timeoutSeconds = 60)
+                } finally {
+                    runCatching { mtimeScript.delete() }
+                }
             }
         } else {
             rootFallbackQueue.addAll(toCopy)
@@ -821,32 +842,44 @@ class RootAppSsaidBackupManager(
                             val listQ = rootManager.shellQuote(listFile.absolutePath)
                             try {
                                 val cmd = """
-                                    (cd $srcQ && tar -cf - -T $listQ 2>/dev/null) | tar -$tarExtractFlags - -C $dstQ 2>/dev/null || true
+                                    SRC_BASE=$srcQ
+                                    DST_BASE=$dstQ
+                                    (cd "${'$'}SRC_BASE" && tar -cf - -T $listQ 2>/dev/null) | tar -$tarExtractFlags - -C "${'$'}DST_BASE" 2>/dev/null || true
                                     MISS_CNT=0
+                                    OK_BYTES=0
                                     while IFS= read -r rel; do
                                         [ -z "${'$'}rel" ] && continue
-                                        if [ ! -e "$dstDir/${'$'}rel" ] && [ -e "$srcDir/${'$'}rel" ]; then
-                                            mkdir -p "$dstDir/${'$'}(dirname "${'$'}rel")" 2>/dev/null || true
-                                            if ! cp $cpFlags "$srcDir/${'$'}rel" "$dstDir/${'$'}rel" 2>/dev/null; then
+                                        if [ ! -e "${'$'}DST_BASE/${'$'}rel" ] && [ -e "${'$'}SRC_BASE/${'$'}rel" ]; then
+                                            mkdir -p "${'$'}DST_BASE/${'$'}(dirname "${'$'}rel")" 2>/dev/null || true
+                                            if ! cp $cpFlags "${'$'}SRC_BASE/${'$'}rel" "${'$'}DST_BASE/${'$'}rel" 2>/dev/null; then
                                                 MISS_CNT=${'$'}((MISS_CNT + 1))
+                                                continue
                                             fi
                                         fi
+                                        if [ -e "${'$'}DST_BASE/${'$'}rel" ]; then
+                                            FSZ=${'$'}(stat -c '%s' "${'$'}DST_BASE/${'$'}rel" 2>/dev/null || echo 0)
+                                            OK_BYTES=${'$'}((OK_BYTES + ${'$'}{FSZ:-0}))
+                                        fi
                                     done < $listQ
-                                    echo "DM_MISS=${'$'}MISS_CNT"
+                                    echo "DM_MISS=${'$'}MISS_CNT|${'$'}OK_BYTES"
                                 """.trimIndent()
                                 val r = rootManager.runRootCommand(cmd, timeoutSeconds = 600)
-                                val miss = r.stdout.lines()
+                                val dmLine = r.stdout.lines()
                                     .firstOrNull { it.startsWith("DM_MISS=") }
-                                    ?.removePrefix("DM_MISS=")?.trim()?.toIntOrNull()
+                                    ?.removePrefix("DM_MISS=")
+                                    ?.split('|')
+                                val miss = dmLine?.getOrNull(0)?.trim()?.toIntOrNull()
                                     ?: if (r.isSuccess) 0 else paths.size
+                                val exactOkBytes = dmLine?.getOrNull(1)?.trim()?.toLongOrNull()
                                 if (miss > 0) {
                                     failedFilesAtomic.addAndGet(miss)
                                 }
                                 val okInBatch = (paths.size - miss).coerceAtLeast(0)
                                 copiedFilesAtomic.addAndGet(okInBatch)
-                                if (okInBatch > 0) {
-                                    copiedBytesAtomic.addAndGet(bytesInBatch)
-                                    onBytesCopied(bytesInBatch)
+                                val deltaBytes = if (miss == 0) bytesInBatch else (exactOkBytes ?: 0L)
+                                if (deltaBytes > 0L) {
+                                    copiedBytesAtomic.addAndGet(deltaBytes)
+                                    onBytesCopied(deltaBytes)
                                 }
                             } finally {
                                 runCatching { listFile.delete() }
@@ -1134,7 +1167,7 @@ class RootAppSsaidBackupManager(
         options: AppSsaidBackupOptions,
         destBaseRoot: String = APP_BACKUPS_ROOT,
         liveSsaidMap: Map<String, String>,
-        isExternalFs: Boolean = !destBaseRoot.startsWith("/data/media/0"),
+        isExternalFs: Boolean = !destBaseRoot.startsWith("/data/media/0") && !destBaseRoot.startsWith("/storage/emulated/"),
         onBytesCopied: (Long) -> Unit = {},
         onDetailLog: (String) -> Unit = {}
     ): Pair<Boolean, DeltaMirrorResult> = withContext(Dispatchers.IO) {
@@ -1226,7 +1259,7 @@ class RootAppSsaidBackupManager(
                 appendLine("  if [ -n \"\$(ls -A \"\${CE_SRC}\" 2>/dev/null)\" ]; then")
                 appendLine("    OUT_CE=$destQ/data.$ceExt")
                 appendLine("    TMP_CE=\"\${OUT_CE}.lp_tmp\"")
-                appendLine("    (cd \"\${CE_SRC}\" && tar --numeric-owner $ceFlag \"\${TMP_CE}\" --exclude='./cache' --exclude='./code_cache' --exclude='./lib' --exclude='./no_backup' . 2>/dev/null || cd \"\${CE_SRC}\" && tar $ceFlag \"\${TMP_CE}\" --exclude='cache' --exclude='code_cache' --exclude='lib' --exclude='no_backup' .)")
+                appendLine("    (cd \"\${CE_SRC}\" && { tar --numeric-owner $ceFlag \"\${TMP_CE}\" --exclude='./cache' --exclude='./code_cache' --exclude='./lib' --exclude='./no_backup' . 2>/dev/null || { rm -f \"\${TMP_CE}\" >/dev/null 2>&1 || true; tar $ceFlag \"\${TMP_CE}\" --exclude='./cache' --exclude='./code_cache' --exclude='./lib' --exclude='./no_backup' .; }; })")
                 appendLine("    RC=\$?")
                 appendLine("    if [ \$RC -ne 0 ] || [ ! -s \"\${TMP_CE}\" ]; then")
                 appendLine("      rm -f \"\${TMP_CE}\" >/dev/null 2>&1 || true")
@@ -1247,7 +1280,7 @@ class RootAppSsaidBackupManager(
                 appendLine("  fi")
                 appendLine("  OUT_DE=$destQ/data_de.$ceExt")
                 appendLine("  TMP_DE=\"\${OUT_DE}.lp_tmp\"")
-                appendLine("  (cd \"\${DE_SRC}\" && tar --numeric-owner $ceFlag \"\${TMP_DE}\" --exclude='./cache' --exclude='./code_cache' . 2>/dev/null || cd \"\${DE_SRC}\" && tar $ceFlag \"\${TMP_DE}\" --exclude='cache' --exclude='code_cache' .)")
+                appendLine("  (cd \"\${DE_SRC}\" && { tar --numeric-owner $ceFlag \"\${TMP_DE}\" --exclude='./cache' --exclude='./code_cache' . 2>/dev/null || { rm -f \"\${TMP_DE}\" >/dev/null 2>&1 || true; tar $ceFlag \"\${TMP_DE}\" --exclude='./cache' --exclude='./code_cache' .; }; })")
                 appendLine("  RC=\$?")
                 appendLine("  if [ \$RC -ne 0 ] || [ ! -s \"\${TMP_DE}\" ]; then")
                 appendLine("    rm -f \"\${TMP_DE}\" >/dev/null 2>&1 || true")
@@ -1866,20 +1899,27 @@ class RootAppSsaidBackupManager(
                             }
 
                             if (options.restoreUserData && (backup.hasUserData || backup.hasDeData)) {
+                                appendLine("TAR_NSO=\"\"")
+                                appendLine("if tar --help 2>&1 | grep -q -- 'no-same-owner'; then TAR_NSO=\"--no-same-owner\"; fi")
                                 appendLine("if [ -n \"\${UID_VAL}\" ] && [ \"\${UID_VAL}\" -gt 0 ] 2>/dev/null; then")
                                 appendLine("  if [ -f $srcQ/data.tar.gz ] || [ -f $srcQ/data.tar ] || [ -d $srcQ/mirror_data ]; then")
                                 appendLine("    mkdir -p \"\${DATA_TARGET}\"")
                                 appendLine("    CE_CTX=\$(ls -Zd \"\${DATA_TARGET}\" 2>/dev/null | awk '{print \$1}')")
-                                appendLine("    find \"\${DATA_TARGET}\" -mindepth 1 -maxdepth 1 ! -name 'lib' -exec rm -rf {} + 2>/dev/null || true")
+                                appendLine("    CE_STAGE=\"\${DATA_TARGET}.lp_stage\"")
+                                appendLine("    rm -rf \"\${CE_STAGE}\" >/dev/null 2>&1 || true")
+                                appendLine("    mkdir -p \"\${CE_STAGE}\"")
                                 appendLine("    TAR_RC=0")
                                 appendLine("    if [ -f $srcQ/data.tar.gz ]; then")
-                                appendLine("      tar --no-same-owner --exclude='./lib' --exclude='lib' -xpzf $srcQ/data.tar.gz -C \"\${DATA_TARGET}\" 2>/dev/null || tar --exclude='./lib' --exclude='lib' -xpzf $srcQ/data.tar.gz -C \"\${DATA_TARGET}\"; TAR_RC=\$?")
+                                appendLine("      tar \${TAR_NSO} --exclude='./lib' -xpzf $srcQ/data.tar.gz -C \"\${CE_STAGE}\"; TAR_RC=\$?")
                                 appendLine("    elif [ -f $srcQ/data.tar ]; then")
-                                appendLine("      tar --no-same-owner --exclude='./lib' --exclude='lib' -xpf $srcQ/data.tar -C \"\${DATA_TARGET}\" 2>/dev/null || tar --exclude='./lib' --exclude='lib' -xpf $srcQ/data.tar -C \"\${DATA_TARGET}\"; TAR_RC=\$?")
+                                appendLine("      tar \${TAR_NSO} --exclude='./lib' -xpf $srcQ/data.tar -C \"\${CE_STAGE}\"; TAR_RC=\$?")
                                 appendLine("    else")
-                                appendLine("      (cd $srcQ/mirror_data && tar -cf - .) | (tar --no-same-owner --exclude='./lib' --exclude='lib' -xpf - -C \"\${DATA_TARGET}\" 2>/dev/null || tar --exclude='./lib' --exclude='lib' -xpf - -C \"\${DATA_TARGET}\"); TAR_RC=\$?")
+                                appendLine("      (cd $srcQ/mirror_data && tar -cf - .) | tar \${TAR_NSO} --exclude='./lib' -xpf - -C \"\${CE_STAGE}\"; TAR_RC=\$?")
                                 appendLine("    fi")
-                                appendLine("    if [ \$TAR_RC -ne 0 ]; then echo \"ERR:Private data extraction failed (exit \$TAR_RC)\"; exit 1; fi")
+                                appendLine("    if [ \$TAR_RC -ne 0 ]; then rm -rf \"\${CE_STAGE}\" >/dev/null 2>&1 || true; echo \"ERR:Private data extraction failed (exit \$TAR_RC)\"; exit 1; fi")
+                                appendLine("    find \"\${DATA_TARGET}\" -mindepth 1 -maxdepth 1 ! -name 'lib' -exec rm -rf {} + 2>/dev/null || true")
+                                appendLine("    (cd \"\${CE_STAGE}\" && for e in * .[!.]* ..?*; do [ -e \"\${e}\" ] || [ -L \"\${e}\" ] || continue; [ \"\${e}\" = 'lib' ] && continue; mv -f \"\${e}\" \"\${DATA_TARGET}/\"; done)")
+                                appendLine("    rm -rf \"\${CE_STAGE}\" >/dev/null 2>&1 || true")
                                 appendLine("    chown -R \"\${UID_VAL}:\${UID_VAL}\" \"\${DATA_TARGET}\" 2>/dev/null || true")
                                 appendLine("    if [ -n \"\${CE_CTX}\" ] && echo \"\${CE_CTX}\" | grep -qE 'app_data_file|privapp_data_file'; then")
                                 appendLine("      chcon -R \"\${CE_CTX}\" \"\${DATA_TARGET}\" >/dev/null 2>&1 || restorecon -RF \"\${DATA_TARGET}\" >/dev/null 2>&1 || true")
@@ -1893,16 +1933,21 @@ class RootAppSsaidBackupManager(
                                 appendLine("  DE_TARGET=\"/data/user_de/0/$pkg\"")
                                 appendLine("  mkdir -p \"\${DE_TARGET}\"")
                                 appendLine("  DE_CTX=\$(ls -Zd \"\${DE_TARGET}\" 2>/dev/null | awk '{print \$1}')")
-                                appendLine("  find \"\${DE_TARGET}\" -mindepth 1 -maxdepth 1 ! -name 'lib' -exec rm -rf {} + 2>/dev/null || true")
+                                appendLine("  DE_STAGE=\"\${DE_TARGET}.lp_stage\"")
+                                appendLine("  rm -rf \"\${DE_STAGE}\" >/dev/null 2>&1 || true")
+                                appendLine("  mkdir -p \"\${DE_STAGE}\"")
                                 appendLine("  DE_RC=0")
                                 appendLine("  if [ -f $srcQ/data_de.tar.gz ]; then")
-                                appendLine("    tar --no-same-owner --exclude='./lib' --exclude='lib' -xpzf $srcQ/data_de.tar.gz -C \"\${DE_TARGET}\" 2>/dev/null || tar --exclude='./lib' --exclude='lib' -xpzf $srcQ/data_de.tar.gz -C \"\${DE_TARGET}\"; DE_RC=\$?")
+                                appendLine("    tar \${TAR_NSO} --exclude='./lib' -xpzf $srcQ/data_de.tar.gz -C \"\${DE_STAGE}\"; DE_RC=\$?")
                                 appendLine("  elif [ -f $srcQ/data_de.tar ]; then")
-                                appendLine("    tar --no-same-owner --exclude='./lib' --exclude='lib' -xpf $srcQ/data_de.tar -C \"\${DE_TARGET}\" 2>/dev/null || tar --exclude='./lib' --exclude='lib' -xpf $srcQ/data_de.tar -C \"\${DE_TARGET}\"; DE_RC=\$?")
+                                appendLine("    tar \${TAR_NSO} --exclude='./lib' -xpf $srcQ/data_de.tar -C \"\${DE_STAGE}\"; DE_RC=\$?")
                                 appendLine("  else")
-                                appendLine("    (cd $srcQ/mirror_data_de && tar -cf - .) | (tar --no-same-owner --exclude='./lib' --exclude='lib' -xpf - -C \"\${DE_TARGET}\" 2>/dev/null || tar --exclude='./lib' --exclude='lib' -xpf - -C \"\${DE_TARGET}\"); DE_RC=\$?")
+                                appendLine("    (cd $srcQ/mirror_data_de && tar -cf - .) | tar \${TAR_NSO} --exclude='./lib' -xpf - -C \"\${DE_STAGE}\"; DE_RC=\$?")
                                 appendLine("  fi")
-                                appendLine("  if [ \$DE_RC -ne 0 ]; then echo \"ERR:DE data extraction failed (exit \$DE_RC)\"; exit 1; fi")
+                                appendLine("  if [ \$DE_RC -ne 0 ]; then rm -rf \"\${DE_STAGE}\" >/dev/null 2>&1 || true; echo \"ERR:DE data extraction failed (exit \$DE_RC)\"; exit 1; fi")
+                                appendLine("  find \"\${DE_TARGET}\" -mindepth 1 -maxdepth 1 ! -name 'lib' -exec rm -rf {} + 2>/dev/null || true")
+                                appendLine("  (cd \"\${DE_STAGE}\" && for e in * .[!.]* ..?*; do [ -e \"\${e}\" ] || [ -L \"\${e}\" ] || continue; [ \"\${e}\" = 'lib' ] && continue; mv -f \"\${e}\" \"\${DE_TARGET}/\"; done)")
+                                appendLine("  rm -rf \"\${DE_STAGE}\" >/dev/null 2>&1 || true")
                                 appendLine("  chown -R \"\${UID_VAL}:\${UID_VAL}\" \"\${DE_TARGET}\" 2>/dev/null || true")
                                 appendLine("  if [ -n \"\${DE_CTX}\" ] && echo \"\${DE_CTX}\" | grep -qE 'app_data_file|privapp_data_file'; then")
                                 appendLine("    chcon -R \"\${DE_CTX}\" \"\${DE_TARGET}\" >/dev/null 2>&1 || restorecon -RF \"\${DE_TARGET}\" >/dev/null 2>&1 || true")

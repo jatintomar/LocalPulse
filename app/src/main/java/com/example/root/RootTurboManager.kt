@@ -1587,14 +1587,15 @@ class RootTurboManager(private val context: Context) {
         }
 
         val script = buildString {
-            appendLine("HAD_DIR=0; if [ -d $qDir ]; then HAD_DIR=1; fi")
-            appendLine("mkdir -p $qDir || exit 1")
+            appendLine("DIR_PATH=$qDir")
+            appendLine("HAD_DIR=0; if [ -d \"\${DIR_PATH}\" ]; then HAD_DIR=1; fi")
+            appendLine("mkdir -p \"\${DIR_PATH}\" || exit 1")
             appendLine("STEM=$qStem; EXT=$qExt")
-            appendLine("TARGET=$qDir/$qName")
+            appendLine("TARGET=\"\${DIR_PATH}/\"$qName")
             appendLine("if [ -e \"${'$'}TARGET\" ]; then")
             appendLine("    IDX=1")
-            appendLine("    while [ -e \"$qDir/${'$'}{STEM} (${'$'}{IDX})${'$'}{EXT}\" ]; do IDX=${'$'}((IDX + 1)); done")
-            appendLine("    TARGET=\"$qDir/${'$'}{STEM} (${'$'}{IDX})${'$'}{EXT}\"")
+            appendLine("    while [ -e \"\${DIR_PATH}/${'$'}{STEM} (${'$'}{IDX})${'$'}{EXT}\" ]; do IDX=${'$'}((IDX + 1)); done")
+            appendLine("    TARGET=\"\${DIR_PATH}/${'$'}{STEM} (${'$'}{IDX})${'$'}{EXT}\"")
             appendLine("fi")
             appendLine("cp -f $qSrc \"${'$'}TARGET\" || exit 2")
             appendLine("chmod 0660 \"${'$'}TARGET\" >/dev/null 2>&1 || true")
@@ -1796,8 +1797,16 @@ class RootTurboManager(private val context: Context) {
                 K=${'$'}(du -sk /data/media/0/Android/media/com.whatsapp 2>/dev/null | awk '{print $1}')
                 WA_KB=${'$'}((WA_KB + ${'$'}{K:-0}))
             fi
+            if [ -d /data/media/0/Android/media/com.whatsapp.w4b ]; then
+                K=${'$'}(du -sk /data/media/0/Android/media/com.whatsapp.w4b 2>/dev/null | awk '{print $1}')
+                WA_KB=${'$'}((WA_KB + ${'$'}{K:-0}))
+            fi
             if [ -d /data/media/0/WhatsApp ]; then
                 K=${'$'}(du -sk /data/media/0/WhatsApp 2>/dev/null | awk '{print $1}')
+                WA_KB=${'$'}((WA_KB + ${'$'}{K:-0}))
+            fi
+            if [ -d "/data/media/0/WhatsApp Business" ]; then
+                K=${'$'}(du -sk "/data/media/0/WhatsApp Business" 2>/dev/null | awk '{print $1}')
                 WA_KB=${'$'}((WA_KB + ${'$'}{K:-0}))
             fi
             INTERNAL_KB=${'$'}(( ${'$'}{TOTAL_MEDIA_KB:-0} - ADATA_KB - WA_KB ))
@@ -1822,8 +1831,11 @@ class RootTurboManager(private val context: Context) {
                         K=${'$'}(du -sk "${'$'}DIR" 2>/dev/null | awk '{print $1}')
                         APPS_KB=${'$'}((APPS_KB + ${'$'}{K:-0}))
                     fi
-                    if [ -d "/data/data/${'$'}pkg" ]; then
-                        DK=${'$'}(du -sk "/data/data/${'$'}pkg" 2>/dev/null | awk '{print $1}')
+                    if [ -d "/data/user/0/${'$'}pkg" ]; then
+                        DK=${'$'}(du -sk "/data/user/0/${'$'}pkg" 2>/dev/null | awk '{print $1}')
+                        APPS_KB=${'$'}((APPS_KB + ${'$'}{DK:-0}))
+                    elif [ -d "/data/data/${'$'}pkg" ]; then
+                        DK=${'$'}(du -skL "/data/data/${'$'}pkg" 2>/dev/null | awk '{print $1}')
                         APPS_KB=${'$'}((APPS_KB + ${'$'}{DK:-0}))
                     fi
                 done
@@ -1875,7 +1887,7 @@ class RootTurboManager(private val context: Context) {
             echo "EXISTS=1"
             echo "HAS_ADATA=${'$'}([ -d "$base/Android/data" ] && echo 1 || echo 0)"
             echo "HAS_AOBB=${'$'}([ -d "$base/Android/obb" ] && echo 1 || echo 0)"
-            echo "HAS_WA=${'$'}(( [ -d "$base/Android/media/com.whatsapp" ] || [ -d "$base/WhatsApp" ] ) && echo 1 || echo 0)"
+            echo "HAS_WA=${'$'}(( [ -d "$base/Android/media/com.whatsapp" ] || [ -d "$base/Android/media/com.whatsapp.w4b" ] || [ -d "$base/WhatsApp" ] || [ -d "$base/WhatsApp Business" ] ) && echo 1 || echo 0)"
             echo "HAS_APPS=${'$'}([ -d "$base/Apps" ] && echo 1 || echo 0)"
             KB=${'$'}(du -sk "$base" 2>/dev/null | awk '{print $1}')
             FILES=${'$'}(find "$base" -type f 2>/dev/null | wc -l)
@@ -1920,24 +1932,37 @@ class RootTurboManager(private val context: Context) {
         val liveEmulatedRoot = File("/storage/emulated/0")
         val lpEmulatedRoot = File(liveEmulatedRoot, "LocalPulse")
         val normalRestoredTopDirs = ArrayList<String>()
-        val rootFallbackUserFolders = ArrayList<String>()
+        val rootFallbackRelPaths = ArrayList<String>()
+        var rootFallbackAllUserFolders = false
+        val normalMtimeFixes = ArrayList<Pair<String, Long>>()
 
         if (restoreUserFoldersToRoot && lpEmulatedRoot.isDirectory && lpEmulatedRoot.canRead() && liveEmulatedRoot.canWrite()) {
             val copyBuf = ByteArray(128 * 1024)
-            fun copyNormalRecursively(src: File, dst: File): Boolean {
+            fun copyNormalRecursively(src: File, dst: File, relPath: String): Boolean {
                 return try {
                     if (src.isDirectory) {
-                        if (!dst.exists() && !dst.mkdirs()) return false
-                        val children = src.listFiles() ?: return false
-                        var allOk = true
+                        if (!dst.exists() && !dst.mkdirs()) {
+                            rootFallbackRelPaths.add(relPath)
+                            return false
+                        }
+                        val children = src.listFiles()
+                        if (children == null) {
+                            rootFallbackRelPaths.add(relPath)
+                            return false
+                        }
+                        var anyOk = children.isEmpty()
                         for (child in children) {
-                            if (!copyNormalRecursively(child, File(dst, child.name))) {
-                                allOk = false
+                            val childRel = "$relPath/${child.name}"
+                            if (copyNormalRecursively(child, File(dst, child.name), childRel)) {
+                                anyOk = true
                             }
                         }
                         val mod = src.lastModified()
-                        if (mod > 0L) runCatching { dst.setLastModified(mod) }
-                        allOk
+                        if (mod > 0L) {
+                            val applied = runCatching { dst.setLastModified(mod) }.getOrDefault(false)
+                            if (!applied) normalMtimeFixes.add(relPath to (mod / 1000L))
+                        }
+                        anyOk
                     } else {
                         dst.parentFile?.mkdirs()
                         FileInputStream(src).use { input ->
@@ -1950,10 +1975,14 @@ class RootTurboManager(private val context: Context) {
                             }
                         }
                         val mod = src.lastModified()
-                        if (mod > 0L) runCatching { dst.setLastModified(mod) }
+                        if (mod > 0L) {
+                            val applied = runCatching { dst.setLastModified(mod) }.getOrDefault(false)
+                            if (!applied) normalMtimeFixes.add(relPath to (mod / 1000L))
+                        }
                         true
                     }
                 } catch (_: Exception) {
+                    rootFallbackRelPaths.add(relPath)
                     false
                 }
             }
@@ -1961,25 +1990,40 @@ class RootTurboManager(private val context: Context) {
             val entries = lpEmulatedRoot.listFiles().orEmpty()
             for (entry in entries) {
                 val name = entry.name
-                if (name == "Android" || name == "WhatsApp" || name == "Apps" || name == "AppBackups") continue
+                if (name == "Android" || name == "WhatsApp" || name == "WhatsApp Business" || name == "Apps" || name == "AppBackups") continue
                 val dest = File(liveEmulatedRoot, name)
-                if (copyNormalRecursively(entry, dest)) {
+                if (copyNormalRecursively(entry, dest, name)) {
                     normalRestoredTopDirs.add(dest.absolutePath)
-                } else {
-                    rootFallbackUserFolders.add(name)
                 }
             }
             if (normalRestoredTopDirs.isNotEmpty()) {
                 scanRestoredPathsWithMediaStore(normalRestoredTopDirs)
             }
+            if (normalMtimeFixes.isNotEmpty()) {
+                val mtScript = File(context.cacheDir, "lp_norm_mt_${Process.myPid()}_${System.nanoTime()}.sh")
+                try {
+                    mtScript.bufferedWriter(Charsets.UTF_8).use { w ->
+                        for ((rel, sec) in normalMtimeFixes) {
+                            if (sec > 0L) {
+                                w.write("touch -d \"@$sec\" ${shellQuote("/data/media/0/$rel")} 2>/dev/null || true\n")
+                            }
+                        }
+                    }
+                    mtScript.setReadable(true, false)
+                    runRootCommand("sh ${shellQuote(mtScript.absolutePath)}", timeoutSeconds = 45)
+                } finally {
+                    runCatching { mtScript.delete() }
+                }
+            }
         } else if (restoreUserFoldersToRoot) {
-            rootFallbackUserFolders.add("*")
+            rootFallbackAllUserFolders = true
         }
 
         val hasRootWork = installBackedUpApks ||
             restoreAndroidDataAndObb ||
             restoreWhatsAppMedia ||
-            rootFallbackUserFolders.isNotEmpty()
+            rootFallbackAllUserFolders ||
+            rootFallbackRelPaths.isNotEmpty()
 
         if (!hasRootWork) {
             return@withContext if (normalRestoredTopDirs.isNotEmpty()) {
@@ -1995,6 +2039,7 @@ class RootTurboManager(private val context: Context) {
             appendLine("if [ ! -d \"$base\" ]; then echo 'ERR:LocalPulse folder not found'; exit 1; fi")
             appendLine("RESTORED_SECTIONS=\"\"")
             appendLine("COPY_ERRORS=0")
+            appendLine("APK_ERRORS=0")
             if (normalRestoredTopDirs.isNotEmpty()) {
                 appendLine("RESTORED_SECTIONS=\"UserFolders-Normal\"")
             }
@@ -2048,7 +2093,7 @@ class RootTurboManager(private val context: Context) {
                         }
                         for pkgDir in "$base/Apps"/$star; do
                             [ -d "${'$'}pkgDir" ] || continue
-                            lp_install_dir "${'$'}pkgDir" || COPY_ERRORS=${'$'}((COPY_ERRORS + 1))
+                            lp_install_dir "${'$'}pkgDir" || APK_ERRORS=${'$'}((APK_ERRORS + 1))
                         done
                         RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS Apps"
                     fi
@@ -2132,26 +2177,32 @@ class RootTurboManager(private val context: Context) {
                             RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS ${'$'}WA_PKG-Media"
                         fi
                     done
-                    if [ -d "$base/WhatsApp" ]; then
-                        am force-stop com.whatsapp >/dev/null 2>&1 || true
-                        mkdir -p /data/media/0/WhatsApp
-                        cp -rf "$base/WhatsApp/." /data/media/0/WhatsApp/ 2>/dev/null || COPY_ERRORS=${'$'}((COPY_ERRORS + 1))
-                        chown -R 1023:1023 /data/media/0/WhatsApp >/dev/null 2>&1 || true
-                        find /data/media/0/WhatsApp -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 /data/media/0/WhatsApp >/dev/null 2>&1 || true
-                        find /data/media/0/WhatsApp -type f -exec chmod 0660 {} + 2>/dev/null || true
-                        restorecon -RF /data/media/0/WhatsApp >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 /data/media/0/WhatsApp >/dev/null 2>&1 || true
-                        RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS WhatsApp-Legacy"
-                    fi
+                    for WA_LEGACY in "WhatsApp" "WhatsApp Business"; do
+                        if [ -d "$base/${'$'}WA_LEGACY" ]; then
+                            if [ "${'$'}WA_LEGACY" = "WhatsApp Business" ]; then
+                                am force-stop com.whatsapp.w4b >/dev/null 2>&1 || true
+                            else
+                                am force-stop com.whatsapp >/dev/null 2>&1 || true
+                            fi
+                            mkdir -p "/data/media/0/${'$'}WA_LEGACY"
+                            cp -rf "$base/${'$'}WA_LEGACY/." "/data/media/0/${'$'}WA_LEGACY/" 2>/dev/null || COPY_ERRORS=${'$'}((COPY_ERRORS + 1))
+                            chown -R 1023:1023 "/data/media/0/${'$'}WA_LEGACY" >/dev/null 2>&1 || true
+                            find "/data/media/0/${'$'}WA_LEGACY" -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 "/data/media/0/${'$'}WA_LEGACY" >/dev/null 2>&1 || true
+                            find "/data/media/0/${'$'}WA_LEGACY" -type f -exec chmod 0660 {} + 2>/dev/null || true
+                            restorecon -RF "/data/media/0/${'$'}WA_LEGACY" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 "/data/media/0/${'$'}WA_LEGACY" >/dev/null 2>&1 || true
+                            RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS ${'$'}WA_LEGACY-Legacy"
+                        fi
+                    done
                 """.trimIndent())
             }
 
-            if (rootFallbackUserFolders.isNotEmpty()) {
-                if (rootFallbackUserFolders.contains("*")) {
+            if (rootFallbackAllUserFolders || rootFallbackRelPaths.isNotEmpty()) {
+                if (rootFallbackAllUserFolders) {
                     appendLine("""
                         for entry in "$base"/*; do
                             [ -e "${'$'}entry" ] || continue
                             NAME=${'$'}(basename "${'$'}entry")
-                            if [ "${'$'}NAME" = "Android" ] || [ "${'$'}NAME" = "WhatsApp" ] || [ "${'$'}NAME" = "Apps" ] || [ "${'$'}NAME" = "AppBackups" ]; then
+                            if [ "${'$'}NAME" = "Android" ] || [ "${'$'}NAME" = "WhatsApp" ] || [ "${'$'}NAME" = "WhatsApp Business" ] || [ "${'$'}NAME" = "Apps" ] || [ "${'$'}NAME" = "AppBackups" ]; then
                                 continue
                             fi
                             cp -rf "${'$'}entry" /data/media/0/ 2>/dev/null || COPY_ERRORS=${'$'}((COPY_ERRORS + 1))
@@ -2168,12 +2219,14 @@ class RootTurboManager(private val context: Context) {
                         RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS UserFolders"
                     """.trimIndent())
                 } else {
-                    for (folderName in rootFallbackUserFolders) {
-                        val qEntry = shellQuote("$base/$folderName")
-                        val qTarget = shellQuote("/data/media/0/$folderName")
+                    for (relPath in rootFallbackRelPaths.distinct()) {
+                        val qEntry = shellQuote("$base/$relPath")
+                        val qTarget = shellQuote("/data/media/0/$relPath")
+                        val qTargetParent = shellQuote(("/data/media/0/$relPath").substringBeforeLast('/'))
                         appendLine("""
                             if [ -e $qEntry ]; then
-                                cp -rf $qEntry /data/media/0/ 2>/dev/null || COPY_ERRORS=${'$'}((COPY_ERRORS + 1))
+                                mkdir -p $qTargetParent 2>/dev/null || true
+                                cp -rf $qEntry $qTarget 2>/dev/null || COPY_ERRORS=${'$'}((COPY_ERRORS + 1))
                                 chown -R 1023:1023 $qTarget >/dev/null 2>&1 || chown -R media_rw:media_rw $qTarget >/dev/null 2>&1 || true
                                 if [ -d $qTarget ]; then
                                     find $qTarget -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 $qTarget >/dev/null 2>&1 || true
@@ -2190,7 +2243,7 @@ class RootTurboManager(private val context: Context) {
             }
 
             appendLine("sync")
-            appendLine("echo \"RESTORE_OK:${'$'}RESTORED_SECTIONS|ERRCNT:${'$'}COPY_ERRORS\"")
+            appendLine("echo \"RESTORE_OK:${'$'}RESTORED_SECTIONS|ERRCNT:${'$'}COPY_ERRORS|APKERR:${'$'}APK_ERRORS\"")
         }
 
         val res = runRootCommand(script, timeoutSeconds = 240)
@@ -2200,22 +2253,31 @@ class RootTurboManager(private val context: Context) {
             mediaScanTargets.add("/storage/emulated/0/Android/media/com.whatsapp")
             mediaScanTargets.add("/storage/emulated/0/Android/media/com.whatsapp.w4b")
             mediaScanTargets.add("/storage/emulated/0/WhatsApp")
+            mediaScanTargets.add("/storage/emulated/0/WhatsApp Business")
         }
-        rootFallbackUserFolders.filter { it != "*" }.forEach { name ->
-            mediaScanTargets.add("/storage/emulated/0/$name")
+        rootFallbackRelPaths.forEach { rel ->
+            mediaScanTargets.add("/storage/emulated/0/$rel")
         }
         if (mediaScanTargets.isNotEmpty()) {
             scanRestoredPathsWithMediaStore(mediaScanTargets)
         }
         val okLine = res.stdout.lines().lastOrNull { it.startsWith("RESTORE_OK:") }
         if (okLine != null) {
-            val parts = okLine.removePrefix("RESTORE_OK:").split("|ERRCNT:")
-            val sections = parts.getOrNull(0)?.trim()?.ifBlank { "LocalPulse contents" } ?: "LocalPulse contents"
-            val errCnt = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: 0
-            if (errCnt > 0) {
-                false to "Restored ($sections) with $errCnt copy/install error(s) — check storage permissions or APK compatibility"
-            } else {
-                true to "Restored ($sections) into live storage!"
+            val rest = okLine.removePrefix("RESTORE_OK:")
+            val sections = rest.substringBefore("|ERRCNT:").trim().ifBlank { "LocalPulse contents" }
+            val errCnt = rest.substringAfter("|ERRCNT:").substringBefore("|APKERR:").trim().toIntOrNull() ?: 0
+            val apkErrCnt = rest.substringAfter("|APKERR:", "0").trim().toIntOrNull() ?: 0
+            when {
+                errCnt > 0 -> {
+                    val apkNote = if (apkErrCnt > 0) " and $apkErrCnt incompatible APK(s)" else ""
+                    false to "Restored ($sections) with $errCnt copy error(s)$apkNote — check storage permissions"
+                }
+                apkErrCnt > 0 -> {
+                    true to "Restored ($sections) into live storage ($apkErrCnt incompatible/downgrade APK(s) skipped)"
+                }
+                else -> {
+                    true to "Restored ($sections) into live storage!"
+                }
             }
         } else {
             val err = res.stdout.lines().lastOrNull { it.startsWith("ERR:") }?.removePrefix("ERR:")

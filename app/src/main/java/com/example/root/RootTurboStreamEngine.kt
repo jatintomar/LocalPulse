@@ -1620,7 +1620,7 @@ class RootTurboStreamEngine(
                                     }
                                     if (mtimeSec > 0L) {
                                         val applied = runCatching { destFile.setLastModified(mtimeSec * 1000L) }.getOrDefault(false)
-                                        if (!applied && !renamed) pendingMtimeFixes.add(relPath to mtimeSec)
+                                        if (!applied) pendingMtimeFixes.add(relPath to mtimeSec)
                                     }
                                 }
                             } else {
@@ -2833,7 +2833,7 @@ class RootTurboStreamEngine(
         return when (scopeId) {
             SCOPE_INTERNAL_STORAGE -> """
                 cd $qBase 2>/dev/null || exit 0
-                find . -type f ! -name '*.lp_part' ! -path './LocalPulse/*'$receiverExtraExclude ! -path './Android/data/*' ! -path './Android/obb/*' ! -path './Android/media/com.whatsapp/*' ! -path './WhatsApp/*' ! -path './.trashed*' ! -path './.thumbnails/*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
+                find . -type f ! -name '*.lp_part' ! -path './LocalPulse/*'$receiverExtraExclude ! -path './Android/data/*' ! -path './Android/obb/*' ! -path './Android/media/com.whatsapp/*' ! -path './Android/media/com.whatsapp.w4b/*' ! -path './WhatsApp/*' ! -path './WhatsApp Business/*' ! -path './.trashed*' ! -path './.thumbnails/*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
             """.trimIndent()
 
             SCOPE_ANDROID_DATA -> """
@@ -2848,16 +2848,18 @@ class RootTurboStreamEngine(
 
             SCOPE_SELECTED_ENTRIES -> """
                 cd $qBase 2>/dev/null || exit 0
-                find . -type f ! -name '*.lp_part' ! -path './.trashed*' ! -path './.thumbnails*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
+                find . -type f ! -name '*.lp_part' ! -path './.trashed*' ! -path './.thumbnails/*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
             """.trimIndent()
 
             else -> """
                 cd $qBase 2>/dev/null || exit 0
                 TARGETS=""
                 [ -d "Android/media/com.whatsapp" ] && TARGETS="${'$'}TARGETS Android/media/com.whatsapp"
+                [ -d "Android/media/com.whatsapp.w4b" ] && TARGETS="${'$'}TARGETS Android/media/com.whatsapp.w4b"
                 [ -d "WhatsApp" ] && TARGETS="${'$'}TARGETS WhatsApp"
+                [ -d "WhatsApp Business" ] && TARGETS="${'$'}TARGETS \"WhatsApp Business\""
                 if [ -n "${'$'}TARGETS" ]; then
-                    find ${'$'}TARGETS -type f ! -name '*.lp_part' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
+                    eval find ${'$'}TARGETS -type f ! -name '*.lp_part' -exec stat -c "'%s|%Y|%n'" {} + 2>/dev/null || true
                 fi
             """.trimIndent()
         }
@@ -3142,8 +3144,9 @@ class RootTurboStreamEngine(
         reportProgress: (Long, RootClonePhase, String, Boolean) -> Unit
     ) {
         ensureActiveTransfer()
-        val phase = if (pkg == "com.whatsapp") RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
-        val prefix = if (pkg == "com.whatsapp") "Cloning WhatsApp" else "Cloning App ($totalApps total): $pkg"
+        val isWa = pkg == "com.whatsapp" || pkg == "com.whatsapp.w4b"
+        val phase = if (isWa) RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
+        val prefix = if (isWa) "Cloning WhatsApp" else "Cloning App ($totalApps total): $pkg"
         reportProgress(0L, phase, "$prefix — APKs...", true)
         appendLog("Streaming APKs for $pkg...")
 
@@ -3151,10 +3154,9 @@ class RootTurboStreamEngine(
         val apkCmd = """
             PATHS=${'$'}(pm path $qPkg 2>/dev/null | sed 's/^package://')
             if [ -n "${'$'}PATHS" ]; then
-                FIRST=${'$'}(echo "${'$'}PATHS" | head -n 1)
+                FIRST=${'$'}(printf '%s\n' "${'$'}PATHS" | head -n 1)
                 DIR=${'$'}(dirname "${'$'}FIRST")
-                FILES=${'$'}(echo "${'$'}PATHS" | while read -r p; do basename "${'$'}p"; done)
-                cd "${'$'}DIR" && tar -cf - ${'$'}FILES 2>/dev/null || true
+                cd "${'$'}DIR" && printf '%s\n' "${'$'}PATHS" | while IFS= read -r p; do [ -n "${'$'}p" ] && basename "${'$'}p"; done | tar -cf - -T -
             fi
         """.trimIndent()
 
@@ -3180,16 +3182,19 @@ class RootTurboStreamEngine(
     ) {
         ensureActiveTransfer()
         val safePkg = sanitizePackageName(task.packageName)
-        val phase = if (safePkg == "com.whatsapp") RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
-        val prefix = if (safePkg == "com.whatsapp") "Cloning WhatsApp" else "Cloning $safePkg"
+        val isWa = safePkg == "com.whatsapp" || safePkg == "com.whatsapp.w4b"
+        val phase = if (isWa) RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
+        val prefix = if (isWa) "Cloning WhatsApp" else "Cloning $safePkg"
         val label = "$prefix — App Data batch ${task.batchIndex}/${task.totalBatches}..."
         reportProgress(0L, phase, label, true)
 
         val listFile = writeTempPathListFile(task.relativePaths, "lp_appdata_${workerIdx}")
         val qList = rootManager.shellQuote(listFile.absolutePath)
         val cmd = """
-            if [ -d "/data/data/$safePkg" ]; then
-                cd "/data/data/$safePkg" && tar -cf - -T $qList 2>/dev/null || true
+            DATA_SRC="/data/user/0/$safePkg"
+            [ -d "${'$'}DATA_SRC" ] || DATA_SRC="/data/data/$safePkg"
+            if [ -d "${'$'}DATA_SRC" ]; then
+                cd "${'$'}DATA_SRC" && tar -cf - -T $qList
             fi
         """.trimIndent()
 
@@ -3222,21 +3227,22 @@ class RootTurboStreamEngine(
         val cmd = if (isSentinelFull) {
             when (task.relativePaths[0]) {
                 "__FULL_INTERNAL__" ->
-                    "cd /data/media/0 && tar -cf - --exclude='LocalPulse' --exclude='Android/data' --exclude='Android/obb' --exclude='Android/media/com.whatsapp' --exclude='.trashed' --exclude='.thumbnails' . 2>/dev/null || true"
+                    "cd /data/media/0 && tar -cf - --exclude='./LocalPulse' --exclude='./Android/data' --exclude='./Android/obb' --exclude='./Android/media/com.whatsapp' --exclude='./Android/media/com.whatsapp.w4b' --exclude='./WhatsApp' --exclude='./WhatsApp Business' --exclude='.trashed' --exclude='.thumbnails' ."
                 else -> """
-                    cd /data/media/0 && ITEMS=""
-                    [ -d "Android/media/com.whatsapp" ] && ITEMS="${'$'}ITEMS Android/media/com.whatsapp"
-                    [ -d "WhatsApp" ] && ITEMS="${'$'}ITEMS WhatsApp"
-                    if [ -n "${'$'}ITEMS" ]; then tar -cf - ${'$'}ITEMS 2>/dev/null || true; fi
+                    cd /data/media/0 && {
+                        for item in "Android/media/com.whatsapp" "Android/media/com.whatsapp.w4b" "WhatsApp" "WhatsApp Business"; do
+                            [ -d "${'$'}item" ] && printf '%s\n' "${'$'}item"
+                        done
+                    } | tar -cf - -T -
                 """.trimIndent()
             }
         } else if (task.relativePaths == listOf("Android/data", "Android/obb")) {
-            "cd /data/media/0 && tar -cf - Android/data Android/obb 2>/dev/null || true"
+            "cd /data/media/0 && tar -cf - Android/data Android/obb"
         } else {
             val listFile = writeTempPathListFile(task.relativePaths, "lp_batch_${workerIdx}")
             tempListFile = listFile
             val qList = rootManager.shellQuote(listFile.absolutePath)
-            "cd ${rootManager.shellQuote(task.baseDir)} && tar -cf - -T $qList 2>/dev/null || true"
+            "cd ${rootManager.shellQuote(task.baseDir)} && tar -cf - -T $qList"
         }
 
         try {
@@ -3266,8 +3272,9 @@ class RootTurboStreamEngine(
         reportProgress: (Long, RootClonePhase, String, Boolean) -> Unit
     ) {
         ensureActiveTransfer()
-        val phase = if (pkg == "com.whatsapp") RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
-        val prefix = if (pkg == "com.whatsapp") "Cloning WhatsApp" else "Cloning App ($totalApps total): $pkg"
+        val isWa = pkg == "com.whatsapp" || pkg == "com.whatsapp.w4b"
+        val phase = if (isWa) RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
+        val prefix = if (isWa) "Cloning WhatsApp" else "Cloning App ($totalApps total): $pkg"
         reportProgress(0L, phase, "$prefix — APKs...", true)
         appendLog("Packaging APKs for $pkg...")
 
@@ -3275,10 +3282,9 @@ class RootTurboStreamEngine(
         val apkCmd = """
             PATHS=${'$'}(pm path $qPkg 2>/dev/null | sed 's/^package://')
             if [ -n "${'$'}PATHS" ]; then
-                FIRST=${'$'}(echo "${'$'}PATHS" | head -n 1)
+                FIRST=${'$'}(printf '%s\n' "${'$'}PATHS" | head -n 1)
                 DIR=${'$'}(dirname "${'$'}FIRST")
-                FILES=${'$'}(echo "${'$'}PATHS" | while read -r p; do basename "${'$'}p"; done)
-                cd "${'$'}DIR" && tar -cf - ${'$'}FILES 2>/dev/null || true
+                cd "${'$'}DIR" && printf '%s\n' "${'$'}PATHS" | while IFS= read -r p; do [ -n "${'$'}p" ] && basename "${'$'}p"; done | tar -cf - -T -
             fi
         """.trimIndent()
 
@@ -3296,8 +3302,10 @@ class RootTurboStreamEngine(
         ensureActiveTransfer()
         reportProgress(0L, phase, "$prefix — App Data (/data/data)...", true)
         val dataCmd = """
-            if [ -d "/data/data/$pkg" ]; then
-                cd /data/data/$pkg && tar -cf - --exclude='cache' --exclude='code_cache' --exclude='lib' --exclude='no_backup' . 2>/dev/null || true
+            DATA_SRC="/data/user/0/$pkg"
+            [ -d "${'$'}DATA_SRC" ] || DATA_SRC="/data/data/$pkg"
+            if [ -d "${'$'}DATA_SRC" ]; then
+                cd "${'$'}DATA_SRC" && tar -cf - --exclude='./cache' --exclude='./code_cache' --exclude='./lib' --exclude='./no_backup' .
             fi
         """.trimIndent()
 
@@ -3818,7 +3826,8 @@ class RootTurboStreamEngine(
 
             SECTION_APP_APKS -> {
                 val safePkg = sanitizePackageName(sectionName)
-                val phase = if (safePkg == "com.whatsapp") RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
+                val isWa = safePkg == "com.whatsapp" || safePkg == "com.whatsapp.w4b"
+                val phase = if (isWa) RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
                 val tmpDir = "/data/local/tmp/lp_clone/$safePkg"
                 reportReceiveProgress(ctx, 0L, phase, "Receiving APKs: $safePkg...", true)
                 appendLog("Receiving APKs for $safePkg...")
@@ -3895,6 +3904,7 @@ class RootTurboStreamEngine(
                             }
                         }
                         ctx.touchedMediaRoot.set(true)
+                        ctx.touchedRootRelPaths.add("Apps/$safePkg")
                     }
                 } finally {
                     ctx.pendingApkSignals[safePkg]?.complete(Unit)
@@ -3903,7 +3913,8 @@ class RootTurboStreamEngine(
 
             SECTION_APP_DATA_DELTA -> {
                 val safePkg = sanitizePackageName(sectionName)
-                val phase = if (safePkg == "com.whatsapp") RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
+                val isWa = safePkg == "com.whatsapp" || safePkg == "com.whatsapp.w4b"
+                val phase = if (isWa) RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
                 // Wait for APK installation if this package's APK is being installed in parallel on another stream
                 ctx.pendingApkSignals[safePkg]?.await()
                 if (ctx.forceStoppedApps.add(safePkg)) {
@@ -3912,7 +3923,7 @@ class RootTurboStreamEngine(
                 reportReceiveProgress(ctx, 0L, phase, "Restoring /data/data/$safePkg (Delta Sync)...", true)
                 pipeChunkedSectionIntoRootCommand(
                     inp = inp,
-                    rootCommand = "DATA_DIR='/data/user/0/$safePkg'; [ -d \"\$DATA_DIR\" ] || DATA_DIR='/data/data/$safePkg'; if [ -d \"\$DATA_DIR\" ]; then tar --no-same-owner --exclude='./lib' --exclude='lib' -xpf - -C \"\$DATA_DIR\" 2>/dev/null || tar --exclude='./lib' --exclude='lib' -xpf - -C \"\$DATA_DIR\"; else cat >/dev/null; fi",
+                    rootCommand = "DATA_DIR='/data/user/0/$safePkg'; [ -d \"\$DATA_DIR\" ] || DATA_DIR='/data/data/$safePkg'; if [ -d \"\$DATA_DIR\" ]; then TAR_NSO=\"\"; if tar --help 2>&1 | grep -q -- 'no-same-owner'; then TAR_NSO=\"--no-same-owner\"; fi; tar \${TAR_NSO} --exclude='./lib' -xpf - -C \"\$DATA_DIR\"; else cat >/dev/null; fi",
                     isV2Chunked = isV2Chunked,
                     inflater = inflater,
                     compressionSavedBytes = ctx.compressionSavedBytes,
@@ -3923,7 +3934,8 @@ class RootTurboStreamEngine(
 
             SECTION_APP_DATA -> {
                 val safePkg = sanitizePackageName(sectionName)
-                val phase = if (safePkg == "com.whatsapp") RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
+                val isWa = safePkg == "com.whatsapp" || safePkg == "com.whatsapp.w4b"
+                val phase = if (isWa) RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
                 ctx.pendingApkSignals[safePkg]?.await()
                 reportReceiveProgress(ctx, 0L, phase, "Restoring app data (/data/data/$safePkg)...", true)
 
@@ -3942,7 +3954,27 @@ class RootTurboStreamEngine(
 
                 val restoredBytes = pipeChunkedSectionIntoRootCommand(
                     inp = inp,
-                    rootCommand = "DATA_DIR='/data/user/0/$safePkg'; [ -d \"\$DATA_DIR\" ] || DATA_DIR='/data/data/$safePkg'; if [ -d \"\$DATA_DIR\" ]; then find \"\$DATA_DIR\" -mindepth 1 -maxdepth 1 ! -name 'lib' -exec rm -rf {} + 2>/dev/null || true; tar --no-same-owner --exclude='./lib' --exclude='lib' -xpf - -C \"\$DATA_DIR\" 2>/dev/null || tar --exclude='./lib' --exclude='lib' -xpf - -C \"\$DATA_DIR\"; else cat >/dev/null; fi",
+                    rootCommand = """
+                        DATA_DIR="/data/user/0/$safePkg"
+                        [ -d "${'$'}DATA_DIR" ] || DATA_DIR="/data/data/$safePkg"
+                        if [ -d "${'$'}DATA_DIR" ]; then
+                            TAR_NSO=""
+                            if tar --help 2>&1 | grep -q -- 'no-same-owner'; then TAR_NSO="--no-same-owner"; fi
+                            STAGE="${'$'}{DATA_DIR}.lp_stage"
+                            rm -rf "${'$'}STAGE" >/dev/null 2>&1 || true
+                            mkdir -p "${'$'}STAGE"
+                            if tar ${'$'}{TAR_NSO} --exclude='./lib' -xpf - -C "${'$'}STAGE"; then
+                                find "${'$'}DATA_DIR" -mindepth 1 -maxdepth 1 ! -name 'lib' -exec rm -rf {} + 2>/dev/null || true
+                                (cd "${'$'}STAGE" && for e in * .[!.]* ..?*; do [ -e "${'$'}e" ] || [ -L "${'$'}e" ] || continue; [ "${'$'}e" = "lib" ] && continue; mv -f "${'$'}e" "${'$'}DATA_DIR/"; done)
+                                rm -rf "${'$'}STAGE" >/dev/null 2>&1 || true
+                            else
+                                rm -rf "${'$'}STAGE" >/dev/null 2>&1 || true
+                                exit 1
+                            fi
+                        else
+                            cat >/dev/null
+                        fi
+                    """.trimIndent(),
                     isV2Chunked = isV2Chunked,
                     inflater = inflater,
                     compressionSavedBytes = ctx.compressionSavedBytes,
@@ -4837,11 +4869,14 @@ class RootTurboStreamEngine(
                 val padLen = ((512L - (entrySize % 512L)) % 512L).toInt()
 
                 if (typeChar == 'L' || typeChar == 'x') {
-                    val payloadSize = entrySize.coerceIn(0L, 64 * 1024L).toInt()
+                    if (entrySize > 1024L * 1024L) {
+                        pendingMetaBlocks.clear()
+                        skipTarBytes(entrySize + padLen)
+                        continue
+                    }
+                    val payloadSize = entrySize.coerceAtLeast(0L).toInt()
                     val payload = ByteArray(payloadSize)
                     val readPayload = readFullyTar(payload, payloadSize)
-                    val remainingPayload = entrySize - readPayload
-                    if (remainingPayload > 0L) skipTarBytes(remainingPayload)
                     val padBuf = ByteArray(padLen)
                     val readPad = if (padLen > 0) readFullyTar(padBuf, padLen) else 0
 
@@ -4945,8 +4980,7 @@ class RootTurboStreamEngine(
                         skipTarBytes(padLen.toLong())
                         if (writeFailed) {
                             runCatching { destFile.delete() }
-                            touchedRootPaths?.add(relPath)
-                            appendLog("⚠ Normal write interrupted for $relPath")
+                            throw java.io.IOException("Failed writing normal storage file: $relPath")
                         } else {
                             if (mtimeSec > 0L) {
                                 runCatching { destFile.setLastModified(mtimeSec * 1000L) }
@@ -5124,9 +5158,13 @@ class RootTurboStreamEngine(
                 raw == SENDER_STORAGE_ROOT -> SENDER_STORAGE_ROOT to "."
                 raw.startsWith("$SENDER_STORAGE_ROOT/") -> SENDER_STORAGE_ROOT to raw.removePrefix("$SENDER_STORAGE_ROOT/")
                 else -> {
-                    val f = File(raw)
-                    val parent = f.parentFile?.absolutePath ?: "/"
-                    parent to f.name.ifBlank { "." }
+                    val mntMatch = Regex("^(/mnt/media_rw/[^/]+)/(.+)$").find(raw)
+                    val mediaUserMatch = Regex("^(/data/media/[^/]+)/(.+)$").find(raw)
+                    when {
+                        mntMatch != null -> mntMatch.groupValues[1] to mntMatch.groupValues[2]
+                        mediaUserMatch != null -> mediaUserMatch.groupValues[1] to mediaUserMatch.groupValues[2]
+                        else -> "/" to raw.trimStart('/').ifBlank { "." }
+                    }
                 }
             }
             groupedByBase.getOrPut(baseDir) { mutableListOf() }.add(relArg)

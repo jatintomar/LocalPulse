@@ -1174,7 +1174,7 @@ fun PhoneSwitchWizardDialog(
                                             includeLauncher && bridgeState.rootGranted,
                                             includeMediaFolders,
                                             includeApps,
-                                            if (includeApps && !bridgeState.rootGranted) sendableApkApps else emptyList()
+                                            if (includeApps) sendableApkApps else emptyList()
                                         )
                                     },
                                     enabled = selectedPeer != null && !wizardState.isExporting,

@@ -481,8 +481,14 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             cancelActiveForegroundJob()
         }
         TransferForegroundService.onServiceTimeout = {
-            pauseActiveForegroundJob()
-            emitMessage("System background sync limit reached — transfer checkpoint saved")
+            val checkpointSaved = pauseActiveForegroundJob()
+            emitMessage(
+                if (checkpointSaved) {
+                    "System background sync limit reached — transfer checkpoint saved"
+                } else {
+                    "System background sync limit reached — active job stopped"
+                }
+            )
         }
 
         // Start instant Wi-Fi/Hotspot reconnect monitor
@@ -1836,8 +1842,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 mode = AutoLinkMode.DUAL_PATH,
                 statusHeadline = "Connected • USB + Wi-Fi Dual-Path",
                 statusDetail = "$peerName • Fastest automatic 6-stream Dual-Path active",
-                primaryIp = resolvedUsbPeerIp!!,
-                secondaryIp = selectedWifiPeer!!.ip,
+                primaryIp = resolvedUsbPeerIp,
+                secondaryIp = selectedWifiPeer.ip,
                 peerName = peerName,
                 recommendedStreams = 6,
                 usbReady = true,
@@ -1853,7 +1859,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 mode = AutoLinkMode.USB_DIRECT,
                 statusHeadline = "Connected • Direct USB Cable",
                 statusDetail = "$peerName • ${status.usbNegotiatedSpeedLabel ?: "Direct USB Link"} ready",
-                primaryIp = resolvedUsbPeerIp!!,
+                primaryIp = resolvedUsbPeerIp,
                 secondaryIp = "",
                 peerName = peerName,
                 recommendedStreams = 4,
@@ -1874,7 +1880,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 } else {
                     "$peerName • Ready to clone (plug a USB-C cable anytime for Dual-Path speed)"
                 },
-                primaryIp = selectedWifiPeer!!.ip,
+                primaryIp = selectedWifiPeer.ip,
                 secondaryIp = "",
                 peerName = peerName,
                 recommendedStreams = 4,
@@ -2985,7 +2991,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         _thermalPausedBanner.value = null
     }
 
-    fun pauseActiveForegroundJob() {
+    fun pauseActiveForegroundJob(): Boolean {
         val send = _activeSendSession.value
         val sendActive = send != null && (send.status == SessionStatus.ACTIVE || send.status == SessionStatus.RETRYING)
         val rt = rootTurboTransferState.value
@@ -2994,22 +3000,29 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         val appActive = appStream.isRunning && !appStream.isPaused
         val extStatus = externalCopyState.value.status
         val extActive = extStatus == ExternalCopyStatus.COPYING || extStatus == ExternalCopyStatus.SCANNING || extStatus == ExternalCopyStatus.VERIFYING
-        when {
+        return when {
             sendActive -> {
                 pauseActiveSend()
                 emitMessage("Transfer paused from notification — checkpoint saved")
+                true
             }
             rtActive -> {
                 pauseRootTurboTransfer()
+                true
             }
             appActive -> {
                 pauseDirectAppStream()
+                true
             }
             extActive -> {
                 pauseExternalDriveCopy()
                 emitMessage("USB drive copy paused — checkpoint saved")
+                true
             }
-            else -> cancelActiveForegroundJob()
+            else -> {
+                cancelActiveForegroundJob()
+                false
+            }
         }
     }
 
@@ -3182,7 +3195,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         if (rt.isRunning) {
             val frac = when {
                 rt.totalBytesToTransfer > 0L -> (rt.bytesTransferred.toDouble() / rt.totalBytesToTransfer.toDouble()).toFloat().coerceIn(0f, 1f)
-                rt.totalFilesToTransfer > 0 -> (rt.completedFilesCount.toFloat() / rt.totalFilesToTransfer.toFloat()).toFloat().coerceIn(0f, 1f)
+                rt.totalFilesToTransfer > 0 -> (rt.completedFilesCount.toFloat() / rt.totalFilesToTransfer.toFloat()).coerceIn(0f, 1f)
                 else -> 0f
             }
             val linkLabel = rt.multipathSummary.ifBlank {
@@ -3579,7 +3592,18 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             val rootGranted = _rootStatus.value.isRootGranted
             val autoPrimaryIp = _rootAutoConnectState.value.primaryIp.ifBlank { peer.ip }
 
-            if (rootGranted && (includeMediaFolders || includeApps) && selectedApkApps.isEmpty()) {
+            if (rootGranted && (includeMediaFolders || includeApps)) {
+                val rootAppPackages = if (includeApps) {
+                    if (selectedApkApps.isNotEmpty()) {
+                        selectedApkApps.map { it.packageName }.distinct()
+                    } else {
+                        _installedApps.value.ifEmpty { rootTurboManager.listInstalledUserApps() }
+                            .map { it.packageName }
+                            .distinct()
+                    }
+                } else {
+                    emptyList()
+                }
                 // Fast Root Turbo engine + include personal/system backup folders if requested
                 val switchFolders = listOfNotNull(
                     personalDataEngine.getBackupDir().takeIf { wantPersonal && it.exists() }?.absolutePath,
@@ -3600,7 +3624,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         includeInternalStorage = includeMediaFolders,
                         includeAndroidDataAndObb = false,
                         includeWhatsAppFull = includeMediaFolders,
-                        selectedAppPackages = emptyList(),
+                        selectedAppPackages = rootAppPackages,
                         selectedPaths = switchFolders,
                         skipExistingFiles = true,
                         compressAppData = true,
@@ -3618,7 +3642,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     lastSystemResult = sysRes,
                     keystoreWarnings = keystoreWarnings
                 )
-                _selectedItems.value = bundleItems
+                _selectedItems.value = (_selectedItems.value + bundleItems).distinctBy { it.id }
                 userManuallyPausedSend = false
                 startUploadJob(device = peer, items = bundleItems, pin = null, existingSessionId = null)
                 emitMessage("Phone Switch sending ${bundleItems.size} file(s) to ${peer.alias}")

@@ -738,6 +738,8 @@ class UsbAoaBulkTransport(
         bb.putInt(len)
         if (len > 0) System.arraycopy(payload, 0, frame, HEADER_SIZE, len)
 
+        var partialStall = false
+        var stalledCode: Int? = null
         synchronized(writeLock) {
             var offset = 0
             while (offset < frame.size && running.get()) {
@@ -748,9 +750,26 @@ class UsbAoaBulkTransport(
                     val tmp = frame.copyOfRange(offset, offset + sliceLen)
                     conn.bulkTransfer(bulkOut, tmp, sliceLen, 5000)
                 }
-                if (sent <= 0) throw IOException("USB Bulk write stalled ($sent)")
+                if (sent <= 0) {
+                    stalledCode = sent
+                    if (offset > 0) {
+                        partialStall = true
+                        running.set(false)
+                    }
+                    break
+                }
                 offset += sent
             }
+        }
+        if (partialStall) {
+            runCatching { disconnect() }
+            throw IOException("USB Bulk write stalled mid-frame; reset transport")
+        }
+        stalledCode?.let { code ->
+            throw IOException("USB Bulk write stalled ($code)")
+        }
+        if (!running.get()) {
+            throw IOException("USB Bulk transport closed")
         }
     }
 

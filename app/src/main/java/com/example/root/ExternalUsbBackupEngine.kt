@@ -1011,9 +1011,12 @@ class ExternalUsbBackupEngine(
         // Directory copy with Delta Sync scan
         val findExcludes = excludes.joinToString(" ") { ex -> "! -path './$ex/*' ! -path './$ex'" }
         val srcScan = rootManager.runRootCommand(
-            "cd $srcQ && find . -type f ! -name '*.lp_part' $findExcludes -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true",
+            "cd $srcQ && find . -type f ! -name '*.lp_part' $findExcludes -exec stat -c '%s|%Y|%n' {} + 2>/dev/null",
             timeoutSeconds = 90
         )
+        if (srcScan.exitCode != 0 && srcScan.stdout.isBlank()) {
+            throw IllegalStateException("Failed scanning $srcPath (exit ${srcScan.exitCode})")
+        }
         if (srcScan.stdout.isBlank()) return@withContext CopyStats()
 
         val dstMap = HashMap<String, Pair<Long, Long>>()
@@ -1097,12 +1100,13 @@ class ExternalUsbBackupEngine(
                             val (idx, pair) = item
                             val (paths, batchByteSize) = pair
                             val listPath = "/data/local/tmp/lp_usb_${android.os.Process.myPid()}_${idx}_${System.nanoTime()}.txt"
+                            val listQ = rootManager.shellQuote(listPath)
                             val b64 = Base64.encodeToString(paths.joinToString("\n").toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
                             val cmd = """
-                                echo '$b64' | base64 -d > '$listPath'
-                                (cd $srcQ && tar -cf - -T '$listPath') | tar -$tarFlags - -C $dstQ
+                                printf '%s' ${rootManager.shellQuote(b64)} | base64 -d > $listQ || { rm -f $listQ; exit 1; }
+                                (cd $srcQ && tar -cf - -T $listQ) | tar -$tarFlags - -C $dstQ
                                 EC=${'$'}?
-                                rm -f '$listPath'
+                                rm -f $listQ
                                 exit ${'$'}EC
                             """.trimIndent()
                             val res = rootManager.runRootCommand(cmd, timeoutSeconds = 240)
@@ -1192,6 +1196,9 @@ class ExternalUsbBackupEngine(
             done
             wait "${'$'}CP_PID"
             EC=${'$'}?
+            if [ ${'$'}EC -eq 0 ]; then
+                touch -r $srcQ $dstQ 2>/dev/null || true
+            fi
             FINAL_SZ=${'$'}(stat -c %s $dstQ 2>/dev/null || echo 0)
             echo "D|${'$'}EC|${'$'}FINAL_SZ"
             exit ${'$'}EC
