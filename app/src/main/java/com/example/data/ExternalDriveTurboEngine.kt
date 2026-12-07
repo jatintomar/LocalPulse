@@ -28,6 +28,7 @@ import java.io.InputStreamReader
 import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
@@ -136,6 +137,7 @@ class ExternalDriveTurboEngine(
     private val pauseRequested = AtomicBoolean(false)
     private val cancelRequested = AtomicBoolean(false)
     private val activeRootProcess = AtomicReference<Process?>(null)
+    private val safCollisionSeq = AtomicInteger(0)
 
     fun requestPause() {
         pauseRequested.set(true)
@@ -1393,7 +1395,7 @@ class ExternalDriveTurboEngine(
                 }
                 ConflictPolicy.KEEP_BOTH -> {
                     val dot = rawFileName.lastIndexOf('.')
-                    val stamp = System.currentTimeMillis() % 10_000
+                    val stamp = "${System.currentTimeMillis() % 100_000}_${safCollisionSeq.incrementAndGet()}"
                     targetName = if (dot > 0) {
                         "${rawFileName.substring(0, dot)}_$stamp${rawFileName.substring(dot)}"
                     } else {

@@ -459,7 +459,9 @@ class SystemStateMigrationManager(
                 fi
                 TARGETS="databases"
                 if [ -d "${'$'}DATA_DIR/shared_prefs" ]; then TARGETS="databases shared_prefs"; fi
-                tar --numeric-owner -cf $outQ -C "${'$'}DATA_DIR" ${'$'}TARGETS 2>/dev/null && chmod 644 $outQ && echo "LAUNCHER_OK"
+                TAR_NO=""
+                if tar --help 2>&1 | grep -q -- 'numeric-owner'; then TAR_NO="--numeric-owner"; fi
+                tar ${'$'}TAR_NO -cf $outQ -C "${'$'}DATA_DIR" ${'$'}TARGETS 2>/dev/null && chmod 644 $outQ && echo "LAUNCHER_OK"
             fi
             """.trimIndent(),
             timeoutSeconds = 15
@@ -488,7 +490,9 @@ class SystemStateMigrationManager(
             if [ -n "${'$'}UID_VAL" ] && [ "${'$'}UID_VAL" -gt 0 ] 2>/dev/null && [ -f $inQ ]; then
                 SE_CTX=${'$'}(ls -Zd "${'$'}DATA_DIR" 2>/dev/null | awk '{print $1}' | head -n 1)
                 am force-stop $pkgQ >/dev/null 2>&1 || true
-                tar --no-same-owner -xpf $inQ -C "${'$'}DATA_DIR" 2>/dev/null || exit 1
+                TAR_NSO=""
+                if tar --help 2>&1 | grep -q -- 'no-same-owner'; then TAR_NSO="--no-same-owner"; fi
+                tar ${'$'}TAR_NSO -xpf $inQ -C "${'$'}DATA_DIR" 2>/dev/null || exit 1
                 chown -R "${'$'}UID_VAL:${'$'}UID_VAL" "${'$'}DATA_DIR/databases" "${'$'}DATA_DIR/shared_prefs" 2>/dev/null || chown -R "${'$'}UID_VAL:${'$'}UID_VAL" "${'$'}DATA_DIR"
                 case "${'$'}SE_CTX" in
                     *:*:*) chcon -R "${'$'}SE_CTX" "${'$'}DATA_DIR/databases" "${'$'}DATA_DIR/shared_prefs" >/dev/null 2>&1 || restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true ;;

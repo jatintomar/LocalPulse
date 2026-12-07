@@ -1096,17 +1096,9 @@ class LocalSendServer(
         )
         emitSessionUpdate(ctx, SessionStatus.ACTIVE, null)
 
-        writeJsonResponse(
-            output,
-            200,
-            "OK",
-            """{"status":"ok","finalizing":true,"verifiedSha256":${settings.verifySha256 && expectedSha != null}}""",
-            keepAlive = keepAlive
-        )
-
-        scope.launch(Dispatchers.IO) {
+        val result = kotlinx.coroutines.runBlocking(Dispatchers.IO) {
             finalizationSemaphore.withPermit {
-                finalizeReceivedFileAsync(
+                finalizeReceivedFileSync(
                     ctx = ctx,
                     fileId = fileId,
                     slot = slot,
@@ -1117,7 +1109,42 @@ class LocalSendServer(
                 )
             }
         }
-        return keepAlive
+
+        return when (result) {
+            is FinalizationResult.Success -> {
+                writeJsonResponse(
+                    output,
+                    200,
+                    "OK",
+                    """{"status":"ok","finalizing":false,"verifiedSha256":${result.verifiedSha256}}""",
+                    keepAlive = keepAlive
+                )
+                keepAlive
+            }
+            is FinalizationResult.ChecksumMismatch -> {
+                writeJsonResponse(
+                    output,
+                    422,
+                    "Unprocessable Entity",
+                    simpleErrAdapter.toJson(SimpleErrorDto("SHA-256 mismatch during finalization — file discarded")),
+                    keepAlive = false
+                )
+                false
+            }
+            null -> {
+                val errMsg = ctx.progressMap[fileId]?.errorMessage ?: "Failed saving to destination"
+                val code = if (errMsg.contains("space", ignoreCase = true) || errMsg.contains("ENOSPC", ignoreCase = true)) 507 else 500
+                val reason = if (code == 507) "Insufficient Storage" else "Internal Server Error"
+                writeJsonResponse(
+                    output,
+                    code,
+                    reason,
+                    simpleErrAdapter.toJson(SimpleErrorDto(errMsg)),
+                    keepAlive = false
+                )
+                false
+            }
+        }
     }
 
     /**
@@ -1536,12 +1563,36 @@ class LocalSendServer(
         forceOverwriteExisting: Boolean = false,
         deltaBytesSaved: Long = 0L
     ) {
+        finalizeReceivedFileSync(
+            ctx = ctx,
+            fileId = fileId,
+            slot = slot,
+            finalBytes = finalBytes,
+            expectedSha = expectedSha,
+            alreadyVerified = alreadyVerified,
+            settingsSnapshot = settingsSnapshot,
+            forceOverwriteExisting = forceOverwriteExisting,
+            deltaBytesSaved = deltaBytesSaved
+        )
+    }
+
+    private fun finalizeReceivedFileSync(
+        ctx: ReceiveSessionContext,
+        fileId: String,
+        slot: ReceiveFileSlot,
+        finalBytes: Long,
+        expectedSha: String?,
+        alreadyVerified: Boolean,
+        settingsSnapshot: AppSettings,
+        forceOverwriteExisting: Boolean = false,
+        deltaBytesSaved: Long = 0L
+    ): FinalizationResult? {
         if (ctx.cancelled.get() || ctx.cancelledFileIds.contains(fileId)) {
             storage.discardPartial(slot.stagingKey)
             onPartialsChanged()
-            return
+            return null
         }
-        try {
+        return try {
             val result = storage.finalizePartFileWithVerify(
                 stagingKey = slot.stagingKey,
                 fileName = slot.meta.fileName,
@@ -1613,6 +1664,7 @@ class LocalSendServer(
                     evaluateAndEmitSessionStatus(ctx)
                 }
             }
+            result
         } catch (e: Exception) {
             ctx.progressMap[fileId] = ctx.progressMap[fileId]!!.copy(
                 bytesPerSecond = 0L,
@@ -1621,6 +1673,7 @@ class LocalSendServer(
                 errorMessage = e.message ?: "Failed saving to destination"
             )
             emitSessionUpdate(ctx, SessionStatus.FAILED, "Save error on ${slot.meta.fileName}")
+            null
         }
     }
 

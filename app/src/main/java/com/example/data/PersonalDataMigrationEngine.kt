@@ -765,27 +765,33 @@ class PersonalDataMigrationEngine(
         if (!rootManager.checkRootAccessFast()) return 0
         val arr = runCatching { JSONArray(jsonFile.readText()) }.getOrNull() ?: return 0
         if (arr.length() == 0) return 0
-        val countTarget = minOf(arr.length(), 400)
-        // Use root content-provider insert into content://sms for non-default SMS restoration
-        val script = buildString {
-            appendLine("INSERTED=0")
-            for (i in 0 until countTarget) {
-                val o = arr.optJSONObject(i) ?: continue
-                val addr = o.optString("address", "").replace("'", "")
-                val body = o.optString("body", "").replace("'", " ")
-                val date = o.optLong("date", 0L)
-                val type = o.optInt("type", 1)
-                if (addr.isBlank() || date <= 0L) continue
-                appendLine(
-                    "content insert --uri content://sms --bind address:s:${rootManager.shellQuote(addr)} " +
-                        "--bind body:s:${rootManager.shellQuote(body)} " +
-                        "--bind date:l:$date --bind type:i:$type --bind read:i:1 >/dev/null 2>&1 && INSERTED=\$((INSERTED + 1))"
-                )
+        var totalInserted = 0
+        val chunkSize = 400
+        var start = 0
+        while (start < arr.length()) {
+            val end = minOf(start + chunkSize, arr.length())
+            val script = buildString {
+                appendLine("INSERTED=0")
+                for (i in start until end) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val addr = o.optString("address", "")
+                    val body = o.optString("body", "")
+                    val date = o.optLong("date", 0L)
+                    val type = o.optInt("type", 1)
+                    if (addr.isBlank() || date <= 0L) continue
+                    appendLine(
+                        "content insert --uri content://sms --bind address:s:${rootManager.shellQuote(addr)} " +
+                            "--bind body:s:${rootManager.shellQuote(body)} " +
+                            "--bind date:l:$date --bind type:i:$type --bind read:i:1 >/dev/null 2>&1 && INSERTED=\$((INSERTED + 1))"
+                    )
+                }
+                appendLine("echo \$INSERTED")
             }
-            appendLine("echo \$INSERTED")
+            val res = rootManager.runRootCommand(script, timeoutSeconds = 90)
+            totalInserted += res.stdout.lines().lastOrNull()?.trim()?.toIntOrNull() ?: 0
+            start = end
         }
-        val res = rootManager.runRootCommand(script, timeoutSeconds = 60)
-        return res.stdout.lines().lastOrNull()?.trim()?.toIntOrNull() ?: 0
+        return totalInserted
     }
 
     private fun exportCalendar(outFile: File): Int {

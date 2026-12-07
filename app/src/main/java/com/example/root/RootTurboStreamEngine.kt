@@ -2383,8 +2383,8 @@ class RootTurboStreamEngine(
                 }
                 appendLog(
                     "$label App Data: sending ${toSendData.size} changed file(s) (${NetworkUtils.formatBytes(toSendDataBytes)}) in $totalBatches parallel batch(es)" +
-                        if (appSkippedFiles > 0) " • skipped $appSkippedFiles unchanged (${NetworkUtils.formatBytes(appSkippedBytes)})" else "" +
-                        if (!needApk && localApkBytes > 0L) " • APK up-to-date" else ""
+                        (if (appSkippedFiles > 0) " • skipped $appSkippedFiles unchanged (${NetworkUtils.formatBytes(appSkippedBytes)})" else "") +
+                        (if (!needApk && localApkBytes > 0L) " • APK up-to-date" else "")
                 )
             } else {
                 if (!needApk) {
@@ -3021,47 +3021,34 @@ class RootTurboStreamEngine(
                             remaining -= n
                             onBytes(n.toLong())
                         }
-                        // Pad zeros only if file shrank concurrently during read to preserve framing
                         if (remaining > 0L) {
-                            val zeros = ByteArray(minOf(remaining, 64 * 1024L).toInt())
-                            while (remaining > 0L) {
-                                val pad = minOf(remaining, zeros.size.toLong()).toInt()
-                                out.write(zeros, 0, pad)
-                                remaining -= pad
-                            }
+                            throw java.io.IOException("Source file truncated mid-stream: $cleanRel ($remaining bytes missing)")
                         }
                     }
                 }
                 onFileDone()
             } else {
                 // Protected root path (e.g. /data/media/0/Android/data/...): stream raw bytes via cat without tar overhead
-                val rootStream = runCatching { rootManager.openRootReadStream(rootFullPath) }.getOrNull()
-                if (rootStream != null) {
-                    out.writeInt(relBytes.size)
-                    out.write(relBytes)
-                    out.writeLong(entry.mtimeSec)
-                    out.writeLong(actualSize)
-                    out.writeByte(CHUNK_FLAG_RAW.toInt())
-                    out.writeLong(actualSize)
-                    rootStream.use { ris ->
-                        var remaining = actualSize
-                        while (remaining > 0L) {
-                            ensureActiveTransfer()
-                            val toRead = minOf(remaining, readBuf.size.toLong()).toInt()
-                            val n = ris.read(readBuf, 0, toRead)
-                            if (n <= 0) break
-                            out.write(readBuf, 0, n)
-                            remaining -= n
-                            onBytes(n.toLong())
-                        }
-                        if (remaining > 0L) {
-                            val zeros = ByteArray(minOf(remaining, 64 * 1024L).toInt())
-                            while (remaining > 0L) {
-                                val pad = minOf(remaining, zeros.size.toLong()).toInt()
-                                out.write(zeros, 0, pad)
-                                remaining -= pad
-                            }
-                        }
+                val rootStream = rootManager.openRootReadStream(rootFullPath)
+                out.writeInt(relBytes.size)
+                out.write(relBytes)
+                out.writeLong(entry.mtimeSec)
+                out.writeLong(actualSize)
+                out.writeByte(CHUNK_FLAG_RAW.toInt())
+                out.writeLong(actualSize)
+                rootStream.use { ris ->
+                    var remaining = actualSize
+                    while (remaining > 0L) {
+                        ensureActiveTransfer()
+                        val toRead = minOf(remaining, readBuf.size.toLong()).toInt()
+                        val n = ris.read(readBuf, 0, toRead)
+                        if (n <= 0) break
+                        out.write(readBuf, 0, n)
+                        remaining -= n
+                        onBytes(n.toLong())
+                    }
+                    if (remaining > 0L) {
+                        throw java.io.IOException("Protected source file truncated mid-stream: $cleanRel ($remaining bytes missing)")
                     }
                 }
                 onFileDone()
@@ -3777,7 +3764,7 @@ class RootTurboStreamEngine(
                 reportReceiveProgress(ctx, 0L, RootClonePhase.STREAMING_ANDROID_DATA, "Dumping Android/data & OBB → LocalPulse/...", true)
                 pipeChunkedSectionIntoRootCommand(
                     inp = inp,
-                    rootCommand = "mkdir -p $RECEIVER_CLONE_ROOT/Android/data $RECEIVER_CLONE_ROOT/Android/obb && tar -xf - -C $RECEIVER_CLONE_ROOT 2>/dev/null || true",
+                    rootCommand = "mkdir -p $RECEIVER_CLONE_ROOT/Android/data $RECEIVER_CLONE_ROOT/Android/obb && tar -xf - -C $RECEIVER_CLONE_ROOT",
                     isV2Chunked = isV2Chunked,
                     inflater = inflater,
                     compressionSavedBytes = ctx.compressionSavedBytes,
@@ -3835,7 +3822,7 @@ class RootTurboStreamEngine(
                 try {
                     val receivedApkBytes = pipeChunkedSectionIntoRootCommand(
                         inp = inp,
-                        rootCommand = "rm -rf $tmpDir && mkdir -p $tmpDir && tar -xf - -C $tmpDir 2>/dev/null || true",
+                        rootCommand = "rm -rf $tmpDir && mkdir -p $tmpDir && tar -xf - -C $tmpDir",
                         isV2Chunked = isV2Chunked,
                         inflater = inflater,
                         compressionSavedBytes = ctx.compressionSavedBytes,
@@ -3921,7 +3908,7 @@ class RootTurboStreamEngine(
                     rootManager.runRootCommand("am force-stop ${rootManager.shellQuote(safePkg)} >/dev/null 2>&1 || true", timeoutSeconds = 6)
                 }
                 reportReceiveProgress(ctx, 0L, phase, "Restoring /data/data/$safePkg (Delta Sync)...", true)
-                pipeChunkedSectionIntoRootCommand(
+                val deltaBytes = pipeChunkedSectionIntoRootCommand(
                     inp = inp,
                     rootCommand = "DATA_DIR='/data/user/0/$safePkg'; [ -d \"\$DATA_DIR\" ] || DATA_DIR='/data/data/$safePkg'; if [ -d \"\$DATA_DIR\" ]; then TAR_NSO=\"\"; if tar --help 2>&1 | grep -q -- 'no-same-owner'; then TAR_NSO=\"--no-same-owner\"; fi; tar \${TAR_NSO} --exclude='./lib' -xpf - -C \"\$DATA_DIR\"; else cat >/dev/null; fi",
                     isV2Chunked = isV2Chunked,
@@ -3930,6 +3917,26 @@ class RootTurboStreamEngine(
                     sessionCancelled = ctx.cancelled,
                     onBytes = { reportReceiveProgress(ctx, it, phase, "Restoring /data/data/$safePkg (Delta Sync)...", false) }
                 )
+                if (deltaBytes > 0L) {
+                    val deltaFixScript = """
+                        DATA_DIR="/data/user/0/$safePkg"
+                        [ -d "${'$'}DATA_DIR" ] || DATA_DIR="/data/data/$safePkg"
+                        UID_VAL=${'$'}(stat -L -c '%u' "/data/user/0/$safePkg" 2>/dev/null || stat -L -c '%u' "/data/data/$safePkg" 2>/dev/null || echo '')
+                        if [ -z "${'$'}UID_VAL" ] || [ "${'$'}UID_VAL" = "0" ]; then
+                            UID_VAL=${'$'}(dumpsys package ${rootManager.shellQuote(safePkg)} 2>/dev/null | grep -m1 -E 'userId=|appId=' | sed -E 's/.*(userId|appId)=([0-9]+).*/\2/' || echo '')
+                        fi
+                        if [ -n "${'$'}UID_VAL" ] && [ "${'$'}UID_VAL" -gt 0 ] 2>/dev/null && [ -d "${'$'}DATA_DIR" ]; then
+                            CE_CTX=${'$'}(ls -Zd "${'$'}DATA_DIR" 2>/dev/null | awk '{print ${'$'}1}')
+                            chown -R "${'$'}UID_VAL:${'$'}UID_VAL" "${'$'}DATA_DIR" >/dev/null 2>&1 || true
+                            if [ -n "${'$'}CE_CTX" ] && echo "${'$'}CE_CTX" | grep -qE 'app_data_file|privapp_data_file'; then
+                                chcon -R "${'$'}CE_CTX" "${'$'}DATA_DIR" >/dev/null 2>&1 || restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true
+                            else
+                                restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true
+                            fi
+                        fi
+                    """.trimIndent()
+                    rootManager.runRootCommand(deltaFixScript, timeoutSeconds = 20)
+                }
             }
 
             SECTION_APP_DATA -> {
@@ -4578,7 +4585,10 @@ class RootTurboStreamEngine(
                 }
                 if (!sinkBroken) runCatching { sink.flush() }
             }
-            runCatching { proc.waitFor() }
+            val exitCode = runCatching { proc.waitFor() }.getOrDefault(-1)
+            if (exitCode != 0) {
+                throw java.io.IOException("Root stream extraction failed (exit $exitCode)")
+            }
             return total
         } finally {
             untrackProcess(proc)
@@ -5252,7 +5262,7 @@ class RootTurboStreamEngine(
                     batchId++
                     val listFile = writeTempPathListFile(cur, "lp_pull_${batchId}")
                     val qList = rootManager.shellQuote(listFile.absolutePath)
-                    val tarCmd = "cd ${rootManager.shellQuote(baseDir)} && tar -cf - -T $qList 2>/dev/null || true"
+                    val tarCmd = "cd ${rootManager.shellQuote(baseDir)} && tar -cf - -T $qList"
                     try {
                         out.writeByte(PULL_FRAME_TAR.toInt())
                         out.writeInt(cur.size)
@@ -5305,12 +5315,7 @@ class RootTurboStreamEngine(
                         remaining -= n
                     }
                     if (remaining > 0L) {
-                        val zeros = ByteArray(minOf(remaining, 64 * 1024L).toInt())
-                        while (remaining > 0L) {
-                            val pad = minOf(remaining, zeros.size.toLong()).toInt()
-                            out.write(zeros, 0, pad)
-                            remaining -= pad
-                        }
+                        throw java.io.IOException("Pull source file truncated mid-stream: ${item.relativePath} ($remaining bytes missing)")
                     }
                 }
                 out.flush()
@@ -5365,7 +5370,10 @@ class RootTurboStreamEngine(
             }
             out.writeInt(0)
             out.flush()
-            runCatching { proc.waitFor() }
+            val exitCode = runCatching { proc.waitFor() }.getOrDefault(-1)
+            if (exitCode != 0 && !receiverStopFlag.get()) {
+                throw java.io.IOException("Pull tar archive failed (exit $exitCode)")
+            }
         } finally {
             untrackProcess(proc)
             runCatching { proc.destroyForcibly() }

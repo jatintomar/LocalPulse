@@ -156,16 +156,44 @@ class PrivilegedBridgeManager(
                     .getDeclaredConstructor(moe.shizuku.server.IRemoteProcess::class.java)
                     .apply { isAccessible = true }
                     .newInstance(remote)
-                val output = BufferedReader(InputStreamReader(process.inputStream)).use { it.readText() }
+                val stdoutBuf = StringBuilder()
+                val outThread = Thread {
+                    runCatching {
+                        BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                            var line = reader.readLine()
+                            while (line != null) {
+                                stdoutBuf.appendLine(line)
+                                line = reader.readLine()
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+                val errThread = Thread {
+                    runCatching {
+                        process.errorStream.use { it.readBytes() }
+                    }
+                }.apply { isDaemon = true; start() }
                 val completed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
                 } else {
-                    process.waitFor()
-                    true
+                    val deadline = System.currentTimeMillis() + timeoutSeconds * 1000L
+                    var done = false
+                    while (System.currentTimeMillis() < deadline) {
+                        try {
+                            process.exitValue()
+                            done = true
+                            break
+                        } catch (_: IllegalThreadStateException) {
+                            Thread.sleep(50L)
+                        }
+                    }
+                    done
                 }
-                val code = if (completed) process.exitValue() else -1
                 if (!completed) runCatching { process.destroy() }
-                code to output.trim()
+                outThread.join(1000L)
+                errThread.join(500L)
+                val code = if (completed) runCatching { process.exitValue() }.getOrDefault(-1) else -1
+                code to stdoutBuf.toString().trim()
             }.getOrElse { err ->
                 -1 to (err.message ?: "Shizuku shell failed")
             }

@@ -2543,6 +2543,28 @@ class DirectAppStreamEngine(
 
                     FRAME_TAR_STREAM -> {
                         val archiveName = sanitizeFileName(inp.readUTF())
+                        // Remove conflicting archive/mirror formats so restore always uses the newly streamed payload
+                        val conflictingCleanup = when (archiveName) {
+                            "data.tar" -> listOf("data.tar.gz", "mirror_data")
+                            "data.tar.gz" -> listOf("data.tar", "mirror_data")
+                            "data_de.tar" -> listOf("data_de.tar.gz", "mirror_data_de")
+                            "data_de.tar.gz" -> listOf("data_de.tar", "mirror_data_de")
+                            "ext_data.tar" -> listOf("ext_data.tar.gz", "mirror_ext_data")
+                            "ext_data.tar.gz" -> listOf("ext_data.tar", "mirror_ext_data")
+                            "obb.tar" -> listOf("obb.tar.gz", "mirror_obb")
+                            "obb.tar.gz" -> listOf("obb.tar", "mirror_obb")
+                            "ext_media.tar" -> listOf("ext_media.tar.gz", "mirror_ext_media")
+                            "ext_media.tar.gz" -> listOf("ext_media.tar", "mirror_ext_media")
+                            else -> emptyList()
+                        }
+                        if (conflictingCleanup.isNotEmpty()) {
+                            val rmTargets = conflictingCleanup.joinToString(" ") {
+                                rootManager.shellQuote("$currentStagingRootPath/$it")
+                            }
+                            runCatching {
+                                rootManager.runRootCommand("rm -rf $rmTargets >/dev/null 2>&1 || true", timeoutSeconds = 10)
+                            }
+                        }
                         _state.update { it.copy(currentStage = "$currentLabel • Writing $archiveName...") }
                         openDirectOrRootOutput(currentStagingEmulatedDir, currentStagingRootPath, archiveName) { targetOut ->
                             while (true) {
@@ -2604,6 +2626,14 @@ class DirectAppStreamEngine(
                     FRAME_DIRECT_FILES -> {
                         val mirrorSubdir = inp.readUTF().trim()
                         require(ALLOWED_MIRROR_SUBDIRS.contains(mirrorSubdir)) { "Invalid mirror subdir: $mirrorSubdir" }
+                        val baseSection = MIRROR_TO_TAR_MAP.firstOrNull { it.first == mirrorSubdir }?.second
+                        if (baseSection != null) {
+                            val staleTarQ = rootManager.shellQuote("$currentStagingRootPath/$baseSection.tar")
+                            val staleGzQ = rootManager.shellQuote("$currentStagingRootPath/$baseSection.tar.gz")
+                            runCatching {
+                                rootManager.runRootCommand("rm -f $staleTarQ $staleGzQ >/dev/null 2>&1 || true", timeoutSeconds = 8)
+                            }
+                        }
                         val mirrorDir = "$currentStagingRootPath/$mirrorSubdir"
                         val stagingEmulated = currentStagingEmulatedDir
                             ?: File("${RootAppSsaidBackupManager.APP_BACKUPS_SDCARD_PATH}/$currentPkg")
@@ -2685,17 +2715,20 @@ class DirectAppStreamEngine(
                         // Single deferred ownership/SELinux fix on user-visible files & external dirs (without clobbering private mirror_data POSIX bits!)
                         if (receivedPackages.isNotEmpty()) {
                             val fixCmd = receivedPackages.joinToString("\n") { p ->
-                                val pq = rootManager.shellQuote("${RootAppSsaidBackupManager.APP_BACKUPS_ROOT}/$p")
+                                val basePath = "${RootAppSsaidBackupManager.APP_BACKUPS_ROOT}/$p"
+                                val pq = rootManager.shellQuote(basePath)
                                 buildString {
                                     append("chown 1023:1023 $pq >/dev/null 2>&1 || true; ")
                                     append("chmod 2770 $pq >/dev/null 2>&1 || true; ")
                                     append("find $pq -maxdepth 1 -type f -exec chown 1023:1023 {} + -exec chmod 0660 {} + >/dev/null 2>&1 || true; ")
-                                    append("for sub in apks mirror_ext_data mirror_obb mirror_ext_media; do ")
-                                    append("if [ -d \"$pq/${'$'}sub\" ]; then ")
-                                    append("chown -R 1023:1023 \"$pq/${'$'}sub\" >/dev/null 2>&1 || true; ")
-                                    append("find \"$pq/${'$'}sub\" -type d -exec chmod 2770 {} + 2>/dev/null || true; ")
-                                    append("find \"$pq/${'$'}sub\" -type f -exec chmod 0660 {} + 2>/dev/null || true; ")
-                                    append("fi; done; ")
+                                    for (sub in listOf("apks", "mirror_ext_data", "mirror_obb", "mirror_ext_media")) {
+                                        val subQ = rootManager.shellQuote("$basePath/$sub")
+                                        append("if [ -d $subQ ]; then ")
+                                        append("chown -R 1023:1023 $subQ >/dev/null 2>&1 || true; ")
+                                        append("find $subQ -type d -exec chmod 2770 {} + 2>/dev/null || true; ")
+                                        append("find $subQ -type f -exec chmod 0660 {} + 2>/dev/null || true; ")
+                                        append("fi; ")
+                                    }
                                     append("restorecon -RF $pq >/dev/null 2>&1 || true")
                                 }
                             }
@@ -2818,8 +2851,12 @@ class DirectAppStreamEngine(
                 block(out)
                 out.flush()
             }
+            val exitCode = proc.waitFor()
+            if (exitCode != 0) {
+                val errTxt = runCatching { proc.errorStream.bufferedReader().readText().trim() }.getOrDefault("")
+                throw java.io.IOException("Root write failed for $relPath (exit $exitCode${if (errTxt.isNotBlank()) ": $errTxt" else ""})")
+            }
         } finally {
-            runCatching { proc.waitFor() }
             runCatching { proc.destroy() }
         }
     }

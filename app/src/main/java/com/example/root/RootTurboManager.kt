@@ -2215,6 +2215,7 @@ class RootTurboManager(private val context: Context) {
                                 chmod 0660 "${'$'}TARGET" >/dev/null 2>&1 || true
                             fi
                             restorecon -RF "${'$'}TARGET" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 "${'$'}TARGET" >/dev/null 2>&1 || true
+                            echo "SCAN_TARGET:${'$'}TARGET"
                         done
                         RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS UserFolders"
                     """.trimIndent())
@@ -2224,17 +2225,19 @@ class RootTurboManager(private val context: Context) {
                         val qTarget = shellQuote("/data/media/0/$relPath")
                         val qTargetParent = shellQuote(("/data/media/0/$relPath").substringBeforeLast('/'))
                         appendLine("""
-                            if [ -e $qEntry ]; then
+                            if [ -d $qEntry ]; then
+                                mkdir -p $qTarget 2>/dev/null || true
+                                cp -rf $qEntry/. $qTarget/ 2>/dev/null || COPY_ERRORS=${'$'}((COPY_ERRORS + 1))
+                                chown -R 1023:1023 $qTarget >/dev/null 2>&1 || chown -R media_rw:media_rw $qTarget >/dev/null 2>&1 || true
+                                find $qTarget -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 $qTarget >/dev/null 2>&1 || true
+                                find $qTarget -type f -exec chmod 0660 {} + 2>/dev/null || true
+                                restorecon -RF $qTarget >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 $qTarget >/dev/null 2>&1 || true
+                            elif [ -e $qEntry ]; then
                                 mkdir -p $qTargetParent 2>/dev/null || true
                                 cp -rf $qEntry $qTarget 2>/dev/null || COPY_ERRORS=${'$'}((COPY_ERRORS + 1))
-                                chown -R 1023:1023 $qTarget >/dev/null 2>&1 || chown -R media_rw:media_rw $qTarget >/dev/null 2>&1 || true
-                                if [ -d $qTarget ]; then
-                                    find $qTarget -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 $qTarget >/dev/null 2>&1 || true
-                                    find $qTarget -type f -exec chmod 0660 {} + 2>/dev/null || true
-                                else
-                                    chmod 0660 $qTarget >/dev/null 2>&1 || true
-                                fi
-                                restorecon -RF $qTarget >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 $qTarget >/dev/null 2>&1 || true
+                                chown 1023:1023 $qTarget >/dev/null 2>&1 || chown media_rw:media_rw $qTarget >/dev/null 2>&1 || true
+                                chmod 0660 $qTarget >/dev/null 2>&1 || true
+                                restorecon -RF $qTarget >/dev/null 2>&1 || chcon u:object_r:media_rw_data_file:s0 $qTarget >/dev/null 2>&1 || true
                             fi
                         """.trimIndent())
                     }
@@ -2248,7 +2251,7 @@ class RootTurboManager(private val context: Context) {
 
         val res = runRootCommand(script, timeoutSeconds = 240)
         // Index restored files via app-process MediaScanner (more reliable than root content call on Android 11+)
-        val mediaScanTargets = mutableListOf<String>()
+        val mediaScanTargets = LinkedHashSet<String>()
         if (restoreWhatsAppMedia) {
             mediaScanTargets.add("/storage/emulated/0/Android/media/com.whatsapp")
             mediaScanTargets.add("/storage/emulated/0/Android/media/com.whatsapp.w4b")
@@ -2258,8 +2261,16 @@ class RootTurboManager(private val context: Context) {
         rootFallbackRelPaths.forEach { rel ->
             mediaScanTargets.add("/storage/emulated/0/$rel")
         }
+        res.stdout.lineSequence()
+            .filter { it.startsWith("SCAN_TARGET:") }
+            .forEach { line ->
+                val rawTarget = line.removePrefix("SCAN_TARGET:").trim()
+                if (rawTarget.isNotEmpty()) {
+                    mediaScanTargets.add(toEmulatedStoragePath(rawTarget))
+                }
+            }
         if (mediaScanTargets.isNotEmpty()) {
-            scanRestoredPathsWithMediaStore(mediaScanTargets)
+            scanRestoredPathsWithMediaStore(mediaScanTargets.toList())
         }
         val okLine = res.stdout.lines().lastOrNull { it.startsWith("RESTORE_OK:") }
         if (okLine != null) {

@@ -2109,8 +2109,15 @@ class ResumableUploadClient(
         // Check if this batch actually needs root (root:// URIs or protected paths) and can stream over ONE `su -mm` pipe!
         val eligibleBatch = batch.filter { !cancelledFileIds.contains(it.id) && tokens[it.id] != null }
         val batchRequiresRoot = eligibleBatch.any { item ->
-            val u = item.uriString
-            (u != null && u.startsWith("root:")) || isProtectedRootPath(item.relativePath)
+            val u = item.uriString ?: return@any false
+            if (u.startsWith("root:") || isProtectedRootPath(item.relativePath)) return@any true
+            val uri = Uri.parse(u)
+            val directPath = resolveDirectStoragePath(uri)
+            if (directPath != null) {
+                isProtectedRootPath(directPath) || !java.io.File(directPath).canRead()
+            } else {
+                false
+            }
         }
         val resolvedRootPaths: List<Pair<SelectedTransferItem, String>>? = if (useRootZeroFuse && rootManager != null && eligibleBatch.isNotEmpty() && batchRequiresRoot) {
             val mapped = eligibleBatch.mapNotNull { it ->

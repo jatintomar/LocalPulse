@@ -1217,12 +1217,17 @@ class RootAppSsaidBackupManager(
                 if [ "${'$'}APKS_NEED_COPY" = "1" ]; then
                     rm -rf $destQ/apks && mkdir -p $destQ/apks
                     CNT=0
-                    pm path $pkgQ 2>/dev/null | sed 's/^package://' | while read -r ap; do
+                    CP_ERR=0
+                    for ap in ${'$'}(pm path $pkgQ 2>/dev/null | sed 's/^package://'); do
                         [ -f "${'$'}ap" ] || continue
-                        cp -f "${'$'}ap" $destQ/apks/"${'$'}(basename "${'$'}ap")"
+                        if cp -f "${'$'}ap" $destQ/apks/"${'$'}(basename "${'$'}ap")"; then
+                            CNT=${'$'}((CNT + 1))
+                        else
+                            CP_ERR=${'$'}((CP_ERR + 1))
+                        fi
                     done
-                    CNT=${'$'}(ls $destQ/apks/*.apk 2>/dev/null | wc -l)
                     echo "APK_SKIPPED=0"
+                    echo "APK_CP_ERR=${'$'}CP_ERR"
                     echo "APK_COUNT=${'$'}CNT"
                 fi
             """.trimIndent()
@@ -1230,6 +1235,13 @@ class RootAppSsaidBackupManager(
             apkCount = apkRes.stdout.lines()
                 .firstOrNull { it.startsWith("APK_COUNT=") }
                 ?.removePrefix("APK_COUNT=")?.trim()?.toIntOrNull() ?: 0
+            val apkCpErr = apkRes.stdout.lines()
+                .firstOrNull { it.startsWith("APK_CP_ERR=") }
+                ?.removePrefix("APK_CP_ERR=")?.trim()?.toIntOrNull() ?: 0
+            if (apkCpErr > 0 || apkCount <= 0) {
+                onDetailLog("✗ Failed ${app.label}: APK copy error (copied=$apkCount, errors=$apkCpErr)")
+                return@withContext false to DeltaMirrorResult()
+            }
             if (apkRes.stdout.contains("APK_SKIPPED=1")) {
                 totalSkippedFiles += apkCount
                 totalSkippedBytes += app.apkBytes
@@ -1345,7 +1357,7 @@ class RootAppSsaidBackupManager(
                 val extTarScript = buildString {
                     appendLine("rm -rf $destQ/mirror_ext_data $destQ/mirror_obb $destQ/mirror_ext_media $destQ/ext_data.tar $destQ/ext_data.tar.gz $destQ/obb.tar $destQ/obb.tar.gz $destQ/ext_media.tar $destQ/ext_media.tar.gz >/dev/null 2>&1 || true")
                     appendLine("if [ -d \"/data/media/0/Android/data/$pkg\" ] && [ -n \"\$(ls -A \"/data/media/0/Android/data/$pkg\" 2>/dev/null)\" ]; then")
-                    appendLine("  tar -czf $destQ/ext_data.tar.gz --exclude='cache' -C \"/data/media/0/Android/data/$pkg\" . || { echo 'ERR:ext_data tar failed'; exit 1; }")
+                    appendLine("  tar -czf $destQ/ext_data.tar.gz --exclude='./cache' -C \"/data/media/0/Android/data/$pkg\" . || { echo 'ERR:ext_data tar failed'; exit 1; }")
                     appendLine("fi")
                     appendLine("if [ -d \"/data/media/0/Android/obb/$pkg\" ] && [ -n \"\$(ls -A \"/data/media/0/Android/obb/$pkg\" 2>/dev/null)\" ]; then")
                     appendLine("  tar -czf $destQ/obb.tar.gz -C \"/data/media/0/Android/obb/$pkg\" . || { echo 'ERR:obb tar failed'; exit 1; }")
@@ -1743,8 +1755,10 @@ class RootAppSsaidBackupManager(
             appendLine("  if [ \"\${APK_COUNT}\" -eq 1 ]; then")
             appendLine("    SINGLE_APK=\$(ls \"\${TMP_INST}\"/*.apk 2>/dev/null | head -n 1)")
             appendLine("    if [ -n \"\${SINGLE_APK}\" ]; then")
-            appendLine("      OUT=\$(pm install -r -g \"\${SINGLE_APK}\" 2>&1 || pm install -r \"\${SINGLE_APK}\" 2>&1 || pm install -r -d \"\${SINGLE_APK}\" 2>&1)")
-            appendLine("      if printf '%s' \"\${OUT}\" | grep -q 'Success'; then INSTALLED=1; else LAST_ERR=\"\${OUT}\"; fi")
+            appendLine("      for S_FLAGS in '-r -g -i com.android.vending --bypass-low-target-sdk-block' '-r -g -i com.android.vending' '-r -g --bypass-low-target-sdk-block' '-r -g' '-r' '-r -d -g' '-r -d'; do")
+            appendLine("        OUT=\$(pm install \${S_FLAGS} \"\${SINGLE_APK}\" 2>&1)")
+            appendLine("        if printf '%s' \"\${OUT}\" | grep -q 'Success'; then INSTALLED=1; break; else LAST_ERR=\"\${OUT}\"; fi")
+            appendLine("      done")
             appendLine("    fi")
             appendLine("  else")
             appendLine("    SID=\$(pm install-create -r -g -S \"\${TOTAL}\" 2>&1 | sed -n 's/.*\\[\\([0-9]*\\)\\].*/\\1/p' | head -n 1)")

@@ -261,7 +261,7 @@ class ExternalUsbBackupEngine(
         val script = """
             sync
             ${volCmd}umount $mntQ 2>/dev/null || umount -l $mntQ 2>/dev/null || true
-            if grep -q " ${drive.mountPath} " /proc/mounts 2>/dev/null; then
+            if grep -Fq " ${drive.mountPath} " /proc/mounts 2>/dev/null; then
                 echo "EJECT_BUSY"
             else
                 echo "EJECT_OK"
@@ -571,6 +571,7 @@ class ExternalUsbBackupEngine(
                         excludes = task.excludes,
                         skipExisting = options.skipExistingDeltaSync,
                         isExternalDst = true,
+                        maxSingleFileBytes = if (drive.isFat32) 4_294_967_295L else Long.MAX_VALUE,
                         onBytes = ::reportBytes
                     )
                     skippedFilesTotal.addAndGet(res.skippedFiles)
@@ -973,6 +974,7 @@ class ExternalUsbBackupEngine(
         excludes: List<String>,
         skipExisting: Boolean,
         isExternalDst: Boolean,
+        maxSingleFileBytes: Long = Long.MAX_VALUE,
         onBytes: (Long) -> Unit
     ): CopyStats = withContext(Dispatchers.IO) {
         val srcQ = rootManager.shellQuote(srcPath)
@@ -992,6 +994,11 @@ class ExternalUsbBackupEngine(
             val parts = typeCheck.split('|')
             val sz = parts.getOrNull(1)?.toLongOrNull() ?: 0L
             val mt = parts.getOrNull(2)?.toLongOrNull() ?: 0L
+            if (sz > maxSingleFileBytes) {
+                throw IllegalStateException(
+                    "File '${srcPath.substringAfterLast('/')}' (${NetworkUtils.formatBytes(sz)}) exceeds FAT32's 4 GB limit. Format drive as exFAT or ext4."
+                )
+            }
             if (skipExisting) {
                 val dstCheck = rootManager.runRootCommand(
                     "if [ -f $dstQ ]; then stat -c '%s|%Y' $dstQ 2>/dev/null; fi",
@@ -1052,6 +1059,11 @@ class ExternalUsbBackupEngine(
             val rel = line.substring(p2 + 1).removePrefix("./")
             if (rel.isBlank() || rel.contains('\n') || rel.contains('\r')) return@forEach
 
+            if (sz > maxSingleFileBytes) {
+                throw IllegalStateException(
+                    "File '${rel.substringAfterLast('/')}' (${NetworkUtils.formatBytes(sz)}) exceeds FAT32's 4 GB limit. Format drive as exFAT or ext4."
+                )
+            }
             if (skipExisting && isFileUnchanged(sz, mt, dstMap[rel])) {
                 skippedCount++
                 skippedBytes += sz
