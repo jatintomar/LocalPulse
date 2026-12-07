@@ -3558,13 +3558,24 @@ class RootTurboStreamEngine(
                             fi
                             if [ -n "${'$'}UID_VAL" ] && [ "${'$'}UID_VAL" -gt 0 ] 2>/dev/null && [ -d "${'$'}DATA_DIR" ]; then
                                 CE_CTX=${'$'}(ls -Zd "${'$'}DATA_DIR" 2>/dev/null | awk '{print ${'$'}1}')
-                                chown -R "${'$'}UID_VAL:${'$'}UID_VAL" "${'$'}DATA_DIR" >/dev/null 2>&1 || true
-                                if [ -n "${'$'}CE_CTX" ] && echo "${'$'}CE_CTX" | grep -qE 'app_data_file|privapp_data_file'; then
-                                    chcon -R "${'$'}CE_CTX" "${'$'}DATA_DIR" >/dev/null 2>&1 || restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true
+                                chown -hR "${'$'}UID_VAL:${'$'}UID_VAL" "${'$'}DATA_DIR" >/dev/null 2>&1 || chown -R "${'$'}UID_VAL:${'$'}UID_VAL" "${'$'}DATA_DIR" >/dev/null 2>&1 || true
+                                if [ -n "${'$'}CE_CTX" ] && [ "${'$'}CE_CTX" != "?" ] && echo "${'$'}CE_CTX" | grep -qE 'app_data_file|privapp_data_file'; then
+                                    chcon -hR "${'$'}CE_CTX" "${'$'}DATA_DIR" >/dev/null 2>&1 || chcon -R "${'$'}CE_CTX" "${'$'}DATA_DIR" >/dev/null 2>&1 || restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true
                                 else
                                     restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true
                                 fi
+                                for GMS_BASE in "${'$'}DATA_DIR" "/data/data/$safePkg" "/data/user_de/0/$safePkg"; do
+                                    [ -d "${'$'}GMS_BASE" ] || continue
+                                    rm -f "${'$'}GMS_BASE/databases/com.google.android.datatransport.events" \
+                                          "${'$'}GMS_BASE/databases/com.google.android.datatransport.events-journal" \
+                                          "${'$'}GMS_BASE/databases/com.google.android.datatransport.events-wal" \
+                                          "${'$'}GMS_BASE/databases/com.google.android.datatransport.events-shm" \
+                                          "${'$'}GMS_BASE/no_backup/com.google.android.gms.appid-no-backup" \
+                                          "${'$'}GMS_BASE/shared_prefs/com.google.android.gms.appid.xml" \
+                                          "${'$'}GMS_BASE/shared_prefs/com.google.android.gms.measurement.prefs.xml" 2>/dev/null || true
+                                done
                             fi
+                            cmd package enable ${rootManager.shellQuote(safePkg)} >/dev/null 2>&1 || pm enable ${rootManager.shellQuote(safePkg)} >/dev/null 2>&1 || true
                             dumpsys deviceidle whitelist +${rootManager.shellQuote(safePkg)} >/dev/null 2>&1 || true
                         """.trimIndent()
                         rootManager.runRootCommand(fixScript, timeoutSeconds = 30)
@@ -3926,6 +3937,29 @@ class RootTurboStreamEngine(
                                         fi
                                         pm install-abandon "${'$'}SID" >/dev/null 2>&1 || true
                                     done
+                                    if [ "${'$'}INST_OK" -eq 0 ]; then
+                                        chmod 0777 "$tmpDir" "$tmpDir"/*.apk 2>/dev/null || true
+                                        SID_SYS=${'$'}(su 1000 -c "cmd package install-create --user 0 -i com.android.vending --install-reason 4 -r -d -t --bypass-low-target-sdk-block 2>/dev/null" | tr -dc '0-9')
+                                        if [ -z "${'$'}SID_SYS" ]; then
+                                            SID_SYS=${'$'}(su 1000 -c "cmd package install-create --user 0 -i com.android.vending --install-reason 4 -r -d 2>/dev/null" | tr -dc '0-9')
+                                        fi
+                                        if [ -n "${'$'}SID_SYS" ]; then
+                                            C_IDX=0; SYS_WOK=1
+                                            for f in "$tmpDir"/*.apk; do
+                                                [ -f "${'$'}f" ] || continue
+                                                C_IDX=${'$'}((C_IDX + 1))
+                                                if ! (su 1000 -c "cmd package install-write ${'$'}SID_SYS split_${'$'}C_IDX '${'$'}f' >/dev/null 2>&1" || cmd package install-write "${'$'}SID_SYS" "split_${'$'}C_IDX" "${'$'}f" >/dev/null 2>&1); then
+                                                    SYS_WOK=0; break
+                                                fi
+                                            done
+                                            if [ "${'$'}SYS_WOK" -eq 1 ]; then
+                                                COUT=${'$'}(su 1000 -c "cmd package install-commit ${'$'}SID_SYS 2>&1" || cmd package install-commit "${'$'}SID_SYS" 2>&1)
+                                                if printf '%s' "${'$'}COUT" | grep -iq 'Success'; then INST_OK=1; else LAST_ERR="${'$'}COUT"; fi
+                                            else
+                                                su 1000 -c "cmd package install-abandon ${'$'}SID_SYS >/dev/null 2>&1" || pm install-abandon "${'$'}SID_SYS" >/dev/null 2>&1 || true
+                                            fi
+                                        fi
+                                    fi
                                 fi
                                 rm -rf "$tmpDir"
                                 if [ "${'$'}INST_OK" -eq 1 ] && [ -n "${'$'}(pm path "$safePkg" 2>/dev/null)" ]; then
@@ -3980,12 +4014,22 @@ class RootTurboStreamEngine(
                         fi
                         if [ -n "${'$'}UID_VAL" ] && [ "${'$'}UID_VAL" -gt 0 ] 2>/dev/null && [ -d "${'$'}DATA_DIR" ]; then
                             CE_CTX=${'$'}(ls -Zd "${'$'}DATA_DIR" 2>/dev/null | awk '{print ${'$'}1}')
-                            chown -R "${'$'}UID_VAL:${'$'}UID_VAL" "${'$'}DATA_DIR" >/dev/null 2>&1 || true
-                            if [ -n "${'$'}CE_CTX" ] && echo "${'$'}CE_CTX" | grep -qE 'app_data_file|privapp_data_file'; then
-                                chcon -R "${'$'}CE_CTX" "${'$'}DATA_DIR" >/dev/null 2>&1 || restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true
+                            chown -hR "${'$'}UID_VAL:${'$'}UID_VAL" "${'$'}DATA_DIR" >/dev/null 2>&1 || chown -R "${'$'}UID_VAL:${'$'}UID_VAL" "${'$'}DATA_DIR" >/dev/null 2>&1 || true
+                            if [ -n "${'$'}CE_CTX" ] && [ "${'$'}CE_CTX" != "?" ] && echo "${'$'}CE_CTX" | grep -qE 'app_data_file|privapp_data_file'; then
+                                chcon -hR "${'$'}CE_CTX" "${'$'}DATA_DIR" >/dev/null 2>&1 || chcon -R "${'$'}CE_CTX" "${'$'}DATA_DIR" >/dev/null 2>&1 || restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true
                             else
                                 restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true
                             fi
+                            for GMS_BASE in "${'$'}DATA_DIR" "/data/data/$safePkg" "/data/user_de/0/$safePkg"; do
+                                [ -d "${'$'}GMS_BASE" ] || continue
+                                rm -f "${'$'}GMS_BASE/databases/com.google.android.datatransport.events" \
+                                      "${'$'}GMS_BASE/databases/com.google.android.datatransport.events-journal" \
+                                      "${'$'}GMS_BASE/databases/com.google.android.datatransport.events-wal" \
+                                      "${'$'}GMS_BASE/databases/com.google.android.datatransport.events-shm" \
+                                      "${'$'}GMS_BASE/no_backup/com.google.android.gms.appid-no-backup" \
+                                      "${'$'}GMS_BASE/shared_prefs/com.google.android.gms.appid.xml" \
+                                      "${'$'}GMS_BASE/shared_prefs/com.google.android.gms.measurement.prefs.xml" 2>/dev/null || true
+                            done
                         fi
                     """.trimIndent()
                     rootManager.runRootCommand(deltaFixScript, timeoutSeconds = 20)
@@ -4018,6 +4062,9 @@ class RootTurboStreamEngine(
                         DATA_DIR="/data/user/0/$safePkg"
                         [ -d "${'$'}DATA_DIR" ] || DATA_DIR="/data/data/$safePkg"
                         if [ -d "${'$'}DATA_DIR" ]; then
+                            cmd package disable "$safePkg" >/dev/null 2>&1 || pm disable "$safePkg" >/dev/null 2>&1 || true
+                            trap 'cmd package enable "$safePkg" >/dev/null 2>&1 || pm enable "$safePkg" >/dev/null 2>&1 || true' EXIT
+                            am force-stop "$safePkg" >/dev/null 2>&1 || true
                             TAR_NSO=""
                             if tar --help 2>&1 | grep -q -- 'no-same-owner'; then TAR_NSO="--no-same-owner"; fi
                             STAGE="${'$'}{DATA_DIR}.lp_stage"
@@ -4047,13 +4094,24 @@ class RootTurboStreamEngine(
                         [ -d "${'$'}DATA_DIR" ] || DATA_DIR="/data/data/$safePkg"
                         if [ -d "${'$'}DATA_DIR" ]; then
                             CE_CTX=${'$'}(ls -Zd "${'$'}DATA_DIR" 2>/dev/null | awk '{print ${'$'}1}')
-                            chown -R "$targetUid:$targetUid" "${'$'}DATA_DIR" >/dev/null 2>&1 || true
-                            if [ -n "${'$'}CE_CTX" ] && echo "${'$'}CE_CTX" | grep -qE 'app_data_file|privapp_data_file'; then
-                                chcon -R "${'$'}CE_CTX" "${'$'}DATA_DIR" >/dev/null 2>&1 || restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true
+                            chown -hR "$targetUid:$targetUid" "${'$'}DATA_DIR" >/dev/null 2>&1 || chown -R "$targetUid:$targetUid" "${'$'}DATA_DIR" >/dev/null 2>&1 || true
+                            if [ -n "${'$'}CE_CTX" ] && [ "${'$'}CE_CTX" != "?" ] && echo "${'$'}CE_CTX" | grep -qE 'app_data_file|privapp_data_file'; then
+                                chcon -hR "${'$'}CE_CTX" "${'$'}DATA_DIR" >/dev/null 2>&1 || chcon -R "${'$'}CE_CTX" "${'$'}DATA_DIR" >/dev/null 2>&1 || restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true
                             else
                                 restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true
                             fi
+                            for GMS_BASE in "${'$'}DATA_DIR" "/data/data/$safePkg" "/data/user_de/0/$safePkg"; do
+                                [ -d "${'$'}GMS_BASE" ] || continue
+                                rm -f "${'$'}GMS_BASE/databases/com.google.android.datatransport.events" \
+                                      "${'$'}GMS_BASE/databases/com.google.android.datatransport.events-journal" \
+                                      "${'$'}GMS_BASE/databases/com.google.android.datatransport.events-wal" \
+                                      "${'$'}GMS_BASE/databases/com.google.android.datatransport.events-shm" \
+                                      "${'$'}GMS_BASE/no_backup/com.google.android.gms.appid-no-backup" \
+                                      "${'$'}GMS_BASE/shared_prefs/com.google.android.gms.appid.xml" \
+                                      "${'$'}GMS_BASE/shared_prefs/com.google.android.gms.measurement.prefs.xml" 2>/dev/null || true
+                            done
                         fi
+                        cmd package enable "$safePkg" >/dev/null 2>&1 || pm enable "$safePkg" >/dev/null 2>&1 || true
                     """.trimIndent()
                     rootManager.runRootCommand(fixOwnershipScript, timeoutSeconds = 30)
                 } else if (targetUid == null) {

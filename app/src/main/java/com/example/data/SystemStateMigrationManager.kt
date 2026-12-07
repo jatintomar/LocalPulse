@@ -410,31 +410,94 @@ class SystemStateMigrationManager(
         return ssids.size
     }
 
+    private data class ParsedWifiNet(
+        val ssid: String,
+        val security: String,
+        val psk: String
+    )
+
+    private fun parseWifiConfigStoreNetworks(xmlText: String): List<ParsedWifiNet> {
+        val out = mutableListOf<ParsedWifiNet>()
+        val netBlocks = Regex("<Network>([\\s\\S]*?)</Network>").findAll(xmlText)
+        val ssidRegex = Regex("""<string\s+name="SSID">([^<]*)</string>""")
+        val pskRegex = Regex("""<string\s+name="PreSharedKey">([^<]*)</string>""")
+        val keyMgmtRegex = Regex("""<byte-array\s+name="AllowedKeyMgmt"[^>]*>([^<]*)</byte-array>""")
+        for (blockMatch in netBlocks) {
+            val body = blockMatch.groupValues[1]
+            val rawSsid = ssidRegex.find(body)?.groupValues?.get(1)?.trim().orEmpty()
+            val ssid = rawSsid
+                .removePrefix("&quot;").removeSuffix("&quot;")
+                .removePrefix("\"").removeSuffix("\"")
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&apos;", "'")
+                .trim()
+            if (ssid.isEmpty()) continue
+            val rawPsk = pskRegex.find(body)?.groupValues?.get(1)?.trim().orEmpty()
+            val psk = rawPsk
+                .removePrefix("&quot;").removeSuffix("&quot;")
+                .removePrefix("\"").removeSuffix("\"")
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&apos;", "'")
+            val keyMgmtHex = keyMgmtRegex.find(body)?.groupValues?.get(1)?.trim().orEmpty()
+            val sec = when {
+                psk.isEmpty() -> "open"
+                keyMgmtHex.contains("0100") || keyMgmtHex.contains("0001") -> "wpa3"
+                else -> "wpa2"
+            }
+            out.add(ParsedWifiNet(ssid = ssid, security = sec, psk = psk))
+        }
+        return out.distinctBy { it.ssid }
+    }
+
     private suspend fun restoreSavedWifiRoot(dir: File): Int {
         val srcXml = File(dir, WIFI_CONFIG_XML)
         if (!srcXml.exists()) return 0
         val srcQ = rootManager.shellQuote(srcXml.absolutePath)
+        val parsedNetworks = runCatching { parseWifiConfigStoreNetworks(srcXml.readText()) }.getOrDefault(emptyList())
         val summaryCount = runCatching {
-            JSONObject(File(dir, WIFI_SUMMARY_JSON).readText()).optInt("count", 1)
-        }.getOrDefault(1)
-        val script = """
-            TARGET=""
-            for p in /data/misc/apexdata/com.android.wifi/WifiConfigStore.xml /data/misc/wifi/WifiConfigStore.xml; do
-                if [ -d "${'$'}(dirname "${'$'}p")" ]; then TARGET="${'$'}p"; break; fi
-            done
-            if [ -z "${'$'}TARGET" ]; then exit 1; fi
-            cp -f "${'$'}TARGET" "${'$'}TARGET.bak_lp" >/dev/null 2>&1 || true
-            cp -f $srcQ "${'$'}TARGET"
-            chown system:wifi "${'$'}TARGET" 2>/dev/null || chown 1000:1010 "${'$'}TARGET" 2>/dev/null || true
-            chmod 600 "${'$'}TARGET"
-            restorecon "${'$'}TARGET" >/dev/null 2>&1 || true
-            cmd wifi set-wifi-enabled disabled >/dev/null 2>&1 || true
-            sleep 1
-            cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true
-            echo "WIFI_OK"
-        """.trimIndent()
-        val res = rootManager.runRootCommand(script, timeoutSeconds = 15)
-        return if (res.stdout.contains("WIFI_OK")) summaryCount else 0
+            JSONObject(File(dir, WIFI_SUMMARY_JSON).readText()).optInt("count", parsedNetworks.size.coerceAtLeast(1))
+        }.getOrDefault(parsedNetworks.size.coerceAtLeast(1))
+        val script = buildString {
+            appendLine("TARGET=\"\"")
+            appendLine("for p in /data/misc/apexdata/com.android.wifi/WifiConfigStore.xml /data/misc/wifi/WifiConfigStore.xml; do")
+            appendLine("    if [ -d \"\$(dirname \"\${p}\")\" ]; then TARGET=\"\${p}\"; break; fi")
+            appendLine("done")
+            appendLine("FILE_OK=0")
+            appendLine("if [ -n \"\${TARGET}\" ]; then")
+            appendLine("    cp -f \"\${TARGET}\" \"\${TARGET}.bak_lp\" >/dev/null 2>&1 || true")
+            appendLine("    cp -f $srcQ \"\${TARGET}\" && FILE_OK=1")
+            appendLine("    chown system:wifi \"\${TARGET}\" 2>/dev/null || chown 1000:1010 \"\${TARGET}\" 2>/dev/null || true")
+            appendLine("    chmod 600 \"\${TARGET}\"")
+            appendLine("    restorecon \"\${TARGET}\" >/dev/null 2>&1 || true")
+            appendLine("fi")
+            appendLine("svc wifi enable >/dev/null 2>&1 || true")
+            appendLine("cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true")
+            if (parsedNetworks.isNotEmpty()) {
+                appendLine("sleep 2")
+                appendLine("API_ADDED=0")
+                for (net in parsedNetworks) {
+                    val ssidQ = rootManager.shellQuote(net.ssid)
+                    if (net.security == "open" || net.psk.isEmpty()) {
+                        appendLine("if cmd wifi add-network $ssidQ open >/dev/null 2>&1; then API_ADDED=\$((API_ADDED + 1)); fi")
+                    } else {
+                        val secQ = rootManager.shellQuote(net.security)
+                        val pskQ = rootManager.shellQuote(net.psk)
+                        appendLine("if cmd wifi add-network $ssidQ $secQ $pskQ >/dev/null 2>&1; then API_ADDED=\$((API_ADDED + 1)); fi")
+                    }
+                }
+                appendLine("if [ \"\${FILE_OK}\" -eq 1 ] || [ \"\${API_ADDED}\" -gt 0 ]; then echo \"WIFI_OK|\${API_ADDED}\"; fi")
+            } else {
+                appendLine("if [ \"\${FILE_OK}\" -eq 1 ]; then echo \"WIFI_OK|0\"; fi")
+            }
+        }
+        val res = rootManager.runRootCommand(script, timeoutSeconds = 30)
+        val okLine = res.stdout.lines().firstOrNull { it.startsWith("WIFI_OK") } ?: return 0
+        val apiAdded = okLine.substringAfter('|', "0").trim().toIntOrNull() ?: 0
+        return maxOf(summaryCount, apiAdded)
     }
 
     private suspend fun exportLauncherLayoutRoot(outTar: File): Boolean {
