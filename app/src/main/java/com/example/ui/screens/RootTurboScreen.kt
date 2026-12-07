@@ -128,6 +128,7 @@ import com.example.root.InstalledAppItem
 import com.example.root.InstalledAppSsaidInfo
 import com.example.root.LocalPulseFolderStatus
 import com.example.root.RemoteAppBackupEntry
+import com.example.root.RemoteRootDirListing
 import com.example.root.RootAutoConnectState
 import com.example.root.RootCloneCheckpoint
 import com.example.root.RootCloneOptions
@@ -139,6 +140,7 @@ import com.example.root.RootTurboTransferState
 import com.example.root.StorageCleanupScanResult
 import com.example.ui.components.DeltaDryRunDialog
 import com.example.ui.components.LocalFolderBrowserDialog
+import com.example.ui.components.RemoteRootRestoreDialog
 import com.example.ui.theme.MonoHeaderStyle
 import com.example.ui.theme.MonoMetricStyle
 import java.io.File
@@ -185,6 +187,8 @@ fun RootTurboScreen(
     onRefreshAccessCheck: () -> Boolean = { hasAllFilesAccess },
     onRequestAllFilesAccess: () -> Unit = {},
     onListRootDirectory: (suspend (String) -> List<RootDirEntry>)? = null,
+    onListRemoteRootDirectory: (suspend (String, String) -> Result<RemoteRootDirListing>)? = null,
+    onStartSelectivePullFromPeer: (String, String, List<String>, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _, _, _ -> },
     onResumeCheckpoint: (RootCloneCheckpoint) -> Unit = {},
     onDiscardCheckpoint: () -> Unit = {},
     onRefreshDiagnostics: () -> Unit,
@@ -263,6 +267,7 @@ fun RootTurboScreen(
     var parallelStreams by rememberSaveable { mutableIntStateOf(4) }
     var selectedClonePaths by rememberSaveable { mutableStateOf(listOf<String>()) }
     var showClonePathBrowser by remember { mutableStateOf(false) }
+    var showRemoteRestoreDialog by remember { mutableStateOf(false) }
     var showStorageCleanupDialog by remember { mutableStateOf(false) }
     var showDeltaDryRunDialog by remember { mutableStateOf(false) }
 
@@ -608,6 +613,64 @@ fun RootTurboScreen(
                         )
                     }
 
+                    // 3b) Restore Selective Folders & Files from 2nd Phone (Remote Pull & Restore)
+                    if (onListRemoteRootDirectory != null) {
+                        item {
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("root_remote_selective_restore_card"),
+                                shape = RoundedCornerShape(20.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.surface
+                                ),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Restore,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Restore Selective Folders & Files from 2nd Phone",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = "Browse your 2nd phone's /LocalPulse clone or Internal Storage (Photos, WhatsApp, Android/data) and restore only selected items.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    FilledTonalButton(
+                                        onClick = { showRemoteRestoreDialog = true },
+                                        enabled = rootStatus.isRootGranted && !transferState.isRunning,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("open_remote_root_restore_button"),
+                                        shape = RoundedCornerShape(14.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Browse & Restore from 2nd Phone")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // 4) Received Files Restore Card (shown directly only when cloned data already exists on this phone)
                     val hasReceivedCloneData = localPulseRestoreStatus.exists && localPulseRestoreStatus.totalFiles > 0
                     if (hasReceivedCloneData) {
@@ -792,6 +855,25 @@ fun RootTurboScreen(
             showSystemPicker = false,
             dialogTitle = "Select Files & Folders to Clone",
             confirmActionPrefix = "Queue"
+        )
+    }
+
+    if (showRemoteRestoreDialog && onListRemoteRootDirectory != null) {
+        RemoteRootRestoreDialog(
+            initialPeerIp = effectiveTargetIp,
+            discoveredDevices = discoveredDevices,
+            onListRemoteRootDirectory = onListRemoteRootDirectory,
+            onStartSelectiveRestore = { sourceIp, sourceAlias, paths, restoreLive, skipExisting ->
+                onStartSelectivePullFromPeer(
+                    sourceIp,
+                    sourceAlias,
+                    paths,
+                    restoreLive,
+                    skipExisting,
+                    compressAppData
+                )
+            },
+            onDismiss = { showRemoteRestoreDialog = false }
         )
     }
 }

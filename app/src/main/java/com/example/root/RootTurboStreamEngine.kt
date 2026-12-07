@@ -100,6 +100,12 @@ data class RootCloneCheckpoint(
     val startedAtMs: Long = 0L
 )
 
+data class RemoteRootDirListing(
+    val resolvedPath: String,
+    val localPulseExists: Boolean,
+    val entries: List<RootDirEntry>
+)
+
 data class RootTurboTransferState(
     val isRunning: Boolean = false,
     val isReceiverArmed: Boolean = false,
@@ -282,6 +288,11 @@ class RootTurboStreamEngine(
         private const val PROTOCOL_MAGIC_V2 = 0x4C505432 // "LPT2" control
         private const val PROTOCOL_WORKER_V2 = 0x4C505732 // "LPW2" parallel worker
         private const val PROTOCOL_PROBE_SPACE = 0x4C505350 // "LPSP" free space probe
+        private const val PROTOCOL_LIST_DIR = 0x4C504C44 // "LPLD" list peer root directory
+        private const val PROTOCOL_PULL_PATHS = 0x4C50504C // "LPPL" pull selective folders/files
+        private const val PULL_FRAME_TAR: Byte = 1
+        private const val PULL_FRAME_FILE: Byte = 2
+        private const val PULL_FRAME_END: Byte = 99
 
         // 8 MB socket buffers + 2 MB stream buffers align with the 16 MB kernel TCP window
         private const val SOCKET_BUF_BYTES = 8 * 1024 * 1024 // 8 MB
@@ -1251,6 +1262,522 @@ class RootTurboStreamEngine(
                 if (ack == PROTOCOL_PROBE_SPACE) inp.readLong().takeIf { it > 0L } else null
             }
         }.getOrNull()
+    }
+
+    /**
+     * Lists a directory on a connected 2nd phone running Root Turbo (Port 53318) using `su -mm`,
+     * revealing `/LocalPulse`, `DCIM`, `WhatsApp`, `Android/data`, `Android/obb`, etc.
+     * Pass `dirPath = "__AUTO__"` to open `/data/media/0/LocalPulse` automatically when populated,
+     * otherwise `/data/media/0`.
+     */
+    suspend fun listRemoteRootDirectory(
+        peerIp: String,
+        dirPath: String = "__AUTO__"
+    ): Result<RemoteRootDirListing> = withContext(Dispatchers.IO) {
+        val cleanIp = peerIp.trim()
+        if (cleanIp.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("2nd phone IP is empty"))
+        }
+        runCatching {
+            openTurboSocket(cleanIp).apply { soTimeout = 15_000 }.use { sock ->
+                val out = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 64 * 1024))
+                val inp = DataInputStream(BufferedInputStream(sock.getInputStream(), 64 * 1024))
+                out.writeInt(PROTOCOL_LIST_DIR)
+                writeUtfString(out, dirPath)
+                out.flush()
+
+                val magic = inp.readInt()
+                if (magic != PROTOCOL_LIST_DIR) {
+                    throw IllegalStateException("2nd phone rejected directory browse (ensure LocalPulse Root receiver is active)")
+                }
+                val resolvedPath = readUtfString(inp, 4096)
+                val localPulseExists = inp.readBoolean()
+                val count = inp.readInt().coerceIn(0, 50_000)
+                val list = ArrayList<RootDirEntry>(count)
+                repeat(count) {
+                    val path = readUtfString(inp, 4096)
+                    val name = readUtfString(inp, 1024)
+                    val isDir = inp.readBoolean()
+                    val size = inp.readLong().coerceAtLeast(0L)
+                    val mtime = inp.readLong().coerceAtLeast(0L)
+                    list.add(
+                        RootDirEntry(
+                            path = path,
+                            name = name,
+                            isDirectory = isDir,
+                            size = size,
+                            lastModifiedMs = mtime
+                        )
+                    )
+                }
+                RemoteRootDirListing(
+                    resolvedPath = resolvedPath,
+                    localPulseExists = localPulseExists,
+                    entries = list
+                )
+            }
+        }
+    }
+
+    /**
+     * Pulls and restores specific folders & files from the 2nd phone straight onto this (primary) phone
+     * via Zero-FUSE Root Turbo (`su -mm` + Delta Sync skip-existing + UID/SELinux/MediaStore fix).
+     */
+    fun startSelectivePullFromPeer(
+        sourceIp: String,
+        sourceAlias: String,
+        selectedPaths: List<String>,
+        restoreToLiveStorage: Boolean = true,
+        skipExistingFiles: Boolean = true,
+        compressData: Boolean = true
+    ) {
+        val cleanIp = sourceIp.trim()
+        val distinctPaths = selectedPaths.map { rootManager.toRootStoragePath(it).trimEnd('/') }
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (cleanIp.isEmpty() || distinctPaths.isEmpty()) return
+
+        senderJob?.cancel()
+        senderCancelFlag.set(false)
+        senderPausedFlag.set(false)
+
+        val destRoot = if (restoreToLiveStorage) SENDER_STORAGE_ROOT else RECEIVER_CLONE_ROOT
+        val emulatedDestRoot = File(rootManager.toEmulatedStoragePath(destRoot))
+        runCatching { emulatedDestRoot.mkdirs() }
+
+        senderJob = scope.launch(Dispatchers.IO) {
+            val locks = acquireHardwareLocks()
+            val boostSession = runCatching { rootManager.boostTransferProcessPriority() }.getOrNull()
+            val startedMs = System.currentTimeMillis()
+            val bytesReceived = AtomicLong(0L)
+            val completedFiles = AtomicInteger(0)
+            val compSaved = AtomicLong(0L)
+            val ioBuf = ByteArray(CHUNK_BUF_BYTES)
+            val outBuf = ByteArray(CHUNK_BUF_BYTES)
+            val inflater = Inflater(true)
+            val pendingMtimeFixes = ArrayList<Pair<String, Long>>(DIRECT_BATCH_MAX_FILES)
+            val touchedRelPaths = HashSet<String>(1024)
+            var sock: Socket? = null
+            var lastSpeedUpdateMs = startedMs
+            var lastSpeedBytes = 0L
+
+            fun reportPullProgress(delta: Long, phase: RootClonePhase, label: String, force: Boolean = false) {
+                val totalNow = bytesReceived.addAndGet(delta)
+                val now = System.currentTimeMillis()
+                val elapsed = now - lastSpeedUpdateMs
+                if (force || elapsed >= 350L) {
+                    val speed = if (elapsed > 0L) ((totalNow - lastSpeedBytes) * 1000L) / elapsed else _state.value.bytesPerSecond
+                    lastSpeedUpdateMs = now
+                    lastSpeedBytes = totalNow
+                    _state.value = _state.value.copy(
+                        isRunning = true,
+                        isSending = false,
+                        phase = phase,
+                        bytesTransferred = totalNow,
+                        completedFilesCount = completedFiles.get(),
+                        bytesPerSecond = speed.coerceAtLeast(0L),
+                        compressionSavedBytes = compSaved.get(),
+                        currentSectionLabel = label
+                    )
+                }
+            }
+
+            try {
+                _state.value = RootTurboTransferState(
+                    isRunning = true,
+                    isReceiverArmed = _state.value.isReceiverArmed,
+                    isSending = false,
+                    phase = RootClonePhase.CONNECTING,
+                    peerAddress = "$sourceAlias ($cleanIp)",
+                    startedAtMs = startedMs,
+                    zeroForkDirectActive = true,
+                    boostActive = boostSession?.applied == true,
+                    currentSectionLabel = "Connecting to $sourceAlias for selective restore...",
+                    recentLogs = listOf("Connecting to $sourceAlias ($cleanIp:$ROOT_TURBO_PORT) for selective restore...")
+                )
+
+                val s = openTurboSocket(cleanIp).apply { soTimeout = 120_000 }
+                sock = s
+                trackSocket(s)
+
+                val out = DataOutputStream(BufferedOutputStream(s.getOutputStream(), CHUNK_BUF_BYTES))
+                val inp = DataInputStream(BufferedInputStream(s.getInputStream(), CHUNK_BUF_BYTES))
+
+                out.writeInt(PROTOCOL_PULL_PATHS)
+                writeUtfString(out, Build.MODEL ?: "Primary Phone")
+                out.writeInt(distinctPaths.size)
+                distinctPaths.forEach { writeUtfString(out, it) }
+                out.writeBoolean(compressData)
+                out.flush()
+
+                _state.value = _state.value.copy(
+                    phase = RootClonePhase.INDEXING,
+                    currentSectionLabel = "Scanning ${distinctPaths.size} selected item(s) on $sourceAlias..."
+                )
+
+                val remoteLen = inp.readInt().coerceAtLeast(0)
+                val remoteCompressed = ByteArray(remoteLen)
+                if (remoteLen > 0) inp.readFully(remoteCompressed)
+                val remoteEntries = parsePullIndex(remoteCompressed)
+
+                if (remoteEntries.isEmpty()) {
+                    out.writeInt(-1)
+                    out.flush()
+                    _state.value = _state.value.copy(
+                        isRunning = false,
+                        boostActive = false,
+                        phase = RootClonePhase.COMPLETED,
+                        bytesPerSecond = 0L,
+                        currentSectionLabel = "No files found inside the selected folders on $sourceAlias."
+                    )
+                    appendLog("Selective restore: no files matched inside selection on $sourceAlias.")
+                    return@launch
+                }
+
+                // Compute local file map for Delta Sync skip-existing
+                val localMap = if (skipExistingFiles) {
+                    val topTargets = remoteEntries.map { it.relativePath.substringBefore('/') }
+                        .filter { it.isNotBlank() && it != "." }
+                        .distinct()
+                    if (topTargets.isEmpty()) {
+                        emptyMap()
+                    } else {
+                        val quoted = topTargets.joinToString(" ") { rootManager.shellQuote(it) }
+                        val localCmd = """
+                            cd ${rootManager.shellQuote(destRoot)} 2>/dev/null || exit 0
+                            find $quoted -type f ! -name '*.lp_part' ! -path '*/.trashed*' ! -path '*/.thumbnails*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
+                        """.trimIndent()
+                        parseRawIndexLines(rootManager.runRootCommand(localCmd, timeoutSeconds = 180).stdout)
+                            .associate { it.relativePath to (it.size to it.mtimeSec) }
+                    }
+                } else {
+                    emptyMap()
+                }
+                val localLowerMap = HashMap<String, Pair<Long, Long>>(localMap.size).apply {
+                    for ((k, v) in localMap) putIfAbsent(k.lowercase(java.util.Locale.ROOT), v)
+                }
+
+                val needed = ArrayList<PullIndexedCandidate>(remoteEntries.size)
+                var skippedCount = 0
+                var skippedBytes = 0L
+                for (cand in remoteEntries) {
+                    val localMeta = if (skipExistingFiles) {
+                        localMap[cand.relativePath] ?: localLowerMap[cand.relativePath.lowercase(java.util.Locale.ROOT)]
+                    } else null
+                    val remoteAsIndexed = IndexedFileEntry(cand.relativePath, cand.size, cand.mtimeSec)
+                    if (skipExistingFiles && isRemoteFileUnchanged(remoteAsIndexed, localMeta)) {
+                        skippedCount++
+                        skippedBytes += cand.size
+                    } else {
+                        needed.add(cand)
+                    }
+                }
+
+                val plannedBytes = needed.sumOf { it.size }
+                _state.value = _state.value.copy(
+                    phase = RootClonePhase.STREAMING_STORAGE,
+                    totalBytesToTransfer = plannedBytes,
+                    totalFilesToTransfer = needed.size,
+                    skippedFilesCount = skippedCount,
+                    skippedBytesSaved = skippedBytes,
+                    currentSectionLabel = if (needed.isEmpty()) {
+                        "All ${remoteEntries.size} selected file(s) already up-to-date!"
+                    } else {
+                        "Pulling ${needed.size} file(s) (${NetworkUtils.formatBytes(plannedBytes)}) from $sourceAlias..."
+                    }
+                )
+
+                out.writeInt(needed.size)
+                needed.forEach { out.writeInt(it.index) }
+                out.flush()
+
+                if (needed.isEmpty()) {
+                    _state.value = _state.value.copy(
+                        isRunning = false,
+                        boostActive = false,
+                        phase = RootClonePhase.COMPLETED,
+                        bytesPerSecond = 0L,
+                        currentSectionLabel = "Delta Sync: all ${remoteEntries.size} selected file(s) already identical!"
+                    )
+                    appendLog("Selective restore: skipped $skippedCount identical file(s).")
+                    return@launch
+                }
+
+                appendLog("Pulling ${needed.size} file(s) (${NetworkUtils.formatBytes(plannedBytes)}) -> ${if (restoreToLiveStorage) "Internal Storage" else "LocalPulse/"}")
+                needed.forEach { touchedRelPaths.add(it.relativePath) }
+
+                val tarDestRoot = rootManager.shellQuote(destRoot)
+                while (coroutineContext.isActive && !senderCancelFlag.get()) {
+                    val frameType = try {
+                        inp.readByte()
+                    } catch (_: EOFException) {
+                        break
+                    }
+                    if (frameType == PULL_FRAME_END) break
+
+                    when (frameType) {
+                        PULL_FRAME_TAR -> {
+                            val batchCount = inp.readInt().coerceAtLeast(0)
+                            val label = "Restoring small-file batch ($batchCount items)..."
+                            val cmd = "mkdir -p $tarDestRoot && tar -xf - -C $tarDestRoot 2>/dev/null || true"
+                            pipeChunkedSectionIntoRootCommand(
+                                inp = inp,
+                                rootCommand = cmd,
+                                isV2Chunked = true,
+                                inflater = inflater,
+                                compressionSavedBytes = compSaved,
+                                sessionCancelled = senderCancelFlag,
+                                onBytes = { d -> reportPullProgress(d, RootClonePhase.STREAMING_STORAGE, label, false) }
+                            )
+                            completedFiles.addAndGet(batchCount)
+                            reportPullProgress(0L, RootClonePhase.STREAMING_STORAGE, label, true)
+                        }
+                        PULL_FRAME_FILE -> {
+                            val relPath = readUtfString(inp, 8192).trimStart('/')
+                            val mtimeSec = inp.readLong()
+                            val originalSize = inp.readLong().coerceAtLeast(0L)
+                            val flags = inp.readByte()
+                            val payloadSize = inp.readLong().coerceAtLeast(0L)
+
+                            if (relPath.isEmpty() || relPath.contains("..")) {
+                                skipDataInput(inp, payloadSize, ioBuf)
+                                continue
+                            }
+
+                            val fileLabel = "Restoring ${relPath.substringAfterLast('/')}..."
+                            val destFile = File(emulatedDestRoot, relPath)
+                            val partSuffix = ".pull.${android.os.Process.myPid()}.lp_part"
+                            val partFile = File(destFile.parentFile, "${destFile.name}$partSuffix")
+                            val directOut = runCatching {
+                                destFile.parentFile?.mkdirs()
+                                val rawFos = java.io.FileOutputStream(partFile)
+                                if (originalSize <= CHUNK_BUF_BYTES.toLong()) rawFos else BufferedOutputStream(rawFos, 256 * 1024)
+                            }.getOrNull()
+
+                            if (directOut != null) {
+                                var writeOk = false
+                                try {
+                                    directOut.use { sink ->
+                                        writeOk = writeIncomingDirectPayload(
+                                            inp = inp,
+                                            sink = sink,
+                                            flags = flags,
+                                            payloadSize = payloadSize,
+                                            inflater = inflater,
+                                            ioBuf = ioBuf,
+                                            outBuf = outBuf,
+                                            compressionSavedBytes = compSaved,
+                                            onBytes = { d -> reportPullProgress(d, RootClonePhase.STREAMING_STORAGE, fileLabel, false) }
+                                        )
+                                        if (writeOk) runCatching { sink.flush() }
+                                    }
+                                } finally {
+                                    if (!writeOk) runCatching { partFile.delete() }
+                                }
+                                if (writeOk) {
+                                    if (destFile.exists()) runCatching { destFile.delete() }
+                                    val renamed = runCatching { partFile.renameTo(destFile) }.getOrDefault(false)
+                                    if (!renamed) {
+                                        val qPart = rootManager.shellQuote("$destRoot/${relPath}$partSuffix")
+                                        val qDest = rootManager.shellQuote("$destRoot/$relPath")
+                                        rootManager.runRootCommand("mv -f $qPart $qDest >/dev/null 2>&1 || true", timeoutSeconds = 10)
+                                    }
+                                    if (mtimeSec > 0L) {
+                                        val applied = runCatching { destFile.setLastModified(mtimeSec * 1000L) }.getOrDefault(false)
+                                        if (!applied) pendingMtimeFixes.add(relPath to mtimeSec)
+                                    }
+                                }
+                            } else {
+                                val rootDest = "$destRoot/$relPath"
+                                val rootPart = "$rootDest$partSuffix"
+                                val qParent = rootManager.shellQuote(rootDest.substringBeforeLast('/'))
+                                val qPart = rootManager.shellQuote(rootPart)
+                                val qDest = rootManager.shellQuote(rootDest)
+                                val proc = rootManager.buildRootProcess("mkdir -p $qParent && cat > $qPart").start()
+                                trackProcess(proc)
+                                var rootOk = false
+                                try {
+                                    var wOk = false
+                                    BufferedOutputStream(proc.outputStream, CHUNK_BUF_BYTES).use { sink ->
+                                        wOk = writeIncomingDirectPayload(
+                                            inp = inp,
+                                            sink = sink,
+                                            flags = flags,
+                                            payloadSize = payloadSize,
+                                            inflater = inflater,
+                                            ioBuf = ioBuf,
+                                            outBuf = outBuf,
+                                            compressionSavedBytes = compSaved,
+                                            onBytes = { d -> reportPullProgress(d, RootClonePhase.STREAMING_STORAGE, fileLabel, false) }
+                                        )
+                                        if (wOk) runCatching { sink.flush() }
+                                    }
+                                    val exit = runCatching { proc.waitFor() }.getOrDefault(-1)
+                                    rootOk = wOk && (exit == 0)
+                                } finally {
+                                    untrackProcess(proc)
+                                    runCatching { proc.destroyForcibly() }
+                                    if (rootOk) {
+                                        rootManager.runRootCommand("mv -f $qPart $qDest >/dev/null 2>&1 || true", timeoutSeconds = 10)
+                                        if (mtimeSec > 0L) pendingMtimeFixes.add(relPath to mtimeSec)
+                                    } else {
+                                        rootManager.runRootCommand("rm -f $qPart >/dev/null 2>&1 || true", timeoutSeconds = 5)
+                                    }
+                                }
+                            }
+
+                            completedFiles.incrementAndGet()
+                            if (pendingMtimeFixes.size >= 150) {
+                                applyBatchedRootMtimes(pendingMtimeFixes.toList(), baseRoot = destRoot)
+                                pendingMtimeFixes.clear()
+                            }
+                            reportPullProgress(0L, RootClonePhase.STREAMING_STORAGE, fileLabel, true)
+                        }
+                        else -> break
+                    }
+                }
+
+                if (pendingMtimeFixes.isNotEmpty()) {
+                    withContext(NonCancellable) {
+                        applyBatchedRootMtimes(pendingMtimeFixes, baseRoot = destRoot)
+                    }
+                }
+
+                // Finalize ownership, UID for Android/data & SELinux contexts
+                reportPullProgress(0L, RootClonePhase.RESTORING_PERMISSIONS, "Fixing permissions, UID & SELinux contexts...", true)
+                finalizePulledPathsOwnership(destRoot, restoreToLiveStorage, touchedRelPaths)
+
+                val doneBytes = bytesReceived.get()
+                val targetDesc = if (restoreToLiveStorage) "Internal Storage" else "LocalPulse/"
+                _state.value = _state.value.copy(
+                    isRunning = false,
+                    isSending = false,
+                    boostActive = false,
+                    phase = RootClonePhase.COMPLETED,
+                    bytesTransferred = doneBytes,
+                    totalBytesToTransfer = maxOf(plannedBytes, doneBytes),
+                    totalFilesToTransfer = needed.size,
+                    completedFilesCount = completedFiles.get(),
+                    bytesPerSecond = 0L,
+                    compressionSavedBytes = compSaved.get(),
+                    currentSectionLabel = "Restored ${completedFiles.get()} file(s) from $sourceAlias into $targetDesc!"
+                )
+                appendLog("Restored ${completedFiles.get()} file(s) (${NetworkUtils.formatBytes(doneBytes)}) from $sourceAlias into $targetDesc!")
+            } catch (ce: CancellationException) {
+                if (pendingMtimeFixes.isNotEmpty()) {
+                    withContext(NonCancellable) {
+                        applyBatchedRootMtimes(pendingMtimeFixes, baseRoot = destRoot)
+                    }
+                }
+                _state.value = _state.value.copy(
+                    isRunning = false,
+                    isSending = false,
+                    boostActive = false,
+                    phase = RootClonePhase.CANCELLED,
+                    bytesPerSecond = 0L,
+                    currentSectionLabel = "Selective restore cancelled — completed files preserved for resume"
+                )
+                throw ce
+            } catch (e: Exception) {
+                val msg = e.message ?: "Selective restore failed"
+                _state.value = _state.value.copy(
+                    isRunning = false,
+                    isSending = false,
+                    boostActive = false,
+                    phase = RootClonePhase.FAILED,
+                    bytesPerSecond = 0L,
+                    errorMessage = msg,
+                    currentSectionLabel = "Selective restore failed: $msg"
+                )
+                appendLog("Selective restore failed: $msg")
+            } finally {
+                runCatching { inflater.end() }
+                if (sock != null) {
+                    untrackSocket(sock)
+                    runCatching { sock.close() }
+                }
+                runCatching { boostSession?.let { rootManager.restoreTransferProcessPriority(it) } }
+                releaseHardwareLocks(locks)
+            }
+        }
+    }
+
+    private suspend fun finalizePulledPathsOwnership(
+        destRoot: String,
+        restoreToLiveStorage: Boolean,
+        touchedRelPaths: Set<String>
+    ) {
+        if (!restoreToLiveStorage) {
+            rootManager.runRootCommand(
+                "mkdir -p $RECEIVER_CLONE_ROOT && chown -R media_rw:media_rw $RECEIVER_CLONE_ROOT >/dev/null 2>&1 || true; restorecon -RF $RECEIVER_CLONE_ROOT >/dev/null 2>&1 || true; sync",
+                timeoutSeconds = 60
+            )
+            runCatching {
+                MediaScannerConnection.scanFile(
+                    context,
+                    arrayOf(rootManager.toEmulatedStoragePath(RECEIVER_CLONE_ROOT)),
+                    null,
+                    null
+                )
+            }
+            return
+        }
+
+        val androidDataPkgs = HashSet<String>()
+        val androidObbPkgs = HashSet<String>()
+        val topFolders = HashSet<String>()
+        for (rel in touchedRelPaths) {
+            val clean = rel.trimStart('/')
+            if (clean.startsWith("Android/data/")) {
+                val pkg = clean.removePrefix("Android/data/").substringBefore('/')
+                if (pkg.isNotBlank()) androidDataPkgs.add(sanitizePackageName(pkg))
+            } else if (clean.startsWith("Android/obb/")) {
+                val pkg = clean.removePrefix("Android/obb/").substringBefore('/')
+                if (pkg.isNotBlank()) androidObbPkgs.add(sanitizePackageName(pkg))
+            } else {
+                val top = clean.substringBefore('/')
+                if (top.isNotBlank() && top != ".") topFolders.add(top)
+            }
+        }
+
+        val script = buildString {
+            for (pkg in androidDataPkgs) {
+                val qPkg = rootManager.shellQuote(pkg)
+                val qDir = rootManager.shellQuote("$destRoot/Android/data/$pkg")
+                appendLine("""
+                    if [ -d $qDir ]; then
+                        UID_VAL=${'$'}(stat -c '%u' "/data/data/$pkg" 2>/dev/null || dumpsys package $qPkg 2>/dev/null | grep -m1 'userId=' | sed 's/.*userId=\([0-9]*\).*/\1/')
+                        if [ -n "${'$'}UID_VAL" ]; then
+                            chown -R "${'$'}UID_VAL:ext_data_rw" $qDir >/dev/null 2>&1 || chown -R "${'$'}UID_VAL:media_rw" $qDir >/dev/null 2>&1 || true
+                        else
+                            chown -R media_rw:media_rw $qDir >/dev/null 2>&1 || true
+                        fi
+                        restorecon -RF $qDir >/dev/null 2>&1 || true
+                    fi
+                """.trimIndent())
+            }
+            for (pkg in androidObbPkgs) {
+                val qDir = rootManager.shellQuote("$destRoot/Android/obb/$pkg")
+                appendLine("""
+                    if [ -d $qDir ]; then
+                        chown -R media_rw:obb $qDir >/dev/null 2>&1 || chown -R media_rw:media_rw $qDir >/dev/null 2>&1 || true
+                        restorecon -RF $qDir >/dev/null 2>&1 || true
+                    fi
+                """.trimIndent())
+            }
+            for (top in topFolders) {
+                val qDir = rootManager.shellQuote("$destRoot/$top")
+                appendLine("if [ -e $qDir ]; then chown -R media_rw:media_rw $qDir >/dev/null 2>&1 || true; restorecon -RF $qDir >/dev/null 2>&1 || true; fi")
+            }
+            appendLine("sync")
+        }
+        if (script.isNotBlank()) {
+            rootManager.runRootCommand(script, timeoutSeconds = 90)
+        }
+        val scanTargets = topFolders.map { rootManager.toEmulatedStoragePath("$destRoot/$it") }.toTypedArray()
+        if (scanTargets.isNotEmpty()) {
+            runCatching { MediaScannerConnection.scanFile(context, scanTargets, null, null) }
+        }
     }
 
     /**
@@ -2797,6 +3324,8 @@ class RootTurboStreamEngine(
                     out.writeLong(freeKb * 1024L)
                     out.flush()
                 }
+                PROTOCOL_LIST_DIR -> handleRemoteListDir(inp, out)
+                PROTOCOL_PULL_PATHS -> handleRemotePullPaths(client, inp, out)
                 else -> throw IllegalStateException("Unsupported Root Turbo protocol magic")
             }
         } catch (e: Exception) {
@@ -3655,15 +4184,19 @@ class RootTurboStreamEngine(
      * root call using timezone-independent `touch -d "@<epoch>"` so Android FUSE restrictions and local
      * device timezones (e.g. IST UTC+5:30) never skew Delta Sync timestamp matching.
      */
-    private suspend fun applyBatchedRootMtimes(entries: List<Pair<String, Long>>) {
+    private suspend fun applyBatchedRootMtimes(
+        entries: List<Pair<String, Long>>,
+        baseRoot: String = RECEIVER_CLONE_ROOT
+    ) {
         if (entries.isEmpty()) return
+        val cleanBase = baseRoot.trimEnd('/')
         val scriptFile = File(context.cacheDir, "lp_mtime_${android.os.Process.myPid()}_${System.nanoTime()}.sh")
         try {
             var count = 0
             scriptFile.bufferedWriter(Charsets.UTF_8).use { writer ->
                 for ((relPath, mtimeSec) in entries) {
                     if (mtimeSec <= 0L) continue
-                    val qPath = rootManager.shellQuote("$RECEIVER_CLONE_ROOT/$relPath")
+                    val qPath = rootManager.shellQuote("$cleanBase/$relPath")
                     writer.write("touch -d \"@$mtimeSec\" $qPath 2>/dev/null || true\n")
                     count++
                 }
@@ -3955,6 +4488,310 @@ class RootTurboStreamEngine(
         }
         if (senderCancelFlag.get() || !coroutineContext.isActive) {
             throw CancellationException("Root Turbo transfer cancelled")
+        }
+    }
+
+    private data class PullIndexedCandidate(
+        val index: Int,
+        val baseDir: String,
+        val relativePath: String,
+        val size: Long,
+        val mtimeSec: Long
+    )
+
+    private fun writeUtfString(out: DataOutputStream, text: String) {
+        val b = text.toByteArray(Charsets.UTF_8)
+        out.writeInt(b.size)
+        if (b.isNotEmpty()) out.write(b)
+    }
+
+    private fun readUtfString(inp: DataInputStream, maxBytes: Int): String {
+        val len = inp.readInt().coerceIn(0, maxBytes)
+        if (len == 0) return ""
+        val buf = ByteArray(len)
+        inp.readFully(buf)
+        return String(buf, Charsets.UTF_8)
+    }
+
+    private fun parsePullIndex(compressed: ByteArray): List<PullIndexedCandidate> {
+        if (compressed.isEmpty()) return emptyList()
+        val text = java.util.zip.GZIPInputStream(compressed.inputStream()).bufferedReader(Charsets.UTF_8).use { it.readText() }
+        val result = ArrayList<PullIndexedCandidate>(1024)
+        text.lineSequence().forEach { line ->
+            if (line.isBlank()) return@forEach
+            val s1 = line.indexOf('|')
+            if (s1 <= 0) return@forEach
+            val s2 = line.indexOf('|', s1 + 1)
+            if (s2 <= s1 + 1) return@forEach
+            val s3 = line.indexOf('|', s2 + 1)
+            if (s3 <= s2 + 1) return@forEach
+            val idx = line.substring(0, s1).toIntOrNull() ?: return@forEach
+            val size = line.substring(s1 + 1, s2).toLongOrNull() ?: return@forEach
+            val mtime = line.substring(s2 + 1, s3).toLongOrNull() ?: return@forEach
+            val rel = line.substring(s3 + 1).trim().trimStart('/')
+            if (rel.isNotEmpty()) {
+                result.add(PullIndexedCandidate(idx, "", rel, size, mtime))
+            }
+        }
+        return result
+    }
+
+    private suspend fun handleRemoteListDir(inp: DataInputStream, out: DataOutputStream) {
+        val reqPath = readUtfString(inp, 4096)
+        val probe = rootManager.runRootCommand(
+            "[ -d \"$RECEIVER_CLONE_ROOT\" ] && [ -n \"\$(ls -A \"$RECEIVER_CLONE_ROOT\" 2>/dev/null)\" ] && echo LP_YES || echo LP_NO",
+            timeoutSeconds = 6
+        )
+        val localPulseExists = probe.stdout.contains("LP_YES")
+        val targetPath = if (reqPath == "__AUTO__" || reqPath.isBlank()) {
+            if (localPulseExists) RECEIVER_CLONE_ROOT else SENDER_STORAGE_ROOT
+        } else {
+            rootManager.toRootStoragePath(reqPath).trimEnd('/').ifEmpty { "/" }
+        }
+        val entries = rootManager.listRootDirectory(targetPath)
+        out.writeInt(PROTOCOL_LIST_DIR)
+        writeUtfString(out, targetPath)
+        out.writeBoolean(localPulseExists)
+        out.writeInt(entries.size)
+        entries.forEach { entry ->
+            writeUtfString(out, entry.path)
+            writeUtfString(out, entry.name)
+            out.writeBoolean(entry.isDirectory)
+            out.writeLong(entry.size)
+            out.writeLong(entry.lastModifiedMs)
+        }
+        out.flush()
+    }
+
+    private suspend fun handleRemotePullPaths(
+        client: Socket,
+        inp: DataInputStream,
+        out: DataOutputStream
+    ) {
+        val requesterAlias = readUtfString(inp, 256).ifBlank { client.inetAddress?.hostAddress ?: "Primary Phone" }
+        val pathCount = inp.readInt().coerceIn(0, 2000)
+        val rawPaths = ArrayList<String>(pathCount)
+        repeat(pathCount) {
+            val p = rootManager.toRootStoragePath(readUtfString(inp, 4096)).trimEnd('/')
+            if (p.isNotBlank()) rawPaths.add(p)
+        }
+        val allowCompression = inp.readBoolean()
+
+        val groupedByBase = LinkedHashMap<String, MutableList<String>>()
+        for (raw in rawPaths.distinct()) {
+            val (baseDir, relArg) = when {
+                raw == RECEIVER_CLONE_ROOT -> RECEIVER_CLONE_ROOT to "."
+                raw.startsWith("$RECEIVER_CLONE_ROOT/") -> RECEIVER_CLONE_ROOT to raw.removePrefix("$RECEIVER_CLONE_ROOT/")
+                raw == SENDER_STORAGE_ROOT -> SENDER_STORAGE_ROOT to "."
+                raw.startsWith("$SENDER_STORAGE_ROOT/") -> SENDER_STORAGE_ROOT to raw.removePrefix("$SENDER_STORAGE_ROOT/")
+                else -> {
+                    val f = File(raw)
+                    val parent = f.parentFile?.absolutePath ?: "/"
+                    parent to f.name.ifBlank { "." }
+                }
+            }
+            groupedByBase.getOrPut(baseDir) { mutableListOf() }.add(relArg)
+        }
+
+        val candidates = ArrayList<PullIndexedCandidate>(1024)
+        val seenRel = HashSet<String>(1024)
+        for ((baseDir, targets) in groupedByBase) {
+            val quotedTargets = targets.joinToString(" ") { rootManager.shellQuote(it) }
+            val scanCmd = """
+                cd ${rootManager.shellQuote(baseDir)} 2>/dev/null || exit 0
+                find $quotedTargets -type f ! -name '*.lp_part' ! -path '*/.trashed*' ! -path '*/.thumbnails*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
+            """.trimIndent()
+            val entries = parseRawIndexLines(rootManager.runRootCommand(scanCmd, timeoutSeconds = 600).stdout)
+            for (entry in entries) {
+                val lower = entry.relativePath.lowercase(java.util.Locale.ROOT)
+                if (seenRel.add(lower)) {
+                    candidates.add(
+                        PullIndexedCandidate(
+                            index = candidates.size,
+                            baseDir = baseDir,
+                            relativePath = entry.relativePath,
+                            size = entry.size,
+                            mtimeSec = entry.mtimeSec
+                        )
+                    )
+                }
+            }
+        }
+
+        val indexText = buildString(candidates.size * 48) {
+            for (c in candidates) {
+                append(c.index).append('|')
+                    .append(c.size).append('|')
+                    .append(c.mtimeSec).append('|')
+                    .append(c.relativePath).append('\n')
+            }
+        }
+        val compressedIndex = compressIndexBytes(indexText)
+        out.writeInt(compressedIndex.size)
+        if (compressedIndex.isNotEmpty()) out.write(compressedIndex)
+        out.flush()
+
+        val neededCount = inp.readInt()
+        if (neededCount <= 0) return
+        val needed = ArrayList<PullIndexedCandidate>(neededCount.coerceAtMost(candidates.size))
+        repeat(neededCount) {
+            val idx = inp.readInt()
+            if (idx in candidates.indices) {
+                needed.add(candidates[idx])
+            }
+        }
+        if (needed.isEmpty()) {
+            out.writeByte(PULL_FRAME_END.toInt())
+            out.flush()
+            return
+        }
+
+        appendLog("Serving selective pull of ${needed.size} file(s) to $requesterAlias...")
+        val deflater = Deflater(Deflater.BEST_SPEED, true)
+        val readBuf = ByteArray(CHUNK_BUF_BYTES)
+        val compBuf = if (allowCompression) ByteArray(CHUNK_BUF_BYTES + 4096) else ByteArray(0)
+        val dummySaved = AtomicLong(0L)
+
+        try {
+            // Stream small files via grouped Zero-FUSE tar batches, and larger files directly
+            val smallByBase = LinkedHashMap<String, MutableList<PullIndexedCandidate>>()
+            val directFiles = ArrayList<PullIndexedCandidate>()
+            for (c in needed) {
+                if (c.size <= SMALL_FILE_TAR_THRESHOLD_BYTES) {
+                    smallByBase.getOrPut(c.baseDir) { mutableListOf() }.add(c)
+                } else {
+                    directFiles.add(c)
+                }
+            }
+
+            var batchId = 0
+            for ((baseDir, list) in smallByBase) {
+                var cur = ArrayList<String>(SMALL_TAR_BATCH_MAX_FILES)
+                var curBytes = 0L
+                var curCompressible = false
+
+                suspend fun flushTar() {
+                    if (cur.isEmpty()) return
+                    batchId++
+                    val listFile = writeTempPathListFile(cur, "lp_pull_${batchId}")
+                    val qList = rootManager.shellQuote(listFile.absolutePath)
+                    val tarCmd = "cd ${rootManager.shellQuote(baseDir)} && tar -cf - -T $qList 2>/dev/null || true"
+                    try {
+                        out.writeByte(PULL_FRAME_TAR.toInt())
+                        out.writeInt(cur.size)
+                        streamPullRootTarChunks(out, tarCmd, allowCompression && curCompressible, deflater, readBuf, compBuf)
+                    } finally {
+                        runCatching { listFile.delete() }
+                    }
+                    cur = ArrayList(SMALL_TAR_BATCH_MAX_FILES)
+                    curBytes = 0L
+                    curCompressible = false
+                }
+
+                for (item in list) {
+                    cur.add(item.relativePath)
+                    curBytes += item.size
+                    if (!isPreCompressedFile(item.relativePath)) curCompressible = true
+                    if (cur.size >= SMALL_TAR_BATCH_MAX_FILES || curBytes >= SMALL_TAR_BATCH_MAX_BYTES) {
+                        flushTar()
+                    }
+                }
+                flushTar()
+            }
+
+            for (item in directFiles) {
+                if (receiverStopFlag.get() || !coroutineContext.isActive) break
+                val rootFullPath = "${item.baseDir.trimEnd('/')}/${item.relativePath}"
+                val directFile = File(rootManager.toEmulatedStoragePath(rootFullPath))
+                val canDirect = directFile.isFile && directFile.canRead()
+                val actualSize = if (canDirect) directFile.length() else item.size
+                val stream: InputStream = if (canDirect) {
+                    java.io.FileInputStream(directFile)
+                } else {
+                    rootManager.openRootReadStream(rootFullPath) ?: continue
+                }
+
+                out.writeByte(PULL_FRAME_FILE.toInt())
+                writeUtfString(out, item.relativePath)
+                out.writeLong(item.mtimeSec)
+                out.writeLong(actualSize)
+                out.writeByte(CHUNK_FLAG_RAW.toInt())
+                out.writeLong(actualSize)
+
+                stream.use { src ->
+                    var remaining = actualSize
+                    while (remaining > 0L) {
+                        val toRead = minOf(remaining, readBuf.size.toLong()).toInt()
+                        val n = src.read(readBuf, 0, toRead)
+                        if (n <= 0) break
+                        out.write(readBuf, 0, n)
+                        remaining -= n
+                    }
+                    if (remaining > 0L) {
+                        val zeros = ByteArray(minOf(remaining, 64 * 1024L).toInt())
+                        while (remaining > 0L) {
+                            val pad = minOf(remaining, zeros.size.toLong()).toInt()
+                            out.write(zeros, 0, pad)
+                            remaining -= pad
+                        }
+                    }
+                }
+                out.flush()
+            }
+
+            out.writeByte(PULL_FRAME_END.toInt())
+            out.flush()
+            appendLog("Completed selective pull (${needed.size} file(s)) to $requesterAlias")
+        } finally {
+            runCatching { deflater.end() }
+            dummySaved.set(0L)
+        }
+    }
+
+    private suspend fun streamPullRootTarChunks(
+        out: DataOutputStream,
+        rootCommand: String,
+        allowCompression: Boolean,
+        deflater: Deflater,
+        rawBuf: ByteArray,
+        compBuf: ByteArray
+    ) {
+        val proc = rootManager.buildRootProcess(rootCommand).start()
+        trackProcess(proc)
+        try {
+            proc.inputStream.use { procIn ->
+                while (true) {
+                    if (receiverStopFlag.get() || !coroutineContext.isActive) break
+                    val read = readFullChunk(procIn, rawBuf)
+                    if (read <= 0) break
+                    if (allowCompression && read >= 512 && compBuf.isNotEmpty()) {
+                        deflater.reset()
+                        deflater.setInput(rawBuf, 0, read)
+                        deflater.finish()
+                        var compLen = 0
+                        while (!deflater.finished() && compLen < compBuf.size) {
+                            val n = deflater.deflate(compBuf, compLen, compBuf.size - compLen)
+                            if (n <= 0) break
+                            compLen += n
+                        }
+                        if (deflater.finished() && compLen > 0 && compLen < (read * 92) / 100) {
+                            out.writeInt(compLen)
+                            out.writeByte(CHUNK_FLAG_DEFLATE.toInt())
+                            out.write(compBuf, 0, compLen)
+                            continue
+                        }
+                    }
+                    out.writeInt(read)
+                    out.writeByte(CHUNK_FLAG_RAW.toInt())
+                    out.write(rawBuf, 0, read)
+                }
+            }
+            out.writeInt(0)
+            out.flush()
+            runCatching { proc.waitFor() }
+        } finally {
+            untrackProcess(proc)
+            runCatching { proc.destroyForcibly() }
         }
     }
 }

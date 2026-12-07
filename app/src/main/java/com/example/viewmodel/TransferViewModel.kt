@@ -96,6 +96,7 @@ import com.example.root.InstalledAppItem
 import com.example.root.InstalledAppSsaidInfo
 import com.example.root.LocalPulseFolderStatus
 import com.example.root.RemoteAppBackupEntry
+import com.example.root.RemoteRootDirListing
 import com.example.root.RootAppSsaidBackupManager
 import com.example.root.RootAutoConnectState
 import com.example.root.RootCloneCheckpoint
@@ -2302,6 +2303,44 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             senderAlias = _settings.value.alias,
             options = options
         )
+    }
+
+    suspend fun listRemoteRootDirectory(
+        peerIp: String,
+        dirPath: String = "__AUTO__"
+    ): Result<RemoteRootDirListing> =
+        rootTurboEngine.listRemoteRootDirectory(peerIp, dirPath)
+
+    fun startSelectivePullFromPeer(
+        sourceIp: String,
+        sourceAlias: String,
+        selectedPaths: List<String>,
+        restoreToLiveStorage: Boolean,
+        skipExistingFiles: Boolean,
+        compressData: Boolean
+    ) {
+        if (!_rootStatus.value.isRootGranted) {
+            emitMessage("Root access (su) is required on this primary phone for Root Selective Restore")
+            return
+        }
+        val cleanIp = sourceIp.trim()
+        if (cleanIp.isEmpty()) {
+            emitMessage("No 2nd phone detected yet — open LocalPulse on both phones first")
+            return
+        }
+        if (selectedPaths.isEmpty()) {
+            emitMessage("Select at least one folder or file from the 2nd phone to restore")
+            return
+        }
+        rootTurboEngine.startSelectivePullFromPeer(
+            sourceIp = cleanIp,
+            sourceAlias = sourceAlias.ifBlank { "2nd Phone" },
+            selectedPaths = selectedPaths,
+            restoreToLiveStorage = restoreToLiveStorage,
+            skipExistingFiles = skipExistingFiles,
+            compressData = compressData
+        )
+        emitMessage("Pulling & restoring ${selectedPaths.size} item(s) from ${sourceAlias.ifBlank { cleanIp }}...")
     }
 
     fun resumeRootCloneCheckpoint(cp: RootCloneCheckpoint) {

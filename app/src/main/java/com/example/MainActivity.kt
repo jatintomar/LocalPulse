@@ -782,6 +782,8 @@ private fun LocalPulseApp(
                             onRefreshAccessCheck = { viewModel.hasAllFilesAccess() },
                             onRequestAllFilesAccess = requestAllFilesAccess,
                             onListRootDirectory = viewModel::listRootDirectory,
+                            onListRemoteRootDirectory = viewModel::listRemoteRootDirectory,
+                            onStartSelectivePullFromPeer = viewModel::startSelectivePullFromPeer,
                             onResumeCheckpoint = viewModel::resumeRootCloneCheckpoint,
                             onDiscardCheckpoint = viewModel::discardRootCloneCheckpoint,
                             onRefreshDiagnostics = viewModel::refreshRootDiagnostics,
