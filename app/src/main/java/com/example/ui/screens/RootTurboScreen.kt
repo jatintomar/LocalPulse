@@ -42,6 +42,8 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.MenuBook
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
@@ -195,7 +197,10 @@ fun RootTurboScreen(
     onToggleReceiver: () -> Unit,
     onLoadInstalledApps: () -> Unit,
     onStartCloneSend: (String, RootCloneOptions) -> Unit,
+    onPauseTransfer: () -> Unit = {},
+    onResumeTransfer: () -> Unit = {},
     onCancelTransfer: () -> Unit,
+    onOpenPhoneSwitchWizard: () -> Unit = {},
     ssaidInstalledApps: List<InstalledAppSsaidInfo> = emptyList(),
     ssaidBackups: List<AppSsaidBackupRecord> = emptyList(),
     isLoadingSsaidApps: Boolean = false,
@@ -486,6 +491,50 @@ fun RootTurboScreen(
                         )
                     }
 
+                    // 1b) Compact Phone Switch Wizard Card (Contacts, SMS, Wi-Fi passwords & Wallpaper)
+                    item {
+                        Card(
+                            onClick = onOpenPhoneSwitchWizard,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("root_phone_switch_card"),
+                            shape = RoundedCornerShape(18.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                            ),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PhoneAndroid,
+                                    contentDescription = "Open Phone Switch Wizard",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Phone Switch (Contacts, SMS, Wi-Fi & Wallpaper)",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "Migrate personal history, saved Wi-Fi passwords & banking alerts",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // 2) Live Progress Card (only shown when actively transferring, completed, failed, or cancelled)
                     val showLiveCard = transferState.isRunning ||
                         transferState.phase == RootClonePhase.COMPLETED ||
@@ -498,6 +547,8 @@ fun RootTurboScreen(
                                 verificationReport = cloneVerificationReport,
                                 isVerifying = isVerifyingClone,
                                 onVerifyIntegrity = onVerifyCloneIntegrity,
+                                onPause = onPauseTransfer,
+                                onResume = onResumeTransfer,
                                 onCancel = onCancelTransfer
                             )
                         }
@@ -2339,6 +2390,8 @@ private fun RootTurboLiveProgressCard(
     verificationReport: CloneVerificationReport? = null,
     isVerifying: Boolean = false,
     onVerifyIntegrity: () -> Unit = {},
+    onPause: () -> Unit = {},
+    onResume: () -> Unit = {},
     onCancel: () -> Unit
 ) {
     val mbps = (state.bytesPerSecond * 8.0) / 1_000_000.0
@@ -2776,15 +2829,38 @@ private fun RootTurboLiveProgressCard(
             }
 
             if (state.isRunning) {
-                OutlinedButton(
-                    onClick = onCancel,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("cancel_root_transfer_button"),
-                    shape = RoundedCornerShape(12.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("Cancel Active Stream")
+                    if (state.isSending) {
+                        FilledTonalButton(
+                            onClick = if (state.isPaused) onResume else onPause,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("pause_resume_root_transfer_button"),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (state.isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (state.isPaused) "Resume" else "Pause")
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onCancel,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("cancel_root_transfer_button"),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Cancel Stream")
+                    }
                 }
             }
         }

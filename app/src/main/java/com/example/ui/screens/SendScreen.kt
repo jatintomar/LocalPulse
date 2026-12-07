@@ -163,6 +163,7 @@ fun SendScreen(
     sharedFromExternalCount: Int = 0,
     onDismissSharedBanner: () -> Unit = {},
     onToggleTrustedPeer: (String, String) -> Unit = { _, _ -> },
+    onOpenPhoneSwitchWizard: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val pulseColors = LocalPulseColors.current
@@ -443,6 +444,50 @@ fun SendScreen(
                             .weight(1f)
                             .testTag("pick_text_button")
                     )
+                }
+            }
+
+            // Compact Phone Switch Banner (Contacts, SMS, Calls, Calendar, Wallpaper, Apps & Media)
+            item {
+                Card(
+                    onClick = onOpenPhoneSwitchWizard,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("send_phone_switch_card"),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PhoneAndroid,
+                            contentDescription = "Open Phone Switch Wizard",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Phone Switch Wizard",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Migrate Contacts, SMS, Call Logs, Calendar, Wallpaper & Apps",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
             }
 

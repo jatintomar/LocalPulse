@@ -84,10 +84,12 @@ import com.example.ui.components.IncomingTransferDialog
 import com.example.ui.components.LinkBenchmarkDialog
 import com.example.ui.components.LocalFolderBrowserDialog
 import com.example.ui.components.ManualConnectDialog
+import com.example.ui.components.PhoneSwitchWizardDialog
 import com.example.ui.components.QrCodePairDialog
 import com.example.ui.components.QrScannerDialog
 import com.example.ui.components.RemoteFileBrowserDialog
 import com.example.ui.components.StorageXRayDialog
+import com.example.ui.components.SwitchPhoneRole
 import com.example.ui.components.SyncProfilesDialog
 import com.example.ui.components.TextNoteDialog
 import com.example.ui.components.TransferReceiptDialog
@@ -292,9 +294,17 @@ private fun LocalPulseApp(
     val activeJobBanner by viewModel.activeJobBanner.collectAsStateWithLifecycle()
     val sharedFromExternalCount by viewModel.sharedFromExternalCount.collectAsStateWithLifecycle()
     val diagnosticLogs by viewModel.diagnosticLogs.collectAsStateWithLifecycle()
+    val personalDeviceCounts by viewModel.personalDeviceCounts.collectAsStateWithLifecycle()
+    val personalBundleStatus by viewModel.personalBundleStatus.collectAsStateWithLifecycle()
+    val systemStateSummary by viewModel.systemStateSummary.collectAsStateWithLifecycle()
+    val privilegedBridgeState by viewModel.privilegedBridgeState.collectAsStateWithLifecycle()
+    val localHotspotState by viewModel.localHotspotState.collectAsStateWithLifecycle()
+    val switchWizardState by viewModel.switchWizardState.collectAsStateWithLifecycle()
     val requestedNotifTab by requestedNotificationTab.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(PulseTab.RECEIVE) }
+    var showPhoneSwitchWizard by rememberSaveable { mutableStateOf(false) }
+    var switchWizardInitialRole by rememberSaveable { mutableStateOf(SwitchPhoneRole.OLD_PHONE_SEND) }
     var showManualConnectDialog by rememberSaveable { mutableStateOf(false) }
     var showTextNoteDialog by rememberSaveable { mutableStateOf(false) }
     var showQrPairDialog by rememberSaveable { mutableStateOf(false) }
@@ -637,6 +647,10 @@ private fun LocalPulseApp(
                                 } else {
                                     viewModel.showMessage("No peer online yet — open LocalPulse on your 2nd phone or connect USB/Wi-Fi")
                                 }
+                            },
+                            onOpenPhoneSwitchWizard = {
+                                switchWizardInitialRole = SwitchPhoneRole.NEW_PHONE_RECEIVE
+                                showPhoneSwitchWizard = true
                             }
                         )
 
@@ -684,7 +698,11 @@ private fun LocalPulseApp(
                             trustedFingerprints = settings.trustedFingerprints,
                             sharedFromExternalCount = sharedFromExternalCount,
                             onDismissSharedBanner = viewModel::dismissSharedQueueBanner,
-                            onToggleTrustedPeer = viewModel::toggleTrustedPeer
+                            onToggleTrustedPeer = viewModel::toggleTrustedPeer,
+                            onOpenPhoneSwitchWizard = {
+                                switchWizardInitialRole = SwitchPhoneRole.OLD_PHONE_SEND
+                                showPhoneSwitchWizard = true
+                            }
                         )
 
                         PulseTab.TRANSFERS -> TransfersScreen(
@@ -776,7 +794,13 @@ private fun LocalPulseApp(
                             onToggleReceiver = viewModel::toggleRootReceiver,
                             onLoadInstalledApps = viewModel::loadInstalledApps,
                             onStartCloneSend = viewModel::startRootCloneSend,
+                            onPauseTransfer = viewModel::pauseRootTurboTransfer,
+                            onResumeTransfer = viewModel::resumeRootTurboTransfer,
                             onCancelTransfer = viewModel::cancelRootTurboTransfer,
+                            onOpenPhoneSwitchWizard = {
+                                switchWizardInitialRole = SwitchPhoneRole.OLD_PHONE_SEND
+                                showPhoneSwitchWizard = true
+                            },
                             ssaidInstalledApps = ssaidInstalledApps,
                             ssaidBackups = ssaidBackups,
                             isLoadingSsaidApps = isLoadingSsaidApps,
@@ -933,8 +957,53 @@ private fun LocalPulseApp(
             port = boundPort,
             httpsEnabled = isHttpsActive,
             pin = settings.pin,
+            hotspotState = localHotspotState,
+            hotspotQrUri = if (localHotspotState.isActive) viewModel.getHotspotQrUri() else "",
+            onStartHotspot = viewModel::startLocalHotspot,
+            onStopHotspot = viewModel::stopLocalHotspot,
             onCopied = { msg -> viewModel.showMessage(msg) },
             onDismiss = { showQrPairDialog = false }
+        )
+    }
+
+    if (showPhoneSwitchWizard) {
+        PhoneSwitchWizardDialog(
+            initialRole = switchWizardInitialRole,
+            discoveredDevices = discoveredDevices,
+            localIps = localIps,
+            personalCounts = personalDeviceCounts,
+            personalBundle = personalBundleStatus,
+            systemSummary = systemStateSummary,
+            bridgeState = privilegedBridgeState,
+            hotspotState = localHotspotState,
+            hotspotQrUri = if (localHotspotState.isActive) viewModel.getHotspotQrUri() else "",
+            wizardState = switchWizardState,
+            activeSendSession = activeSendSession,
+            activeReceiveSession = activeReceiveSession,
+            rootTurboState = rootTurboState,
+            sendableApksCount = sendableApkApps.size,
+            sendableApkApps = sendableApkApps,
+            onLoadSendableApks = { viewModel.loadSendableInstalledApks(false) },
+            onRefreshReadiness = viewModel::refreshSwitchReadiness,
+            onRequestShizukuPermission = viewModel::requestShizukuPermission,
+            onStartHotspot = viewModel::startLocalHotspot,
+            onStopHotspot = viewModel::stopLocalHotspot,
+            onOpenQrScanner = { showQrScannerDialog = true },
+            onOpenUsbWizard = { showUsbWizardDialog = true },
+            onScanDevices = viewModel::scanForDevices,
+            onCreateBatteryOptIntent = viewModel::createBatteryOptimizationIntent,
+            onCreateDefaultSmsIntent = viewModel::createDefaultSmsRoleIntent,
+            onStartSwitchSend = viewModel::exportAndStartPhoneSwitchSend,
+            onRestoreReceived = viewModel::restoreReceivedPersonalAndSystem,
+            onPauseActive = viewModel::pauseActiveForegroundJob,
+            onResumeActive = viewModel::resumeActiveForegroundJob,
+            onCancelActive = viewModel::cancelActiveForegroundJob,
+            onEnterAmoledSaver = { showAmoledSaver = true },
+            onOpenRootHealthCheck = {
+                currentTab = PulseTab.ROOT
+                viewModel.runPostRestoreAppHealthCheck(emptyList(), false)
+            },
+            onDismiss = { showPhoneSwitchWizard = false }
         )
     }
 

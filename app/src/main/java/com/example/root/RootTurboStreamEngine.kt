@@ -18,6 +18,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -103,6 +104,7 @@ data class RootTurboTransferState(
     val isRunning: Boolean = false,
     val isReceiverArmed: Boolean = false,
     val isSending: Boolean = false,
+    val isPaused: Boolean = false,
     val phase: RootClonePhase = RootClonePhase.IDLE,
     val peerAddress: String? = null,
     val currentSectionLabel: String = "",
@@ -354,6 +356,7 @@ class RootTurboStreamEngine(
     private val activeSockets = CopyOnWriteArrayList<Socket>()
     private val activeProcesses = CopyOnWriteArrayList<Process>()
     private val senderCancelFlag = AtomicBoolean(false)
+    private val senderPausedFlag = AtomicBoolean(false)
     private val receiverStopFlag = AtomicBoolean(false)
 
     private val receiveSessions = ConcurrentHashMap<String, ReceiveCloneContext>()
@@ -541,8 +544,31 @@ class RootTurboStreamEngine(
         )
     }
 
+    fun pauseActiveTransfer() {
+        if (!_state.value.isRunning || !_state.value.isSending) return
+        senderPausedFlag.set(true)
+        _state.value = _state.value.copy(
+            isPaused = true,
+            bytesPerSecond = 0L,
+            primaryLinkSpeedBps = 0L,
+            secondaryLinkSpeedBps = 0L,
+            currentSectionLabel = "Paused — tap Resume to continue cloning"
+        )
+        appendLog("Clone paused by user/Thermal Guard — sockets kept warm")
+    }
+
+    fun resumeActiveTransfer() {
+        if (!senderPausedFlag.getAndSet(false)) return
+        _state.value = _state.value.copy(
+            isPaused = false,
+            currentSectionLabel = "Resuming Turbo Clone..."
+        )
+        appendLog("Resuming clone stream...")
+    }
+
     fun cancelActiveTransfer() {
         senderCancelFlag.set(true)
+        senderPausedFlag.set(false)
         // Cancel any active receive session WITHOUT poisoning future incoming sessions on an armed receiver,
         // and KEEP the saved checkpoint on disk so the user can resume via Delta Sync immediately.
         receiveSessions.values.forEach { it.cancelled.set(true) }
@@ -555,6 +581,7 @@ class RootTurboStreamEngine(
         _state.value = _state.value.copy(
             isRunning = false,
             isSending = false,
+            isPaused = false,
             boostActive = false,
             phase = if (_state.value.isReceiverArmed) RootClonePhase.LISTENING else RootClonePhase.CANCELLED,
             bytesPerSecond = 0L,
@@ -574,6 +601,7 @@ class RootTurboStreamEngine(
         if (senderJob?.isActive == true) return
         if (!options.hasAnythingSelected) return
         senderCancelFlag.set(false)
+        senderPausedFlag.set(false)
 
         val primaryIp = targetIp.trim()
         val secondaryIp = options.secondaryTargetIp.trim().takeIf { it.isNotEmpty() && it != primaryIp }
@@ -929,13 +957,17 @@ class RootTurboStreamEngine(
                     appendLog("Delta Sync: all files & app data already up-to-date on receiver!")
                 }
 
-                // 4) Run parallel Dual-Path work-stealing workers (USB drains primaryQueue first, Wi-Fi drains sharedQueue first)
+                // 4) Run parallel Dual-Path work-stealing workers with automatic self-healing socket reconnect
+                //    (so a transient Broken pipe / Wi-Fi hop never aborts a 90+ GB clone!)
                 coroutineScope {
-                    workerSockets.mapIndexed { workerIdx, (ws, isSecondary) ->
+                    workerSockets.mapIndexed { workerIdx, (initialWs, initialIsSecondary) ->
                         async(Dispatchers.IO) {
-                            val wOut = DataOutputStream(BufferedOutputStream(ws.getOutputStream(), CHUNK_BUF_BYTES))
+                            var ws = initialWs
+                            var isSecondary = initialIsSecondary
+                            var wOut = DataOutputStream(BufferedOutputStream(ws.getOutputStream(), CHUNK_BUF_BYTES))
                             val deflater = Deflater(Deflater.BEST_SPEED, true)
                             val readBuf = ByteArray(CHUNK_BUF_BYTES)
+                            var consecutiveReconnects = 0
                             try {
                                 while (true) {
                                     ensureActiveTransfer()
@@ -945,93 +977,129 @@ class RootTurboStreamEngine(
                                         sharedQueue.poll() ?: primaryQueue.poll()
                                     } ?: break
 
-                                    when (task) {
-                                        is CloneWorkTask.DirectFileBatch -> {
-                                            streamDirectFileBatchTask(
-                                                out = wOut,
-                                                task = task,
-                                                readBuf = readBuf,
-                                                deflater = deflater,
-                                                compressionSavedBytes = compressionSavedBytes,
-                                                onBytes = { reportLinkProgress(it, isSecondary, task.phase, task.label) },
-                                                onFileDone = {
-                                                    completedFilesCount.incrementAndGet()
-                                                }
-                                            )
-                                            reportLinkProgress(0L, isSecondary, task.phase, task.label, true)
-                                        }
-                                        is CloneWorkTask.FileChunk -> {
-                                            streamFileChunkTask(
-                                                out = wOut,
-                                                task = task,
-                                                readBuf = readBuf,
-                                                onBytes = { reportLinkProgress(it, isSecondary, task.phase, task.label) }
-                                            )
-                                            if (task.isLastChunkOfFile) {
-                                                completedFilesCount.incrementAndGet()
-                                            }
-                                            reportLinkProgress(0L, isSecondary, task.phase, task.label, true)
-                                        }
-                                        is CloneWorkTask.TarBatch -> {
-                                            streamTarBatchTask(
-                                                workerIdx = workerIdx,
-                                                out = wOut,
-                                                task = task,
-                                                deflater = deflater,
-                                                compressionSavedBytes = compressionSavedBytes,
-                                                onBytes = { reportLinkProgress(it, isSecondary, task.phase, task.label) }
-                                            )
-                                            if (task.fileCount > 0) {
-                                                completedFilesCount.addAndGet(task.fileCount)
+                                    try {
+                                        when (task) {
+                                            is CloneWorkTask.DirectFileBatch -> {
+                                                streamDirectFileBatchTask(
+                                                    out = wOut,
+                                                    task = task,
+                                                    readBuf = readBuf,
+                                                    deflater = deflater,
+                                                    compressionSavedBytes = compressionSavedBytes,
+                                                    onBytes = { reportLinkProgress(it, isSecondary, task.phase, task.label) },
+                                                    onFileDone = {
+                                                        completedFilesCount.incrementAndGet()
+                                                    }
+                                                )
                                                 reportLinkProgress(0L, isSecondary, task.phase, task.label, true)
                                             }
-                                        }
-                                        is CloneWorkTask.AppApkOnly -> {
-                                            streamAppApkOnlyTask(
-                                                out = wOut,
-                                                pkg = task.packageName,
-                                                deflater = deflater,
-                                                totalApps = allPackages.size,
-                                                compressionSavedBytes = compressionSavedBytes,
-                                                reportProgress = { d, ph, lbl, f -> reportLinkProgress(d, isSecondary, ph, lbl, f) }
-                                            )
-                                            completedFilesCount.incrementAndGet()
-                                            if (!touchedAppDataPackages.contains(task.packageName)) {
-                                                completedAppsCount.incrementAndGet()
+                                            is CloneWorkTask.FileChunk -> {
+                                                streamFileChunkTask(
+                                                    out = wOut,
+                                                    task = task,
+                                                    readBuf = readBuf,
+                                                    onBytes = { reportLinkProgress(it, isSecondary, task.phase, task.label) }
+                                                )
+                                                if (task.isLastChunkOfFile) {
+                                                    completedFilesCount.incrementAndGet()
+                                                }
+                                                reportLinkProgress(0L, isSecondary, task.phase, task.label, true)
+                                            }
+                                            is CloneWorkTask.TarBatch -> {
+                                                streamTarBatchTask(
+                                                    workerIdx = workerIdx,
+                                                    out = wOut,
+                                                    task = task,
+                                                    deflater = deflater,
+                                                    compressionSavedBytes = compressionSavedBytes,
+                                                    onBytes = { reportLinkProgress(it, isSecondary, task.phase, task.label) }
+                                                )
+                                                if (task.fileCount > 0) {
+                                                    completedFilesCount.addAndGet(task.fileCount)
+                                                    reportLinkProgress(0L, isSecondary, task.phase, task.label, true)
+                                                }
+                                            }
+                                            is CloneWorkTask.AppApkOnly -> {
+                                                streamAppApkOnlyTask(
+                                                    out = wOut,
+                                                    pkg = task.packageName,
+                                                    deflater = deflater,
+                                                    totalApps = allPackages.size,
+                                                    compressionSavedBytes = compressionSavedBytes,
+                                                    reportProgress = { d, ph, lbl, f -> reportLinkProgress(d, isSecondary, ph, lbl, f) }
+                                                )
+                                                completedFilesCount.incrementAndGet()
+                                                if (!touchedAppDataPackages.contains(task.packageName)) {
+                                                    completedAppsCount.incrementAndGet()
+                                                }
+                                            }
+                                            is CloneWorkTask.AppDataDeltaBatch -> {
+                                                streamAppDataDeltaBatchTask(
+                                                    workerIdx = workerIdx,
+                                                    out = wOut,
+                                                    task = task,
+                                                    deflater = deflater,
+                                                    compressionSavedBytes = compressionSavedBytes,
+                                                    reportProgress = { d, ph, lbl, f -> reportLinkProgress(d, isSecondary, ph, lbl, f) }
+                                                )
+                                                if (task.fileCount > 0) {
+                                                    completedFilesCount.addAndGet(task.fileCount)
+                                                }
+                                            }
+                                            is CloneWorkTask.AppBundle -> {
+                                                streamAppBundleTask(
+                                                    out = wOut,
+                                                    pkg = task.packageName,
+                                                    allowCompression = task.allowCompression,
+                                                    deflater = deflater,
+                                                    totalApps = allPackages.size,
+                                                    completedAppsCount = completedAppsCount,
+                                                    compressionSavedBytes = compressionSavedBytes,
+                                                    reportProgress = { d, ph, lbl, f -> reportLinkProgress(d, isSecondary, ph, lbl, f) }
+                                                )
+                                                completedFilesCount.incrementAndGet()
                                             }
                                         }
-                                        is CloneWorkTask.AppDataDeltaBatch -> {
-                                            streamAppDataDeltaBatchTask(
-                                                workerIdx = workerIdx,
-                                                out = wOut,
-                                                task = task,
-                                                deflater = deflater,
-                                                compressionSavedBytes = compressionSavedBytes,
-                                                reportProgress = { d, ph, lbl, f -> reportLinkProgress(d, isSecondary, ph, lbl, f) }
-                                            )
-                                            if (task.fileCount > 0) {
-                                                completedFilesCount.addAndGet(task.fileCount)
-                                            }
+                                        consecutiveReconnects = 0
+                                    } catch (ioe: java.io.IOException) {
+                                        if (senderCancelFlag.get()) throw ioe
+                                        // Re-queue interrupted task so it gets retried cleanly over a fresh socket
+                                        if (task is CloneWorkTask.AppApkOnly || task is CloneWorkTask.AppBundle) {
+                                            primaryQueue.offer(task)
+                                        } else {
+                                            sharedQueue.offer(task)
                                         }
-                                        is CloneWorkTask.AppBundle -> {
-                                            streamAppBundleTask(
-                                                out = wOut,
-                                                pkg = task.packageName,
-                                                allowCompression = task.allowCompression,
-                                                deflater = deflater,
-                                                totalApps = allPackages.size,
-                                                completedAppsCount = completedAppsCount,
-                                                compressionSavedBytes = compressionSavedBytes,
-                                                reportProgress = { d, ph, lbl, f -> reportLinkProgress(d, isSecondary, ph, lbl, f) }
-                                            )
-                                            completedFilesCount.incrementAndGet()
+                                        consecutiveReconnects++
+                                        if (consecutiveReconnects > 5) throw ioe
+                                        appendLog("Stream #${workerIdx + 1} hit ${ioe.message ?: "link drop"} — auto-reconnecting ($consecutiveReconnects/5)...")
+                                        untrackSocket(ws)
+                                        runCatching { ws.close() }
+                                        delay(1200L * consecutiveReconnects)
+                                        ensureActiveTransfer()
+
+                                        val ep = if (isSecondary && consecutiveReconnects <= 2 && secondaryIp != null) {
+                                            secondaryIp
+                                        } else {
+                                            isSecondary = false
+                                            primaryIp
                                         }
+                                        val newWs = openTurboSocket(ep).also { trackSocket(it) }
+                                        val newOut = DataOutputStream(BufferedOutputStream(newWs.getOutputStream(), CHUNK_BUF_BYTES))
+                                        newOut.writeInt(PROTOCOL_WORKER_V2)
+                                        newOut.writeInt(sessionIdBytes.size)
+                                        newOut.write(sessionIdBytes)
+                                        newOut.flush()
+                                        ws = newWs
+                                        wOut = newOut
+                                        appendLog("Stream #${workerIdx + 1} reconnected to $ep — resuming seamlessly")
                                     }
                                 }
                                 wOut.writeByte(SECTION_END.toInt())
                                 wOut.flush()
                             } finally {
                                 runCatching { deflater.end() }
+                                untrackSocket(ws)
+                                runCatching { ws.close() }
                             }
                         }
                     }.awaitAll()
@@ -3200,7 +3268,10 @@ class RootTurboStreamEngine(
                                         SZ=${'$'}(wc -c < "${'$'}f")
                                         TOTAL=${'$'}((TOTAL + SZ))
                                     done
-                                    SID=${'$'}(pm install-create -r -g -S "${'$'}TOTAL" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)\].*/\1/p')
+                                    SID=${'$'}(pm install-create -r -g -i com.android.vending -S "${'$'}TOTAL" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)\].*/\1/p')
+                                    if [ -z "${'$'}SID" ]; then
+                                        SID=${'$'}(pm install-create -r -g -S "${'$'}TOTAL" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)\].*/\1/p')
+                                    fi
                                     if [ -n "${'$'}SID" ]; then
                                         IDX=0
                                         for f in ${'$'}APKS; do
@@ -3210,7 +3281,7 @@ class RootTurboStreamEngine(
                                         done
                                         pm install-commit "${'$'}SID" >/dev/null 2>&1
                                     else
-                                        for f in ${'$'}APKS; do pm install -r -g "${'$'}f" >/dev/null 2>&1; done
+                                        for f in ${'$'}APKS; do pm install -r -g -i com.android.vending "${'$'}f" >/dev/null 2>&1 || pm install -r -g "${'$'}f" >/dev/null 2>&1; done
                                     fi
                                 fi
                                 rm -rf "$tmpDir"
@@ -3873,6 +3944,12 @@ class RootTurboStreamEngine(
         raw.filter { it.isLetterOrDigit() || it == '.' || it == '_' }.ifBlank { "unknown.app" }
 
     private suspend fun ensureActiveTransfer() {
+        while (senderPausedFlag.get()) {
+            if (senderCancelFlag.get() || !coroutineContext.isActive) {
+                throw CancellationException("Root Turbo transfer cancelled")
+            }
+            delay(250L)
+        }
         if (senderCancelFlag.get() || !coroutineContext.isActive) {
             throw CancellationException("Root Turbo transfer cancelled")
         }

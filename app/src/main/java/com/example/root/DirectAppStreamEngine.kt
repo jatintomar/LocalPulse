@@ -64,6 +64,7 @@ data class DirectAppStreamState(
     val isReceiverArmed: Boolean = false,
     val isRunning: Boolean = false,
     val isSending: Boolean = false,
+    val isPaused: Boolean = false,
     val peerLabel: String = "",
     val currentAppName: String = "",
     val currentStage: String = "",
@@ -182,6 +183,8 @@ class DirectAppStreamEngine(
     private val chunkInitLock = Any()
     @Volatile
     private var cancelled = false
+    @Volatile
+    private var paused = false
 
     private class V4ReceiveSession(
         val sessionId: String,
@@ -245,6 +248,7 @@ class DirectAppStreamEngine(
             runCatching { sendBufferSize = SOCKET_BUF_BYTES }
             runCatching { receiveBufferSize = SOCKET_BUF_BYTES }
             runCatching { tcpNoDelay = true }
+            runCatching { keepAlive = true }
             runCatching { TlsCertManager.bindSocketToBestNetwork(this, cleanIp) }
             connect(InetSocketAddress(cleanIp, DIRECT_APP_STREAM_PORT), CONNECT_TIMEOUT_MS)
             soTimeout = timeoutMs
@@ -332,8 +336,21 @@ class DirectAppStreamEngine(
         _state.update { it.copy(isReceiverArmed = false) }
     }
 
+    fun pauseActiveStream() {
+        if (!_state.value.isRunning || !_state.value.isSending) return
+        paused = true
+        _state.update { it.copy(isPaused = true, bytesPerSecond = 0L, currentStage = "App stream paused — tap Resume to continue") }
+    }
+
+    fun resumeActiveStream() {
+        if (!paused) return
+        paused = false
+        _state.update { it.copy(isPaused = false, currentStage = "Resuming app stream...") }
+    }
+
     fun cancelActiveStream() {
         cancelled = true
+        paused = false
         activeTransferJob?.cancel()
         activeTransferJob = null
         runCatching { activeClientSocket?.close() }
@@ -344,6 +361,7 @@ class DirectAppStreamEngine(
             it.copy(
                 isRunning = false,
                 isSending = false,
+                isPaused = false,
                 bytesPerSecond = 0L,
                 currentStage = "Direct stream cancelled"
             )
@@ -844,6 +862,7 @@ class DirectAppStreamEngine(
                         } else {
                             out.writeByte(FRAME_CLEAR_APKS)
                             for ((apkName, apkPath, apkSize) in localApks) {
+                                while (paused && !cancelled) { Thread.sleep(200L) }
                                 if (cancelled) throw CancellationException("Cancelled")
                                 _state.update { it.copy(currentStage = "${app.label} • Streaming $apkName...") }
                                 out.writeByte(FRAME_APK_FILE)

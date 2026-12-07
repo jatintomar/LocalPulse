@@ -22,7 +22,18 @@ import com.example.data.ExternalCopyStatus
 import com.example.data.ExternalDriveTurboEngine
 import com.example.data.ExternalVolumeInfo
 import com.example.data.FileResolver
+import com.example.data.KeystoreSensitiveAppWarning
 import com.example.data.PartialStorageManager
+import com.example.data.PersonalBackupBundleStatus
+import com.example.data.PersonalDataDeviceCounts
+import com.example.data.PersonalDataMigrationEngine
+import com.example.data.PersonalMigrationOptions
+import com.example.data.PersonalMigrationResult
+import com.example.data.PrivilegedBridgeManager
+import com.example.data.PrivilegedBridgeState
+import com.example.data.SystemMigrationResult
+import com.example.data.SystemStateMigrationManager
+import com.example.data.SystemStateSummary
 import com.example.data.ThermalLevel
 import com.example.data.TransferDiagnosticLog
 import com.example.data.SendableApkAppItem
@@ -52,6 +63,8 @@ import com.example.network.LanDiscoveryManager
 import com.example.network.LinkBenchmarkEngine
 import com.example.network.LinkBenchmarkProgress
 import com.example.network.LinkBenchmarkResult
+import com.example.network.LocalHotspotManager
+import com.example.network.LocalHotspotState
 import com.example.network.LocalSendServer
 import com.example.network.NetworkReconnectMonitor
 import com.example.network.NetworkUtils
@@ -110,6 +123,17 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 
+data class SwitchWizardState(
+    val isExporting: Boolean = false,
+    val isRestoring: Boolean = false,
+    val isSending: Boolean = false,
+    val statusMessage: String? = null,
+    val lastPersonalResult: PersonalMigrationResult? = null,
+    val lastSystemResult: SystemMigrationResult? = null,
+    val keystoreWarnings: List<KeystoreSensitiveAppWarning> = emptyList(),
+    val lastError: String? = null
+)
+
 class TransferViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
@@ -126,6 +150,19 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private val appSsaidBackupManager = RootAppSsaidBackupManager(appContext, viewModelScope, rootTurboManager)
     private val directAppStreamEngine = DirectAppStreamEngine(appContext, viewModelScope, rootTurboManager, appSsaidBackupManager)
     private val externalUsbBackupEngine = ExternalUsbBackupEngine(appContext, viewModelScope, rootTurboManager, appSsaidBackupManager)
+    private val personalDataEngine = PersonalDataMigrationEngine(appContext, rootTurboManager)
+    private val systemStateManager = SystemStateMigrationManager(appContext, rootTurboManager)
+    private val privilegedBridgeManager = PrivilegedBridgeManager(appContext, rootTurboManager)
+    private val localHotspotManager = LocalHotspotManager(appContext, viewModelScope)
+
+    val personalDeviceCounts: StateFlow<PersonalDataDeviceCounts> = personalDataEngine.deviceCounts
+    val personalBundleStatus: StateFlow<PersonalBackupBundleStatus> = personalDataEngine.bundleStatus
+    val systemStateSummary: StateFlow<SystemStateSummary> = systemStateManager.summary
+    val privilegedBridgeState: StateFlow<PrivilegedBridgeState> = privilegedBridgeManager.state
+    val localHotspotState: StateFlow<LocalHotspotState> = localHotspotManager.state
+
+    private val _switchWizardState = MutableStateFlow(SwitchWizardState())
+    val switchWizardState: StateFlow<SwitchWizardState> = _switchWizardState.asStateFlow()
 
     private val uploadClient = ResumableUploadClient(
         context = appContext,
@@ -384,6 +421,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         },
         onTransferCompleted = { record ->
             storage.appendHistory(record)
+            maybeIngestReceivedSwitchArtifact(record.savedUriOrPath.orEmpty(), record.fileName)
             refreshPersistedState()
         },
         onPartialsChanged = {
@@ -426,6 +464,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         registerUsbAutoConnectReceiver()
         observeRootAutoConnectState()
         observeAllEnginesAndThermalGuard()
+        privilegedBridgeManager.registerListeners()
+        refreshSwitchReadiness()
 
         TransferForegroundService.onPauseRequested = {
             pauseActiveForegroundJob()
@@ -557,6 +597,22 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
      */
     fun connectManualPeer(rawInput: String, fallbackPort: Int, onResult: (Boolean, String) -> Unit) {
         val trimmed = rawInput.trim()
+        val hotspotQr = localHotspotManager.parseHotspotQr(trimmed)
+        if (hotspotQr != null) {
+            emitMessage("Joining 5 GHz Hotspot ${hotspotQr.ssid}...")
+            localHotspotManager.joinHotspotAndConnect(
+                parsed = hotspotQr,
+                onConnectedToAp = { connectUri ->
+                    connectManualPeer(connectUri, hotspotQr.port, onResult)
+                },
+                onFailed = { err ->
+                    onResult(false, err)
+                    emitMessage(err)
+                }
+            )
+            return
+        }
+
         var targetIp = trimmed
         var targetPort = fallbackPort
         var preferredProtocol: String? = null
@@ -2277,6 +2333,16 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         emitMessage("Root Turbo transfer cancelled")
     }
 
+    fun pauseRootTurboTransfer() {
+        rootTurboEngine.pauseActiveTransfer()
+        emitMessage("Root Turbo Clone paused")
+    }
+
+    fun resumeRootTurboTransfer() {
+        rootTurboEngine.resumeActiveTransfer()
+        emitMessage("Resuming Root Turbo Clone...")
+    }
+
     fun runDeltaDryRunPreview(targetIp: String, options: RootCloneOptions) {
         val cleanIp = targetIp.trim()
         if (cleanIp.isEmpty()) {
@@ -2518,6 +2584,16 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     fun cancelDirectAppStream() {
         directAppStreamEngine.cancelActiveStream()
         emitMessage("Direct app stream cancelled")
+    }
+
+    fun pauseDirectAppStream() {
+        directAppStreamEngine.pauseActiveStream()
+        emitMessage("Direct app stream paused")
+    }
+
+    fun resumeDirectAppStream() {
+        directAppStreamEngine.resumeActiveStream()
+        emitMessage("Resuming direct app stream...")
     }
 
     fun startAppSsaidBackup(
@@ -2832,12 +2908,22 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     fun pauseActiveForegroundJob() {
         val send = _activeSendSession.value
         val sendActive = send != null && (send.status == SessionStatus.ACTIVE || send.status == SessionStatus.RETRYING)
+        val rt = rootTurboTransferState.value
+        val rtActive = rt.isRunning && rt.isSending && !rt.isPaused
+        val appStream = directAppStreamState.value
+        val appActive = appStream.isRunning && !appStream.isPaused
         val extStatus = externalCopyState.value.status
         val extActive = extStatus == ExternalCopyStatus.COPYING || extStatus == ExternalCopyStatus.SCANNING || extStatus == ExternalCopyStatus.VERIFYING
         when {
             sendActive -> {
                 pauseActiveSend()
                 emitMessage("Transfer paused from notification — checkpoint saved")
+            }
+            rtActive -> {
+                pauseRootTurboTransfer()
+            }
+            appActive -> {
+                pauseDirectAppStream()
             }
             extActive -> {
                 pauseExternalDriveCopy()
@@ -2854,8 +2940,18 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             emitMessage("Resuming paused transfer from notification...")
             return
         }
+        val rt = rootTurboTransferState.value
+        if (rt.isRunning && rt.isPaused) {
+            resumeRootTurboTransfer()
+            return
+        }
+        val appStream = directAppStreamState.value
+        if (appStream.isRunning && appStream.isPaused) {
+            resumeDirectAppStream()
+            return
+        }
         val cp = pendingRootCloneCheckpoint.value
-        if (cp != null && !rootTurboTransferState.value.isRunning) {
+        if (cp != null && !rt.isRunning) {
             resumeRootCloneCheckpoint(cp)
             return
         }
@@ -2892,6 +2988,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         // Sync USB speed into DeviceHealthMonitor whenever rootStatus or usbCablePlugged changes
         viewModelScope.launch {
             combine(_rootStatus, _usbCablePlugged) { rs, plugged -> rs to plugged }.collect { (rs, plugged) ->
+                privilegedBridgeManager.updateRootFlag(rs.isRootGranted)
                 deviceHealthMonitor.updateUsbLinkInfo(
                     usbPlugged = plugged || rs.usbCablePlugged,
                     negotiatedLabel = rs.usbNegotiatedSpeedLabel,
@@ -2903,7 +3000,12 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
         // Keep unified ActiveJobBanner & Foreground Service synced for ALL background engines
         viewModelScope.launch {
-            rootTurboTransferState.collect { syncForegroundService() }
+            rootTurboTransferState.collect { st ->
+                syncForegroundService()
+                if (!st.isRunning && st.phase == com.example.root.RootClonePhase.COMPLETED) {
+                    refreshSwitchReadiness()
+                }
+            }
         }
         viewModelScope.launch {
             directAppStreamState.collect { syncForegroundService() }
@@ -3007,17 +3109,23 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 rt.primaryLinkLabel.takeIf { it.isNotBlank() }
             }
             return ActiveJobBanner(
-                title = if (rt.isSending) "Root Turbo Clone" else "Receiving Root Clone",
-                detail = rt.currentSectionLabel.ifBlank { rt.phase.name },
+                title = when {
+                    rt.isPaused -> "Paused Root Turbo Clone"
+                    rt.isSending -> "Root Turbo Clone"
+                    else -> "Receiving Root Clone"
+                },
+                detail = if (rt.isPaused) "Paused by user — tap Resume" else rt.currentSectionLabel.ifBlank { rt.phase.name },
                 currentFileName = rt.currentSectionLabel.takeIf { it.isNotBlank() },
                 progressFraction = frac,
                 transferredBytes = rt.bytesTransferred,
                 totalBytes = rt.totalBytesToTransfer,
-                bytesPerSecond = rt.bytesPerSecond,
+                bytesPerSecond = if (rt.isPaused) 0L else rt.bytesPerSecond,
                 completedItems = rt.completedFilesCount,
                 totalItems = rt.totalFilesToTransfer,
                 isSending = rt.isSending,
-                canPause = false,
+                canPause = rt.isSending && !rt.isPaused,
+                canResume = rt.isSending && rt.isPaused,
+                isPaused = rt.isPaused,
                 activeLinkLabel = linkLabel,
                 indeterminate = rt.totalBytesToTransfer <= 0L && rt.totalFilesToTransfer <= 0,
                 targetTab = ActiveJobTargetTab.ROOT
@@ -3027,17 +3135,23 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         val appStream = directAppStreamState.value
         if (appStream.isRunning) {
             return ActiveJobBanner(
-                title = if (appStream.isSending) "Streaming Apps to ${appStream.peerLabel.ifBlank { "Peer" }}" else "Receiving Apps + SSAID",
-                detail = appStream.currentStage.ifBlank { appStream.currentAppName },
+                title = when {
+                    appStream.isPaused -> "Paused App Stream"
+                    appStream.isSending -> "Streaming Apps to ${appStream.peerLabel.ifBlank { "Peer" }}"
+                    else -> "Receiving Apps + SSAID"
+                },
+                detail = if (appStream.isPaused) "Paused — tap Resume" else appStream.currentStage.ifBlank { appStream.currentAppName },
                 currentFileName = appStream.currentAppName.takeIf { it.isNotBlank() },
                 progressFraction = appStream.progressFraction,
                 transferredBytes = appStream.bytesTransferred,
                 totalBytes = appStream.expectedTotalBytes,
-                bytesPerSecond = appStream.bytesPerSecond,
+                bytesPerSecond = if (appStream.isPaused) 0L else appStream.bytesPerSecond,
                 completedItems = appStream.completedApps,
                 totalItems = appStream.totalApps,
                 isSending = appStream.isSending,
-                canPause = false,
+                canPause = !appStream.isPaused,
+                canResume = appStream.isPaused,
+                isPaused = appStream.isPaused,
                 activeLinkLabel = appStream.activePathsSummary.ifBlank { "${appStream.activeStreamsCount}× Direct Stream" },
                 indeterminate = appStream.expectedTotalBytes <= 0L && appStream.totalApps <= 0,
                 targetTab = ActiveJobTargetTab.ROOT
@@ -3150,11 +3264,316 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    // --- Guided Phone Switch Wizard, 5 GHz Hotspot QR, Shizuku & Personal/System Migration ---
+
+    fun refreshSwitchReadiness() {
+        viewModelScope.launch(Dispatchers.IO) {
+            privilegedBridgeManager.updateRootFlag(_rootStatus.value.isRootGranted)
+            privilegedBridgeManager.refreshState()
+            personalDataEngine.refreshCountsAndBundleStatus()
+            systemStateManager.refreshStatus()
+        }
+    }
+
+    fun requestShizukuPermission() {
+        val requested = privilegedBridgeManager.requestShizukuPermission()
+        if (!requested) {
+            emitMessage("Open the Shizuku app and start the service first")
+        }
+    }
+
+    fun startLocalHotspot() {
+        localHotspotManager.startLocalHotspot()
+    }
+
+    fun stopLocalHotspot() {
+        localHotspotManager.stopLocalHotspot()
+    }
+
+    fun getHotspotQrUri(): String {
+        return localHotspotManager.buildHotspotQrUri(
+            port = server.boundPort.value,
+            httpsEnabled = server.isHttpsActive.value,
+            pin = _settings.value.pin
+        )
+    }
+
+    fun createBatteryOptimizationIntent(): Intent =
+        systemStateManager.createRequestIgnoreBatteryOptimizationsIntent()
+
+    fun createDefaultSmsRoleIntent(): Intent? =
+        personalDataEngine.createRequestDefaultSmsIntent()
+
+    fun getKeystoreWarningsForSelectedApps(packages: List<Pair<String, String>>): List<KeystoreSensitiveAppWarning> =
+        systemStateManager.classifyKeystoreSensitiveApps(packages)
+
+    private fun maybeIngestReceivedSwitchArtifact(savedLocation: String, fileName: String) {
+        val personalNames = setOf(
+            PersonalDataMigrationEngine.CONTACTS_JSON,
+            PersonalDataMigrationEngine.CONTACTS_VCF,
+            PersonalDataMigrationEngine.SMS_JSON,
+            PersonalDataMigrationEngine.CALL_LOGS_JSON,
+            PersonalDataMigrationEngine.CALENDAR_JSON,
+            PersonalDataMigrationEngine.META_JSON
+        )
+        val systemNames = setOf(
+            SystemStateMigrationManager.WIFI_CONFIG_XML,
+            SystemStateMigrationManager.WIFI_SUMMARY_JSON,
+            SystemStateMigrationManager.SYSTEM_PREFS_JSON,
+            SystemStateMigrationManager.WALLPAPER_HOME_PNG,
+            SystemStateMigrationManager.WALLPAPER_LOCK_PNG,
+            SystemStateMigrationManager.LAUNCHER_BACKUP_TAR
+        )
+        if (fileName !in personalNames && fileName !in systemNames) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val destDir = if (fileName in personalNames) {
+                personalDataEngine.getBackupDir()
+            } else {
+                systemStateManager.getSystemBackupDir()
+            }
+            destDir.mkdirs()
+            val destFile = File(destDir, fileName)
+            runCatching {
+                val srcFile = File(savedLocation)
+                if (srcFile.exists() && srcFile.isFile && srcFile.absolutePath != destFile.absolutePath) {
+                    srcFile.copyTo(destFile, overwrite = true)
+                } else if (savedLocation.startsWith("content://")) {
+                    appContext.contentResolver.openInputStream(Uri.parse(savedLocation))?.use { inp ->
+                        destFile.outputStream().use { out -> inp.copyTo(out) }
+                    }
+                }
+            }
+            refreshSwitchReadiness()
+        }
+    }
+
+    fun exportAndStartPhoneSwitchSend(
+        peer: DiscoveredDevice,
+        includeContacts: Boolean,
+        includeSms: Boolean,
+        includeCallLogs: Boolean,
+        includeCalendar: Boolean,
+        includeWallpaper: Boolean,
+        includeWifi: Boolean,
+        includeSystemPrefs: Boolean,
+        includeLauncher: Boolean,
+        includeMediaFolders: Boolean,
+        includeApps: Boolean,
+        selectedApkApps: List<SendableApkAppItem> = emptyList()
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _switchWizardState.value = _switchWizardState.value.copy(
+                isExporting = true,
+                isSending = false,
+                statusMessage = "Preparing contacts, messages, call logs & system snapshot...",
+                lastError = null
+            )
+
+            val personalRes = if (includeContacts || includeSms || includeCallLogs || includeCalendar) {
+                personalDataEngine.exportPersonalData(
+                    PersonalMigrationOptions(
+                        includeContacts = includeContacts,
+                        includeSms = includeSms,
+                        includeCallLogs = includeCallLogs,
+                        includeCalendar = includeCalendar
+                    )
+                )
+            } else {
+                PersonalMigrationResult()
+            }
+
+            val sysRes = if (includeWallpaper || includeWifi || includeSystemPrefs || includeLauncher) {
+                systemStateManager.exportSystemState(
+                    includeWifi = includeWifi,
+                    includeWallpaper = includeWallpaper,
+                    includeSystemPrefs = includeSystemPrefs,
+                    includeLauncher = includeLauncher
+                )
+            } else {
+                SystemMigrationResult()
+            }
+
+            val appPairs = if (selectedApkApps.isNotEmpty()) {
+                selectedApkApps.map { it.packageName to it.label }
+            } else {
+                _installedApps.value.map { it.packageName to it.label }
+            }
+            val keystoreWarnings = systemStateManager.classifyKeystoreSensitiveApps(appPairs)
+
+            val personalFiles = personalDataEngine.getAllExportedFiles().map { file ->
+                SelectedTransferItem(
+                    id = NetworkUtils.deterministicId("switch_personal", file.name, file.length().toString()),
+                    fileName = file.name,
+                    relativePath = "PersonalBackup/${file.name}",
+                    size = file.length(),
+                    mimeType = if (file.name.endsWith(".vcf")) "text/vcard" else "application/json",
+                    uriString = Uri.fromFile(file).toString(),
+                    lastModified = file.lastModified()
+                )
+            }
+            val systemFiles = systemStateManager.getAllExportedFiles().map { file ->
+                SelectedTransferItem(
+                    id = NetworkUtils.deterministicId("switch_system", file.name, file.length().toString()),
+                    fileName = file.name,
+                    relativePath = "SystemBackup/${file.name}",
+                    size = file.length(),
+                    mimeType = if (file.name.endsWith(".png")) "image/png" else "application/octet-stream",
+                    uriString = Uri.fromFile(file).toString(),
+                    lastModified = file.lastModified()
+                )
+            }
+
+            val apkItems = if (includeApps && selectedApkApps.isNotEmpty()) {
+                fileResolver.resolveApkAppItems(selectedApkApps)
+            } else {
+                emptyList()
+            }
+
+            val mediaItems = if (includeMediaFolders && !_rootStatus.value.isRootGranted) {
+                val rootDir = getStorageRootDirectory()
+                val commonFolders = listOf("DCIM", "Pictures", "Movies", "Download", "Documents")
+                    .map { File(rootDir, it) }
+                    .filter { it.exists() && it.isDirectory }
+                if (commonFolders.isNotEmpty()) {
+                    fileResolver.resolveLocalEntries(commonFolders, maxFiles = 5_000, useRootFallback = false)
+                } else emptyList()
+            } else {
+                emptyList()
+            }
+
+            val bundleItems = personalFiles + systemFiles + apkItems + mediaItems
+            refreshSwitchReadiness()
+
+            val rootGranted = _rootStatus.value.isRootGranted
+            val autoPrimaryIp = _rootAutoConnectState.value.primaryIp.ifBlank { peer.ip }
+
+            if (rootGranted && (includeMediaFolders || includeApps) && selectedApkApps.isEmpty()) {
+                // Fast Root Turbo engine + include personal/system backup folders
+                val switchFolders = listOfNotNull(
+                    personalDataEngine.getBackupDir().takeIf { it.exists() }?.absolutePath,
+                    systemStateManager.getSystemBackupDir().takeIf { it.exists() }?.absolutePath
+                )
+                _switchWizardState.value = _switchWizardState.value.copy(
+                    isExporting = false,
+                    isSending = true,
+                    statusMessage = "Streaming full clone via Root Turbo Engine...",
+                    lastPersonalResult = personalRes,
+                    lastSystemResult = sysRes,
+                    keystoreWarnings = keystoreWarnings
+                )
+                rootTurboEngine.startCloneSend(
+                    targetIp = autoPrimaryIp,
+                    senderAlias = _settings.value.alias,
+                    options = RootCloneOptions(
+                        includeInternalStorage = includeMediaFolders,
+                        includeAndroidDataAndObb = false,
+                        includeWhatsAppFull = includeMediaFolders,
+                        selectedAppPackages = emptyList(),
+                        selectedPaths = switchFolders,
+                        skipExistingFiles = true,
+                        compressAppData = true,
+                        parallelStreams = _rootAutoConnectState.value.recommendedStreams.coerceAtLeast(2),
+                        secondaryTargetIp = _rootAutoConnectState.value.secondaryIp
+                    )
+                )
+                emitMessage("Phone Switch started via Root Turbo -> ${peer.alias}")
+            } else if (bundleItems.isNotEmpty()) {
+                _switchWizardState.value = _switchWizardState.value.copy(
+                    isExporting = false,
+                    isSending = true,
+                    statusMessage = "Sending ${bundleItems.size} item(s) to ${peer.alias}...",
+                    lastPersonalResult = personalRes,
+                    lastSystemResult = sysRes,
+                    keystoreWarnings = keystoreWarnings
+                )
+                _selectedItems.value = bundleItems
+                userManuallyPausedSend = false
+                startUploadJob(device = peer, items = bundleItems, pin = null, existingSessionId = null)
+                emitMessage("Phone Switch sending ${bundleItems.size} file(s) to ${peer.alias}")
+            } else {
+                _switchWizardState.value = _switchWizardState.value.copy(
+                    isExporting = false,
+                    isSending = false,
+                    statusMessage = "Nothing selected or readable to send",
+                    lastPersonalResult = personalRes,
+                    lastSystemResult = sysRes,
+                    keystoreWarnings = keystoreWarnings
+                )
+            }
+        }
+    }
+
+    fun restoreReceivedPersonalAndSystem(
+        includeContacts: Boolean,
+        includeSms: Boolean,
+        includeCallLogs: Boolean,
+        includeCalendar: Boolean,
+        restoreWallpaper: Boolean,
+        restoreWifi: Boolean,
+        restoreSystemPrefs: Boolean,
+        restoreLauncher: Boolean
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _switchWizardState.value = _switchWizardState.value.copy(
+                isRestoring = true,
+                statusMessage = "Restoring received personal & system data...",
+                lastError = null
+            )
+            val personalRes = personalDataEngine.restorePersonalData(
+                PersonalMigrationOptions(
+                    includeContacts = includeContacts,
+                    includeSms = includeSms,
+                    includeCallLogs = includeCallLogs,
+                    includeCalendar = includeCalendar
+                )
+            )
+            val sysRes = systemStateManager.restoreSystemState(
+                restoreWifi = restoreWifi,
+                restoreWallpaper = restoreWallpaper,
+                restoreSystemPrefs = restoreSystemPrefs,
+                restoreLauncher = restoreLauncher
+            )
+            refreshSwitchReadiness()
+            val summary = buildString {
+                append("Restored: ")
+                val parts = mutableListOf<String>()
+                if (personalRes.contactsCount > 0) parts.add("${personalRes.contactsCount} contacts")
+                if (personalRes.smsCount > 0) parts.add("${personalRes.smsCount} SMS")
+                if (personalRes.callLogsCount > 0) parts.add("${personalRes.callLogsCount} calls")
+                if (personalRes.calendarCount > 0) parts.add("${personalRes.calendarCount} events")
+                if (sysRes.wifiNetworksCount > 0) parts.add("${sysRes.wifiNetworksCount} Wi-Fi")
+                if (sysRes.wallpaperRestored) parts.add("wallpaper")
+                if (sysRes.settingsRestoredCount > 0) parts.add("${sysRes.settingsRestoredCount} settings")
+                append(if (parts.isEmpty()) "0 new items (already up to date or permission needed)" else parts.joinToString(", "))
+            }
+            _switchWizardState.value = _switchWizardState.value.copy(
+                isRestoring = false,
+                statusMessage = summary,
+                lastPersonalResult = personalRes,
+                lastSystemResult = sysRes
+            )
+            emitMessage(summary)
+        }
+    }
+
+    fun installReceivedApkWithBestBridge(apkFiles: List<File>, packageNameHint: String? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = privilegedBridgeManager.installApkBundleBestAvailable(apkFiles, packageNameHint)
+            emitMessage(
+                if (ok) "Installed ${packageNameHint ?: apkFiles.firstOrNull()?.name.orEmpty()}"
+                else "Opened system installer or failed to install APK"
+            )
+        }
+    }
+
     private fun emitMessage(message: String) {
         _snackbarMessage.trySend(message)
     }
 
     override fun onCleared() {
+        privilegedBridgeManager.unregisterListeners()
+        localHotspotManager.release()
         deviceHealthMonitor.stop()
         usbAutoRetryJob?.cancel()
         usbDebounceJob?.cancel()

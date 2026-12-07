@@ -1802,7 +1802,10 @@ class RootTurboManager(private val context: Context) {
                                 if [ -n "${'$'}APKS" ]; then
                                     TOTAL=0
                                     for f in ${'$'}APKS; do SZ=${'$'}(wc -c < "${'$'}f"); TOTAL=${'$'}((TOTAL + SZ)); done
-                                    SID=${'$'}(pm install-create -r -g -S "${'$'}TOTAL" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)\].*/\1/p')
+                                    SID=${'$'}(pm install-create -r -g -i com.android.vending -S "${'$'}TOTAL" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)\].*/\1/p')
+                                    if [ -z "${'$'}SID" ]; then
+                                        SID=${'$'}(pm install-create -r -g -S "${'$'}TOTAL" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)\].*/\1/p')
+                                    fi
                                     if [ -n "${'$'}SID" ]; then
                                         IDX=0
                                         for f in ${'$'}APKS; do
