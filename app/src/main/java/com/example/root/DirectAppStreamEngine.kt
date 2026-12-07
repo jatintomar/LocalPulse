@@ -876,40 +876,42 @@ class DirectAppStreamEngine(
                         }
                     }
 
-                    // 3) Delta-Sync /data/data, /data/user_de/0, Android/data, Android/obb, Android/media
-                    //    Uses Zero-Fork Direct Binary + 16 MB Parallel File Striping across 4×–6× workers!
+                    // 3) Archive /data/data & /data/user_de/0 cleanly (Swift Backup style tar preserving POSIX/symlinks + WAL checkpoint)
+                    //    + Zero-Fork Direct Binary Delta-Sync for Android/data, Android/obb, Android/media!
                     if (options.includeUserData) {
-                        val (s1, b1) = streamDirectoryDeltaMirrorOverSocket(
+                        rootManager.runRootCommand(
+                            """
+                            am force-stop ${rootManager.shellQuote(pkg)} >/dev/null 2>&1 || true
+                            if command -v sqlite3 >/dev/null 2>&1; then
+                              for d in "/data/user/0/$pkg" "/data/data/$pkg" "/data/user_de/0/$pkg"; do
+                                [ -d "${'$'}d" ] && find "${'$'}d" -maxdepth 4 -type f -name '*.db' 2>/dev/null | while IFS= read -r db; do
+                                  sqlite3 "${'$'}db" 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null 2>&1 || true
+                                done
+                              done
+                            fi
+                            """.trimIndent(),
+                            timeoutSeconds = 20
+                        )
+                        streamDirectoryTarOverSocket(
                             out = out,
                             copyBuf = copyBuf,
-                            pkgName = pkg,
-                            sourceDir = "/data/data/$pkg",
-                            mirrorSubdir = "mirror_data",
-                            excludes = listOf("cache", "code_cache", "lib", "no_backup"),
-                            remoteFileMap = remoteFileMap,
-                            stageLabel = "${app.label} • Streaming /data/data...",
-                            workers = workers,
-                            supportsV5Direct = supportsV5Direct,
+                            sourceDir = "/data/user/0/$pkg",
+                            archiveName = "data.tar",
+                            tarFlags = "cf",
+                            excludes = listOf("./cache", "./code_cache", "./lib", "./no_backup", "cache", "code_cache", "lib", "no_backup"),
+                            stageLabel = "${app.label} • Streaming /data/data (POSIX tar)...",
                             onBytes = ::reportBytes
                         )
-                        appSkippedFiles += s1
-                        appSkippedBytes += b1
-
-                        val (s2, b2) = streamDirectoryDeltaMirrorOverSocket(
+                        streamDirectoryTarOverSocket(
                             out = out,
                             copyBuf = copyBuf,
-                            pkgName = pkg,
                             sourceDir = "/data/user_de/0/$pkg",
-                            mirrorSubdir = "mirror_data_de",
-                            excludes = listOf("cache", "code_cache"),
-                            remoteFileMap = remoteFileMap,
-                            stageLabel = "${app.label} • Streaming /data/user_de...",
-                            workers = workers,
-                            supportsV5Direct = supportsV5Direct,
+                            archiveName = "data_de.tar",
+                            tarFlags = "cf",
+                            excludes = listOf("./cache", "./code_cache", "cache", "code_cache"),
+                            stageLabel = "${app.label} • Streaming /data/user_de (POSIX tar)...",
                             onBytes = ::reportBytes
                         )
-                        appSkippedFiles += s2
-                        appSkippedBytes += b2
                     }
 
                     if (options.includeExternalDataAndObb) {
@@ -1137,13 +1139,19 @@ class DirectAppStreamEngine(
             // 1) Stream saved APKs from apks/
             var apkCount = 0
             val apksEmulatedDir = File(emulatedDir, "apks")
-            val apkNames: List<String> = if (apksEmulatedDir.isDirectory && apksEmulatedDir.canRead()) {
-                apksEmulatedDir.listFiles()?.filter { it.isFile && it.name.endsWith(".apk") }?.map { it.name }.orEmpty()
+            val directApks: List<String> = if (apksEmulatedDir.isDirectory && apksEmulatedDir.canRead()) {
+                apksEmulatedDir.listFiles()
+                    ?.filter { it.isFile && it.name.endsWith(".apk", ignoreCase = true) }
+                    ?.map { it.name }
+                    .orEmpty()
+            } else emptyList()
+            val apkNames: List<String> = if (directApks.isNotEmpty()) {
+                directApks
             } else {
                 rootManager.runRootCommand(
-                    "ls -1 ${rootManager.shellQuote("$rootDir/apks")} 2>/dev/null | grep '\\.apk$'",
+                    "ls -1 ${rootManager.shellQuote("$rootDir/apks")} 2>/dev/null | grep -i '\\.apk$'",
                     timeoutSeconds = 8
-                ).stdout.lineSequence().map { it.trim() }.filter { it.endsWith(".apk") }.toList()
+                ).stdout.lineSequence().map { it.trim() }.filter { it.endsWith(".apk", ignoreCase = true) }.toList()
             }
 
             for (apkName in apkNames) {
@@ -1753,12 +1761,7 @@ class DirectAppStreamEngine(
             }
         }
         if (remaining > 0L) {
-            val zeros = ByteArray(minOf(remaining, 64 * 1024L).toInt())
-            while (remaining > 0L) {
-                val pad = minOf(remaining, zeros.size.toLong()).toInt()
-                targetOut.write(zeros, 0, pad)
-                remaining -= pad
-            }
+            throw IllegalStateException("Unexpected EOF while streaming ${stripe.relPath} ($remaining bytes missing)")
         }
     }
 
@@ -2077,7 +2080,7 @@ class DirectAppStreamEngine(
                     val firstChunkLen = inp.readInt()
                     if (firstChunkLen > 0) {
                         val proc = rootManager.buildRootProcess(
-                            "$legacyCleanup mkdir -p $mirrorQ && tar -xf - -C $mirrorQ 2>/dev/null || true"
+                            "$legacyCleanup mkdir -p $mirrorQ && tar -xf - -C $mirrorQ"
                         ).start()
                         try {
                             BufferedOutputStream(proc.outputStream, STREAM_BUF_BYTES).use { tarOut ->
@@ -2096,8 +2099,11 @@ class DirectAppStreamEngine(
                                 }
                                 tarOut.flush()
                             }
+                            val exitCode = proc.waitFor()
+                            if (exitCode != 0) {
+                                throw IllegalStateException("Worker tar extraction failed for $mirrorSubdir (exit $exitCode)")
+                            }
                         } finally {
-                            runCatching { proc.waitFor() }
                             runCatching { proc.destroy() }
                         }
                     }
@@ -2208,7 +2214,7 @@ class DirectAppStreamEngine(
             synchronized(chunkInitLock) {
                 targetFile.parentFile?.let { p -> if (!p.exists()) p.mkdirs() }
                 RandomAccessFile(targetFile, "rw").also { raf ->
-                    if (raf.length() < totalSize) {
+                    if (raf.length() != totalSize) {
                         runCatching { raf.setLength(totalSize) }
                     }
                 }
@@ -2502,7 +2508,7 @@ class DirectAppStreamEngine(
 
                         _state.update { it.copy(currentStage = "$currentLabel • Extracting ($mirrorSubdir)...") }
                         val proc = rootManager.buildRootProcess(
-                            "$legacyCleanup mkdir -p $mirrorQ && tar -xf - -C $mirrorQ 2>/dev/null || true"
+                            "$legacyCleanup mkdir -p $mirrorQ && tar -xf - -C $mirrorQ"
                         ).start()
                         try {
                             BufferedOutputStream(proc.outputStream, STREAM_BUF_BYTES).use { tarOut ->
@@ -2521,8 +2527,11 @@ class DirectAppStreamEngine(
                                 }
                                 tarOut.flush()
                             }
+                            val exitCode = proc.waitFor()
+                            if (exitCode != 0) {
+                                throw IllegalStateException("Tar extraction failed for $mirrorSubdir (exit $exitCode)")
+                            }
                         } finally {
-                            runCatching { proc.waitFor() }
                             runCatching { proc.destroy() }
                         }
                     }
@@ -2599,11 +2608,22 @@ class DirectAppStreamEngine(
                     }
 
                     FRAME_SESSION_END -> {
-                        // Single deferred ownership/SELinux fix at session end (eliminates 20s stall per app!)
+                        // Single deferred ownership/SELinux fix on user-visible files & external dirs (without clobbering private mirror_data POSIX bits!)
                         if (receivedPackages.isNotEmpty()) {
                             val fixCmd = receivedPackages.joinToString("\n") { p ->
                                 val pq = rootManager.shellQuote("${RootAppSsaidBackupManager.APP_BACKUPS_ROOT}/$p")
-                                "chown -R media_rw:media_rw $pq >/dev/null 2>&1 || true"
+                                buildString {
+                                    append("chown 1023:1023 $pq >/dev/null 2>&1 || true; ")
+                                    append("chmod 2770 $pq >/dev/null 2>&1 || true; ")
+                                    append("find $pq -maxdepth 1 -type f -exec chown 1023:1023 {} + -exec chmod 0660 {} + >/dev/null 2>&1 || true; ")
+                                    append("for sub in apks mirror_ext_data mirror_obb mirror_ext_media; do ")
+                                    append("if [ -d \"$pq/${'$'}sub\" ]; then ")
+                                    append("chown -R 1023:1023 \"$pq/${'$'}sub\" >/dev/null 2>&1 || true; ")
+                                    append("find \"$pq/${'$'}sub\" -type d -exec chmod 2770 {} + 2>/dev/null || true; ")
+                                    append("find \"$pq/${'$'}sub\" -type f -exec chmod 0660 {} + 2>/dev/null || true; ")
+                                    append("fi; done; ")
+                                    append("restorecon -RF $pq >/dev/null 2>&1 || true")
+                                }
                             }
                             runCatching { rootManager.runRootCommand(fixCmd, timeoutSeconds = 60) }
                         }
@@ -2688,12 +2708,7 @@ class DirectAppStreamEngine(
             reportBytes(n.toLong())
         }
         if (remaining > 0L) {
-            val zeros = ByteArray(minOf(remaining, 64 * 1024L).toInt())
-            while (remaining > 0L) {
-                val pad = minOf(remaining, zeros.size.toLong()).toInt()
-                out.write(zeros, 0, pad)
-                remaining -= pad
-            }
+            throw IllegalStateException("Unexpected EOF while streaming file bytes ($remaining bytes missing)")
         }
     }
 

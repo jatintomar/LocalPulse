@@ -180,6 +180,8 @@ fun RootTurboScreen(
     onOpenHardwareProfiler: () -> Unit = {},
     onRestoreFromLocalPulse: (Boolean, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _ -> },
     onRefreshLocalPulseRestoreStatus: () -> Unit = {},
+    isRepairingStoragePermissions: Boolean = false,
+    onRepairStoragePermissions: () -> Unit = {},
     onVerifyCloneIntegrity: () -> Unit = {},
     downloadsDir: File? = null,
     storageRootDir: File? = null,
@@ -665,6 +667,28 @@ fun RootTurboScreen(
                                         Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                                         Spacer(Modifier.width(8.dp))
                                         Text("Browse & Restore from 2nd Phone")
+                                    }
+                                    OutlinedButton(
+                                        onClick = onRepairStoragePermissions,
+                                        enabled = rootStatus.isRootGranted && !transferState.isRunning && !isRepairingStoragePermissions,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("repair_restored_permissions_button"),
+                                        shape = RoundedCornerShape(14.dp)
+                                    ) {
+                                        if (isRepairingStoragePermissions) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("Repairing Folder Permissions...")
+                                        } else {
+                                            Icon(Icons.Rounded.Security, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("Fix Restored Folder Permissions")
+                                        }
                                     }
                                 }
                             }

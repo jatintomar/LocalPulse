@@ -2,6 +2,7 @@ package com.example.root
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.os.Process
 import com.example.network.NetworkUtils
 import kotlinx.coroutines.Dispatchers
@@ -9,6 +10,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -1286,22 +1289,23 @@ class RootTurboManager(private val context: Context) {
      * Recursively enumerates all regular files under [entryPath] via `su -mm` (preserving paths relative
      * to [entryPath]'s parent folder so folder structure mirrors cleanly on the receiver).
      */
-    suspend fun listRootTreeFiles(entryPath: String, maxFiles: Int = 10_000): List<RootDirEntry> = withContext(Dispatchers.IO) {
+    suspend fun listRootTreeFiles(entryPath: String, maxFiles: Int = Int.MAX_VALUE): List<RootDirEntry> = withContext(Dispatchers.IO) {
         val rootPath = toRootStoragePath(entryPath).trimEnd('/').ifEmpty { "/" }
         val fileObj = File(rootPath)
         val parentDir = fileObj.parentFile?.absolutePath ?: "/"
         val targetName = fileObj.name.ifBlank { "." }
         val qParent = shellQuote(parentDir)
         val qName = shellQuote(targetName)
+        val limitPipe = if (maxFiles in 1 until Int.MAX_VALUE) " | head -n $maxFiles" else ""
         val cmd = """
             cd $qParent 2>/dev/null || exit 0
             if [ -d $qName ]; then
-                find $qName -type f ! -path '*/.trashed*' ! -path '*/.thumbnails*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null | head -n $maxFiles
-            elif [ -f $qName ]; then
+                find $qName -type f ! -path '*/.trashed*' ! -path '*/.thumbnails*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null$limitPipe
+            elif [ -f $qName ] || [ -L $qName ]; then
                 stat -L -c '%s|%Y|%n' $qName 2>/dev/null || true
             fi
         """.trimIndent()
-        val res = runRootCommand(cmd, timeoutSeconds = 45)
+        val res = runRootCommand(cmd, timeoutSeconds = 120)
         if (!res.isSuccess && res.stdout.isBlank()) return@withContext emptyList()
 
         val result = ArrayList<RootDirEntry>()
@@ -1428,28 +1432,29 @@ class RootTurboManager(private val context: Context) {
      * eliminating both Android FUSE overhead and per-file `su` spawn latency.
      */
     fun openRootConcatenatedBatchStream(entries: List<Pair<String, Long>>): InputStream {
-        val script = buildString {
+        val scriptFile = File(
+            context.cacheDir,
+            "lp_batch_${Process.myPid()}_${System.nanoTime()}.sh"
+        )
+        scriptFile.bufferedWriter(Charsets.UTF_8).use { writer ->
             for ((path, expectedSize) in entries) {
                 if (expectedSize <= 0L) continue
                 val qPath = shellQuote(toRootStoragePath(path))
-                // Emit exact expectedSize bytes; if file shrank, zero-pad so framing stays 100% aligned
-                append("SZ=\$(stat -c '%s' $qPath 2>/dev/null || echo 0); ")
-                append("if [ \"\$SZ\" -ge $expectedSize ]; then ")
-                append("head -c $expectedSize $qPath 2>/dev/null; ")
-                append("else ")
-                append("if [ \"\$SZ\" -gt 0 ]; then cat $qPath 2>/dev/null; fi; ")
-                append("PAD=\$(($expectedSize - SZ)); ")
-                append("if [ \"\$PAD\" -gt 0 ]; then dd if=/dev/zero bs=1 count=\$PAD 2>/dev/null; fi; ")
-                append("fi\n")
+                // Verify file size >= expectedSize before streaming; never inject bogus zero bytes!
+                writer.write("SZ=\$(stat -L -c '%s' $qPath 2>/dev/null | tr -dc '0-9'); [ -n \"\$SZ\" ] || exit 1; ")
+                writer.write("if [ \"\$SZ\" -lt $expectedSize ]; then exit 1; fi; ")
+                writer.write("head -c $expectedSize $qPath || exit 1\n")
             }
         }
-        val proc = buildRootProcess(script).start()
+        scriptFile.setReadable(true, false)
+        val proc = buildRootProcess("sh ${shellQuote(scriptFile.absolutePath)}").start()
         return object : FilterInputStream(proc.inputStream) {
             override fun close() {
                 try {
                     super.close()
                 } finally {
                     runCatching { proc.destroyForcibly() }
+                    runCatching { scriptFile.delete() }
                 }
             }
         }
@@ -1501,6 +1506,50 @@ class RootTurboManager(private val context: Context) {
     }.getOrNull()
 
     /**
+     * Batched SHA-256 hashing over chunks of up to 120 paths per single `su -mm` invocation,
+     * eliminating per-file process spawn overhead on protected folders.
+     */
+    fun computeRootSha256Batch(
+        paths: List<String>,
+        onChunkDone: (Int) -> Unit = {}
+    ): Map<String, String> {
+        if (paths.isEmpty()) return emptyMap()
+        val result = HashMap<String, String>(paths.size * 2)
+        val distinct = paths.distinct()
+        var processed = 0
+        for (chunk in distinct.chunked(120)) {
+            val pathPairs = chunk.map { raw -> raw to toRootStoragePath(raw) }
+            val quotedArgs = pathPairs.joinToString(" ") { (_, rootP) -> shellQuote(rootP) }
+            val proc = runCatching {
+                buildRootProcess("sha256sum $quotedArgs 2>/dev/null || true").start()
+            }.getOrNull()
+            if (proc != null) {
+                try {
+                    val out = proc.inputStream.bufferedReader().use { it.readText() }
+                    proc.waitFor(60, TimeUnit.SECONDS)
+                    val rootToOrig = pathPairs.associate { (orig, rootP) -> rootP to orig }
+                    for (line in out.lineSequence()) {
+                        val idx = line.indexOf(' ')
+                        if (idx != 64) continue
+                        val hash = line.substring(0, 64).lowercase(Locale.US)
+                        if (!hash.all { it in '0'..'9' || it in 'a'..'f' }) continue
+                        val filePath = line.substring(idx).trim()
+                        if (filePath.isEmpty()) continue
+                        result[filePath] = hash
+                        result[toEmulatedStoragePath(filePath)] = hash
+                        rootToOrig[filePath]?.let { result[it] = hash }
+                    }
+                } finally {
+                    runCatching { proc.destroyForcibly() }
+                }
+            }
+            processed += chunk.size
+            onChunkDone(processed)
+        }
+        return result
+    }
+
+    /**
      * Copies a staged `.part` file directly to [targetDirPath]/[fileName] via `su -mm`
      * bypassing Android FUSE & SAF overhead, preserving timestamps and setting `media_rw` ownership.
      * Returns the saved path (mapped to `/storage/emulated/0/...` when applicable), or null if root write failed.
@@ -1522,7 +1571,23 @@ class RootTurboManager(private val context: Context) {
         val qExt = shellQuote(ext)
         val tsSec = lastModifiedMs?.takeIf { it > 0L }?.div(1000L)
 
+        // Resolve package-specific UID/GID cleanly if saving inside Android/{data,obb,media}/<pkg>
+        val androidPkgPrefix = listOf("/data/media/0/Android/data/", "/data/media/0/Android/obb/", "/data/media/0/Android/media/")
+            .firstOrNull { rootDir.startsWith(it) || (rootDir + "/").startsWith(it) }
+        val scopedPkg = androidPkgPrefix?.let { prefix ->
+            rootDir.removePrefix(prefix).substringBefore('/').trim().takeIf { it.isNotBlank() }
+        }
+        val scopedUid = scopedPkg?.let { pkg ->
+            runCatching { context.packageManager.getApplicationInfo(pkg, 0).uid }.getOrDefault(0)
+        } ?: 0
+        val scopedGroup = when {
+            androidPkgPrefix?.contains("/Android/data/") == true -> "ext_data_rw"
+            androidPkgPrefix?.contains("/Android/obb/") == true -> "ext_obb_rw"
+            else -> "1023"
+        }
+
         val script = buildString {
+            appendLine("HAD_DIR=0; if [ -d $qDir ]; then HAD_DIR=1; fi")
             appendLine("mkdir -p $qDir || exit 1")
             appendLine("STEM=$qStem; EXT=$qExt")
             appendLine("TARGET=$qDir/$qName")
@@ -1533,7 +1598,28 @@ class RootTurboManager(private val context: Context) {
             appendLine("fi")
             appendLine("cp -f $qSrc \"${'$'}TARGET\" || exit 2")
             appendLine("chmod 0660 \"${'$'}TARGET\" >/dev/null 2>&1 || true")
-            appendLine("chown -R media_rw:media_rw $qDir >/dev/null 2>&1 || true")
+            if (scopedPkg != null) {
+                val pkgUidExpr = if (scopedUid > 0) "$scopedUid" else "\$(stat -L -c '%u' \"/data/user/0/$scopedPkg\" 2>/dev/null || stat -L -c '%u' \"/data/data/$scopedPkg\" 2>/dev/null || echo 1023)"
+                appendLine("OWNER_UID=$pkgUidExpr")
+                appendLine("[ -n \"\${OWNER_UID}\" ] && [ \"\${OWNER_UID}\" -gt 0 ] 2>/dev/null || OWNER_UID=1023")
+                appendLine("chown \"\${OWNER_UID}:$scopedGroup\" \"${'$'}TARGET\" >/dev/null 2>&1 || chown \"\${OWNER_UID}:1023\" \"${'$'}TARGET\" >/dev/null 2>&1 || chown 1023:1023 \"${'$'}TARGET\" >/dev/null 2>&1 || true")
+                appendLine("if [ \"\${HAD_DIR}\" -eq 0 ]; then")
+                appendLine("  chown \"\${OWNER_UID}:$scopedGroup\" $qDir >/dev/null 2>&1 || chown 1023:1023 $qDir >/dev/null 2>&1 || true")
+                appendLine("  chmod 2770 $qDir >/dev/null 2>&1 || true")
+                appendLine("  restorecon $qDir >/dev/null 2>&1 || true")
+                appendLine("fi")
+            } else {
+                appendLine("chown 1023:1023 \"${'$'}TARGET\" >/dev/null 2>&1 || chown media_rw:media_rw \"${'$'}TARGET\" >/dev/null 2>&1 || true")
+                appendLine("if [ \"\${HAD_DIR}\" -eq 0 ]; then")
+                appendLine("  CUR_D=$qDir")
+                appendLine("  while [ \"\${CUR_D}\" != '/data/media/0' ] && [ \"\${CUR_D}\" != '/' ] && [ -n \"\${CUR_D}\" ]; do")
+                appendLine("    chown 1023:1023 \"\${CUR_D}\" >/dev/null 2>&1 || chown media_rw:media_rw \"\${CUR_D}\" >/dev/null 2>&1 || true")
+                appendLine("    chmod 2770 \"\${CUR_D}\" >/dev/null 2>&1 || true")
+                appendLine("    restorecon \"\${CUR_D}\" >/dev/null 2>&1 || true")
+                appendLine("    CUR_D=\$(dirname \"\${CUR_D}\")")
+                appendLine("  done")
+                appendLine("fi")
+            }
             appendLine("restorecon \"${'$'}TARGET\" >/dev/null 2>&1 || true")
             if (tsSec != null) {
                 appendLine("touch -d \"@$tsSec\" \"${'$'}TARGET\" >/dev/null 2>&1 || true")
@@ -1548,9 +1634,53 @@ class RootTurboManager(private val context: Context) {
             if (!ok) return null
             val destLine = out.lines().lastOrNull { it.startsWith("DEST:") }?.removePrefix("DEST:")?.trim()
                 ?: return null
-            toEmulatedStoragePath(destLine)
+            val emulatedDest = toEmulatedStoragePath(destLine)
+            if (scopedPkg == null && emulatedDest.startsWith("/storage/emulated/0/")) {
+                runCatching {
+                    MediaScannerConnection.scanFile(context, arrayOf(emulatedDest), null, null)
+                }
+            }
+            emulatedDest
         } finally {
             runCatching { proc.destroyForcibly() }
+        }
+    }
+
+    /**
+     * Triggers app-process MediaScanner indexing on actual files under [paths] (mapped to
+     * `/storage/emulated/0/...`), because running `content call` as uid 0 fails on Android 11+ MediaProvider.
+     */
+    fun scanRestoredPathsWithMediaStore(paths: Collection<String>, maxIndividualFiles: Int = 4000) {
+        if (paths.isEmpty()) return
+        val filesToScan = LinkedHashSet<String>()
+        for (raw in paths) {
+            val emulated = toEmulatedStoragePath(raw).trimEnd('/')
+            if (emulated.isBlank()) continue
+            val f = File(emulated)
+            if (f.isFile) {
+                filesToScan.add(f.absolutePath)
+            } else if (f.isDirectory) {
+                var count = 0
+                f.walkTopDown()
+                    .onEnter { dir ->
+                        val n = dir.name
+                        n != ".thumbnails" && n != ".trashed"
+                    }
+                    .forEach { child ->
+                        if (child.isFile && count < maxIndividualFiles) {
+                            filesToScan.add(child.absolutePath)
+                            count++
+                        }
+                    }
+                if (count == 0) filesToScan.add(f.absolutePath)
+            } else {
+                filesToScan.add(emulated)
+            }
+        }
+        if (filesToScan.isNotEmpty()) {
+            runCatching {
+                MediaScannerConnection.scanFile(context, filesToScan.toTypedArray(), null, null)
+            }
         }
     }
 
@@ -1579,7 +1709,9 @@ class RootTurboManager(private val context: Context) {
                     APK_KB=${'$'}(du -sk "${'$'}DIR" 2>/dev/null | awk '{print $1}')
                 fi
                 DATA_KB=0
-                if [ -d "/data/data/${'$'}PKG" ]; then
+                if [ -d "/data/user/0/${'$'}PKG" ]; then
+                    DATA_KB=${'$'}(du -sk "/data/user/0/${'$'}PKG" 2>/dev/null | awk '{print $1}')
+                elif [ -d "/data/data/${'$'}PKG" ]; then
                     DATA_KB=${'$'}(du -sk "/data/data/${'$'}PKG" 2>/dev/null | awk '{print $1}')
                 fi
                 echo "APP|${'$'}PKG|${'$'}{APK_KB:-0}|${'$'}{DATA_KB:-0}"
@@ -1785,38 +1917,138 @@ class RootTurboManager(private val context: Context) {
         restoreUserFoldersToRoot: Boolean = true,
         installBackedUpApks: Boolean = true
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val liveEmulatedRoot = File("/storage/emulated/0")
+        val lpEmulatedRoot = File(liveEmulatedRoot, "LocalPulse")
+        val normalRestoredTopDirs = ArrayList<String>()
+        val rootFallbackUserFolders = ArrayList<String>()
+
+        if (restoreUserFoldersToRoot && lpEmulatedRoot.isDirectory && lpEmulatedRoot.canRead() && liveEmulatedRoot.canWrite()) {
+            val copyBuf = ByteArray(128 * 1024)
+            fun copyNormalRecursively(src: File, dst: File): Boolean {
+                return try {
+                    if (src.isDirectory) {
+                        if (!dst.exists() && !dst.mkdirs()) return false
+                        val children = src.listFiles() ?: return false
+                        var allOk = true
+                        for (child in children) {
+                            if (!copyNormalRecursively(child, File(dst, child.name))) {
+                                allOk = false
+                            }
+                        }
+                        val mod = src.lastModified()
+                        if (mod > 0L) runCatching { dst.setLastModified(mod) }
+                        allOk
+                    } else {
+                        dst.parentFile?.mkdirs()
+                        FileInputStream(src).use { input ->
+                            FileOutputStream(dst).use { output ->
+                                while (true) {
+                                    val n = input.read(copyBuf)
+                                    if (n <= 0) break
+                                    output.write(copyBuf, 0, n)
+                                }
+                            }
+                        }
+                        val mod = src.lastModified()
+                        if (mod > 0L) runCatching { dst.setLastModified(mod) }
+                        true
+                    }
+                } catch (_: Exception) {
+                    false
+                }
+            }
+
+            val entries = lpEmulatedRoot.listFiles().orEmpty()
+            for (entry in entries) {
+                val name = entry.name
+                if (name == "Android" || name == "WhatsApp" || name == "Apps" || name == "AppBackups") continue
+                val dest = File(liveEmulatedRoot, name)
+                if (copyNormalRecursively(entry, dest)) {
+                    normalRestoredTopDirs.add(dest.absolutePath)
+                } else {
+                    rootFallbackUserFolders.add(name)
+                }
+            }
+            if (normalRestoredTopDirs.isNotEmpty()) {
+                scanRestoredPathsWithMediaStore(normalRestoredTopDirs)
+            }
+        } else if (restoreUserFoldersToRoot) {
+            rootFallbackUserFolders.add("*")
+        }
+
+        val hasRootWork = installBackedUpApks ||
+            restoreAndroidDataAndObb ||
+            restoreWhatsAppMedia ||
+            rootFallbackUserFolders.isNotEmpty()
+
+        if (!hasRootWork) {
+            return@withContext if (normalRestoredTopDirs.isNotEmpty()) {
+                true to "Restored normal folders (${normalRestoredTopDirs.size}) using standard Android storage!"
+            } else {
+                true to "Nothing pending to restore from LocalPulse."
+            }
+        }
+
         val base = RootTurboStreamEngine.RECEIVER_CLONE_ROOT
         val star = "*"
         val script = buildString {
             appendLine("if [ ! -d \"$base\" ]; then echo 'ERR:LocalPulse folder not found'; exit 1; fi")
             appendLine("RESTORED_SECTIONS=\"\"")
+            appendLine("COPY_ERRORS=0")
+            if (normalRestoredTopDirs.isNotEmpty()) {
+                appendLine("RESTORED_SECTIONS=\"UserFolders-Normal\"")
+            }
 
             if (installBackedUpApks) {
                 appendLine("""
                     if [ -d "$base/Apps" ]; then
+                        lp_install_dir() {
+                            D="${'$'}1"
+                            TOTAL=0
+                            CNT=0
+                            for f in "${'$'}D"/$star.apk; do
+                                [ -f "${'$'}f" ] || continue
+                                SZ=${'$'}(stat -c '%s' "${'$'}f" 2>/dev/null || wc -c < "${'$'}f" | tr -d ' \t\r\n')
+                                if [ -n "${'$'}SZ" ] && [ "${'$'}SZ" -gt 0 ] 2>/dev/null; then
+                                    TOTAL=${'$'}((TOTAL + SZ))
+                                    CNT=${'$'}((CNT + 1))
+                                fi
+                            done
+                            [ "${'$'}CNT" -gt 0 ] || return 1
+                            for FLAGS in "-r -g -i com.android.vending --bypass-low-target-sdk-block" "-r -g -i com.android.vending" "-r -g --bypass-low-target-sdk-block" "-r -g" "-r" "-r -g --user 0" "-r --user 0" "-r -d -g" "-r -d"; do
+                                SID=${'$'}(pm install-create ${'$'}FLAGS -S "${'$'}TOTAL" 2>&1 | sed -n 's/.*\[\([0-9]*\)\].*/\1/p' | head -n 1)
+                                [ -n "${'$'}SID" ] || continue
+                                IDX=0; WOK=1
+                                if [ -f "${'$'}D/base.apk" ]; then
+                                    SZ=${'$'}(stat -c '%s' "${'$'}D/base.apk" 2>/dev/null || wc -c < "${'$'}D/base.apk" | tr -d ' \t\r\n')
+                                    if ! pm install-write -S "${'$'}SZ" "${'$'}SID" "base.apk" - < "${'$'}D/base.apk" >/dev/null 2>&1; then
+                                        WOK=0
+                                    fi
+                                    IDX=1
+                                fi
+                                if [ "${'$'}WOK" -eq 1 ]; then
+                                    for f in "${'$'}D"/$star.apk; do
+                                        [ -f "${'$'}f" ] || continue
+                                        BN=${'$'}(basename "${'$'}f")
+                                        [ "${'$'}BN" = "base.apk" ] && continue
+                                        SZ=${'$'}(stat -c '%s' "${'$'}f" 2>/dev/null || wc -c < "${'$'}f" | tr -d ' \t\r\n')
+                                        if ! pm install-write -S "${'$'}SZ" "${'$'}SID" "split_${'$'}IDX.apk" - < "${'$'}f" >/dev/null 2>&1; then
+                                            WOK=0; break
+                                        fi
+                                        IDX=${'$'}((IDX + 1))
+                                    done
+                                fi
+                                if [ "${'$'}WOK" -eq 1 ]; then
+                                    OUT=${'$'}(pm install-commit "${'$'}SID" 2>&1)
+                                    if printf '%s' "${'$'}OUT" | grep -q 'Success'; then return 0; fi
+                                fi
+                                pm install-abandon "${'$'}SID" >/dev/null 2>&1 || true
+                            done
+                            return 1
+                        }
                         for pkgDir in "$base/Apps"/$star; do
                             [ -d "${'$'}pkgDir" ] || continue
-                            PKG=${'$'}(basename "${'$'}pkgDir")
-                            if [ -z "${'$'}(pm path "${'$'}PKG" 2>/dev/null)" ]; then
-                                APKS=${'$'}(ls "${'$'}pkgDir"/$star.apk 2>/dev/null)
-                                if [ -n "${'$'}APKS" ]; then
-                                    TOTAL=0
-                                    for f in ${'$'}APKS; do SZ=${'$'}(wc -c < "${'$'}f"); TOTAL=${'$'}((TOTAL + SZ)); done
-                                    SID=${'$'}(pm install-create -r -g -i com.android.vending -S "${'$'}TOTAL" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)\].*/\1/p')
-                                    if [ -z "${'$'}SID" ]; then
-                                        SID=${'$'}(pm install-create -r -g -S "${'$'}TOTAL" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)\].*/\1/p')
-                                    fi
-                                    if [ -n "${'$'}SID" ]; then
-                                        IDX=0
-                                        for f in ${'$'}APKS; do
-                                            SZ=${'$'}(wc -c < "${'$'}f")
-                                            pm install-write -S "${'$'}SZ" "${'$'}SID" "apk_${'$'}IDX.apk" "${'$'}f" >/dev/null 2>&1
-                                            IDX=${'$'}((IDX + 1))
-                                        done
-                                        pm install-commit "${'$'}SID" >/dev/null 2>&1
-                                    fi
-                                fi
-                            fi
+                            lp_install_dir "${'$'}pkgDir" || COPY_ERRORS=${'$'}((COPY_ERRORS + 1))
                         done
                         RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS Apps"
                     fi
@@ -1827,25 +2059,50 @@ class RootTurboManager(private val context: Context) {
                 appendLine("""
                     if [ -d "$base/Android/data" ]; then
                         mkdir -p /data/media/0/Android/data
-                        cp -rf "$base/Android/data/." /data/media/0/Android/data/ 2>/dev/null || true
+                        cp -rf "$base/Android/data/." /data/media/0/Android/data/ 2>/dev/null || COPY_ERRORS=${'$'}((COPY_ERRORS + 1))
+                        chown 1023:1023 /data/media/0/Android >/dev/null 2>&1 || true
+                        chmod 2771 /data/media/0/Android >/dev/null 2>&1 || true
+                        chown 1023:ext_data_rw /data/media/0/Android/data >/dev/null 2>&1 || chown 1023:1023 /data/media/0/Android/data >/dev/null 2>&1 || true
+                        chmod 2771 /data/media/0/Android/data >/dev/null 2>&1 || true
                         for appDir in /data/media/0/Android/data/*; do
                             [ -d "${'$'}appDir" ] || continue
                             PKG=${'$'}(basename "${'$'}appDir")
-                            UID_VAL=${'$'}(stat -c '%u' "/data/data/${'$'}PKG" 2>/dev/null || dumpsys package "${'$'}PKG" 2>/dev/null | grep -m1 'userId=' | sed 's/.*userId=\([0-9]*\).*/\1/')
-                            if [ -n "${'$'}UID_VAL" ]; then
-                                chown -R "${'$'}UID_VAL:ext_data_rw" "${'$'}appDir" >/dev/null 2>&1 || chown -R "${'$'}UID_VAL:media_rw" "${'$'}appDir" >/dev/null 2>&1 || true
-                            else
-                                chown -R media_rw:media_rw "${'$'}appDir" >/dev/null 2>&1 || true
+                            UID_VAL=${'$'}(stat -L -c '%u' "/data/user/0/${'$'}PKG" 2>/dev/null || stat -L -c '%u' "/data/data/${'$'}PKG" 2>/dev/null || echo '')
+                            if [ -z "${'$'}UID_VAL" ] || [ "${'$'}UID_VAL" = "0" ]; then
+                                UID_VAL=${'$'}(dumpsys package "${'$'}PKG" 2>/dev/null | grep -m1 -E 'userId=|appId=' | sed -E 's/.*(userId|appId)=([0-9]+).*/\2/' || echo '')
                             fi
+                            if [ -n "${'$'}UID_VAL" ] && [ "${'$'}UID_VAL" -gt 0 ] 2>/dev/null; then
+                                chown -R "${'$'}UID_VAL:ext_data_rw" "${'$'}appDir" >/dev/null 2>&1 || chown -R "${'$'}UID_VAL:1078" "${'$'}appDir" >/dev/null 2>&1 || chown -R "${'$'}UID_VAL:1023" "${'$'}appDir" >/dev/null 2>&1 || true
+                            else
+                                chown -R 1023:1023 "${'$'}appDir" >/dev/null 2>&1 || true
+                            fi
+                            find "${'$'}appDir" -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 "${'$'}appDir" >/dev/null 2>&1 || true
+                            find "${'$'}appDir" -type f -exec chmod 0660 {} + 2>/dev/null || true
+                            restorecon -RF "${'$'}appDir" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 "${'$'}appDir" >/dev/null 2>&1 || true
                         done
-                        restorecon -RF /data/media/0/Android/data >/dev/null 2>&1 || true
                         RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS Android/data"
                     fi
                     if [ -d "$base/Android/obb" ]; then
                         mkdir -p /data/media/0/Android/obb
-                        cp -rf "$base/Android/obb/." /data/media/0/Android/obb/ 2>/dev/null || true
-                        chown -R media_rw:obb "${'$'}appDir" >/dev/null 2>&1 || chown -R media_rw:media_rw /data/media/0/Android/obb >/dev/null 2>&1 || true
-                        restorecon -RF /data/media/0/Android/obb >/dev/null 2>&1 || true
+                        cp -rf "$base/Android/obb/." /data/media/0/Android/obb/ 2>/dev/null || COPY_ERRORS=${'$'}((COPY_ERRORS + 1))
+                        chown 1023:ext_obb_rw /data/media/0/Android/obb >/dev/null 2>&1 || chown 1023:1023 /data/media/0/Android/obb >/dev/null 2>&1 || true
+                        chmod 2771 /data/media/0/Android/obb >/dev/null 2>&1 || true
+                        for obbDir in /data/media/0/Android/obb/*; do
+                            [ -d "${'$'}obbDir" ] || continue
+                            PKG=${'$'}(basename "${'$'}obbDir")
+                            UID_VAL=${'$'}(stat -L -c '%u' "/data/user/0/${'$'}PKG" 2>/dev/null || stat -L -c '%u' "/data/data/${'$'}PKG" 2>/dev/null || echo '')
+                            if [ -z "${'$'}UID_VAL" ] || [ "${'$'}UID_VAL" = "0" ]; then
+                                UID_VAL=${'$'}(dumpsys package "${'$'}PKG" 2>/dev/null | grep -m1 -E 'userId=|appId=' | sed -E 's/.*(userId|appId)=([0-9]+).*/\2/' || echo '')
+                            fi
+                            if [ -n "${'$'}UID_VAL" ] && [ "${'$'}UID_VAL" -gt 0 ] 2>/dev/null; then
+                                chown -R "${'$'}UID_VAL:ext_obb_rw" "${'$'}obbDir" >/dev/null 2>&1 || chown -R "${'$'}UID_VAL:1079" "${'$'}obbDir" >/dev/null 2>&1 || chown -R 1023:obb "${'$'}obbDir" >/dev/null 2>&1 || chown -R 1023:1023 "${'$'}obbDir" >/dev/null 2>&1 || true
+                            else
+                                chown -R 1023:ext_obb_rw "${'$'}obbDir" >/dev/null 2>&1 || chown -R 1023:obb "${'$'}obbDir" >/dev/null 2>&1 || chown -R 1023:1023 "${'$'}obbDir" >/dev/null 2>&1 || true
+                            fi
+                            find "${'$'}obbDir" -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 "${'$'}obbDir" >/dev/null 2>&1 || true
+                            find "${'$'}obbDir" -type f -exec chmod 0660 {} + 2>/dev/null || true
+                            restorecon -RF "${'$'}obbDir" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 "${'$'}obbDir" >/dev/null 2>&1 || true
+                        done
                         RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS Android/obb"
                     fi
                 """.trimIndent())
@@ -1853,51 +2110,344 @@ class RootTurboManager(private val context: Context) {
 
             if (restoreWhatsAppMedia) {
                 appendLine("""
-                    if [ -d "$base/Android/media/com.whatsapp" ]; then
-                        mkdir -p /data/media/0/Android/media/com.whatsapp
-                        cp -rf "$base/Android/media/com.whatsapp/." /data/media/0/Android/media/com.whatsapp/ 2>/dev/null || true
-                        chown -R media_rw:media_rw /data/media/0/Android/media/com.whatsapp >/dev/null 2>&1 || true
-                        restorecon -RF /data/media/0/Android/media/com.whatsapp >/dev/null 2>&1 || true
-                        RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS WhatsApp-Media"
-                    fi
+                    for WA_PKG in com.whatsapp com.whatsapp.w4b; do
+                        if [ -d "$base/Android/media/${'$'}WA_PKG" ]; then
+                            am force-stop "${'$'}WA_PKG" >/dev/null 2>&1 || true
+                            mkdir -p "/data/media/0/Android/media/${'$'}WA_PKG"
+                            cp -rf "$base/Android/media/${'$'}WA_PKG/." "/data/media/0/Android/media/${'$'}WA_PKG/" 2>/dev/null || COPY_ERRORS=${'$'}((COPY_ERRORS + 1))
+                            chown 1023:1023 /data/media/0/Android /data/media/0/Android/media >/dev/null 2>&1 || true
+                            chmod 2771 /data/media/0/Android /data/media/0/Android/media >/dev/null 2>&1 || true
+                            WA_UID=${'$'}(stat -L -c '%u' "/data/user/0/${'$'}WA_PKG" 2>/dev/null || stat -L -c '%u' "/data/data/${'$'}WA_PKG" 2>/dev/null || echo '')
+                            if [ -z "${'$'}WA_UID" ] || [ "${'$'}WA_UID" = "0" ]; then
+                                WA_UID=${'$'}(dumpsys package "${'$'}WA_PKG" 2>/dev/null | grep -m1 -E 'userId=|appId=' | sed -E 's/.*(userId|appId)=([0-9]+).*/\2/' || echo '')
+                            fi
+                            if [ -n "${'$'}WA_UID" ] && [ "${'$'}WA_UID" -gt 0 ] 2>/dev/null; then
+                                chown -R "${'$'}WA_UID:1023" "/data/media/0/Android/media/${'$'}WA_PKG" >/dev/null 2>&1 || chown -R 1023:1023 "/data/media/0/Android/media/${'$'}WA_PKG" >/dev/null 2>&1 || true
+                            else
+                                chown -R 1023:1023 "/data/media/0/Android/media/${'$'}WA_PKG" >/dev/null 2>&1 || true
+                            fi
+                            find "/data/media/0/Android/media/${'$'}WA_PKG" -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 "/data/media/0/Android/media/${'$'}WA_PKG" >/dev/null 2>&1 || true
+                            find "/data/media/0/Android/media/${'$'}WA_PKG" -type f -exec chmod 0660 {} + 2>/dev/null || true
+                            restorecon -RF "/data/media/0/Android/media/${'$'}WA_PKG" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 "/data/media/0/Android/media/${'$'}WA_PKG" >/dev/null 2>&1 || true
+                            RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS ${'$'}WA_PKG-Media"
+                        fi
+                    done
                     if [ -d "$base/WhatsApp" ]; then
+                        am force-stop com.whatsapp >/dev/null 2>&1 || true
                         mkdir -p /data/media/0/WhatsApp
-                        cp -rf "$base/WhatsApp/." /data/media/0/WhatsApp/ 2>/dev/null || true
-                        chown -R media_rw:media_rw /data/media/0/WhatsApp >/dev/null 2>&1 || true
-                        restorecon -RF /data/media/0/WhatsApp >/dev/null 2>&1 || true
+                        cp -rf "$base/WhatsApp/." /data/media/0/WhatsApp/ 2>/dev/null || COPY_ERRORS=${'$'}((COPY_ERRORS + 1))
+                        chown -R 1023:1023 /data/media/0/WhatsApp >/dev/null 2>&1 || true
+                        find /data/media/0/WhatsApp -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 /data/media/0/WhatsApp >/dev/null 2>&1 || true
+                        find /data/media/0/WhatsApp -type f -exec chmod 0660 {} + 2>/dev/null || true
+                        restorecon -RF /data/media/0/WhatsApp >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 /data/media/0/WhatsApp >/dev/null 2>&1 || true
                         RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS WhatsApp-Legacy"
                     fi
                 """.trimIndent())
             }
 
-            if (restoreUserFoldersToRoot) {
-                appendLine("""
-                    for entry in "$base"/*; do
-                        [ -e "${'$'}entry" ] || continue
-                        NAME=${'$'}(basename "${'$'}entry")
-                        if [ "${'$'}NAME" = "Android" ] || [ "${'$'}NAME" = "WhatsApp" ] || [ "${'$'}NAME" = "Apps" ]; then
-                            continue
-                        fi
-                        cp -rf "${'$'}entry" /data/media/0/ 2>/dev/null || true
-                        chown -R media_rw:media_rw "/data/media/0/${'$'}NAME" >/dev/null 2>&1 || true
-                        restorecon -RF "/data/media/0/${'$'}NAME" >/dev/null 2>&1 || true
-                    done
-                    RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS UserFolders"
-                """.trimIndent())
+            if (rootFallbackUserFolders.isNotEmpty()) {
+                if (rootFallbackUserFolders.contains("*")) {
+                    appendLine("""
+                        for entry in "$base"/*; do
+                            [ -e "${'$'}entry" ] || continue
+                            NAME=${'$'}(basename "${'$'}entry")
+                            if [ "${'$'}NAME" = "Android" ] || [ "${'$'}NAME" = "WhatsApp" ] || [ "${'$'}NAME" = "Apps" ] || [ "${'$'}NAME" = "AppBackups" ]; then
+                                continue
+                            fi
+                            cp -rf "${'$'}entry" /data/media/0/ 2>/dev/null || COPY_ERRORS=${'$'}((COPY_ERRORS + 1))
+                            TARGET="/data/media/0/${'$'}NAME"
+                            chown -R 1023:1023 "${'$'}TARGET" >/dev/null 2>&1 || chown -R media_rw:media_rw "${'$'}TARGET" >/dev/null 2>&1 || true
+                            if [ -d "${'$'}TARGET" ]; then
+                                find "${'$'}TARGET" -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 "${'$'}TARGET" >/dev/null 2>&1 || true
+                                find "${'$'}TARGET" -type f -exec chmod 0660 {} + 2>/dev/null || true
+                            else
+                                chmod 0660 "${'$'}TARGET" >/dev/null 2>&1 || true
+                            fi
+                            restorecon -RF "${'$'}TARGET" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 "${'$'}TARGET" >/dev/null 2>&1 || true
+                        done
+                        RESTORED_SECTIONS="${'$'}RESTORED_SECTIONS UserFolders"
+                    """.trimIndent())
+                } else {
+                    for (folderName in rootFallbackUserFolders) {
+                        val qEntry = shellQuote("$base/$folderName")
+                        val qTarget = shellQuote("/data/media/0/$folderName")
+                        appendLine("""
+                            if [ -e $qEntry ]; then
+                                cp -rf $qEntry /data/media/0/ 2>/dev/null || COPY_ERRORS=${'$'}((COPY_ERRORS + 1))
+                                chown -R 1023:1023 $qTarget >/dev/null 2>&1 || chown -R media_rw:media_rw $qTarget >/dev/null 2>&1 || true
+                                if [ -d $qTarget ]; then
+                                    find $qTarget -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 $qTarget >/dev/null 2>&1 || true
+                                    find $qTarget -type f -exec chmod 0660 {} + 2>/dev/null || true
+                                else
+                                    chmod 0660 $qTarget >/dev/null 2>&1 || true
+                                fi
+                                restorecon -RF $qTarget >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 $qTarget >/dev/null 2>&1 || true
+                            fi
+                        """.trimIndent())
+                    }
+                    appendLine("RESTORED_SECTIONS=\"${'$'}RESTORED_SECTIONS UserFolders\"")
+                }
             }
 
             appendLine("sync")
-            appendLine("echo \"RESTORE_OK:${'$'}RESTORED_SECTIONS\"")
+            appendLine("echo \"RESTORE_OK:${'$'}RESTORED_SECTIONS|ERRCNT:${'$'}COPY_ERRORS\"")
         }
 
-        val res = runRootCommand(script, timeoutSeconds = 180)
+        val res = runRootCommand(script, timeoutSeconds = 240)
+        // Index restored files via app-process MediaScanner (more reliable than root content call on Android 11+)
+        val mediaScanTargets = mutableListOf<String>()
+        if (restoreWhatsAppMedia) {
+            mediaScanTargets.add("/storage/emulated/0/Android/media/com.whatsapp")
+            mediaScanTargets.add("/storage/emulated/0/Android/media/com.whatsapp.w4b")
+            mediaScanTargets.add("/storage/emulated/0/WhatsApp")
+        }
+        rootFallbackUserFolders.filter { it != "*" }.forEach { name ->
+            mediaScanTargets.add("/storage/emulated/0/$name")
+        }
+        if (mediaScanTargets.isNotEmpty()) {
+            scanRestoredPathsWithMediaStore(mediaScanTargets)
+        }
         val okLine = res.stdout.lines().lastOrNull { it.startsWith("RESTORE_OK:") }
         if (okLine != null) {
-            val sections = okLine.removePrefix("RESTORE_OK:").trim().ifBlank { "LocalPulse contents" }
-            true to "Restored ($sections) into live storage with UID ownership & SELinux contexts fixed!"
+            val parts = okLine.removePrefix("RESTORE_OK:").split("|ERRCNT:")
+            val sections = parts.getOrNull(0)?.trim()?.ifBlank { "LocalPulse contents" } ?: "LocalPulse contents"
+            val errCnt = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: 0
+            if (errCnt > 0) {
+                false to "Restored ($sections) with $errCnt copy/install error(s) — check storage permissions or APK compatibility"
+            } else {
+                true to "Restored ($sections) into live storage!"
+            }
         } else {
             val err = res.stdout.lines().lastOrNull { it.startsWith("ERR:") }?.removePrefix("ERR:")
                 ?: res.stderr.ifBlank { "Failed to restore from LocalPulse folder" }
+            false to err
+        }
+    }
+
+    /**
+     * Repairs Android 11–16 FUSE / MediaProvider ownership (`1023:1023` for user folders,
+     * `<appUid>:1023` for `Android/media/<pkg>`, `<appUid>:ext_data_rw` for `Android/data/<pkg>`,
+     * `<appUid>:ext_obb_rw` for `Android/obb/<pkg>`), POSIX group-write permissions (`2770` dirs /
+     * `0660` files so MediaProvider FUSE group `media_rw` can read, write, move, and delete),
+     * SELinux contexts (`restorecon -RF` + `chcon` fallback), and triggers a MediaStore volume scan.
+     *
+     * When [relativePaths] is empty, repairs all user folders and `Android/media`, `Android/data`,
+     * and `Android/obb` entries inside [baseRoot] (`/data/media/0`).
+     */
+    suspend fun repairInternalStoragePermissions(
+        relativePaths: Collection<String> = emptyList(),
+        baseRoot: String = "/data/media/0"
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val cleanRoot = baseRoot.trimEnd('/').ifBlank { "/data/media/0" }
+        val rootQ = shellQuote(cleanRoot)
+
+        val androidDataPkgs = LinkedHashSet<String>()
+        val androidObbPkgs = LinkedHashSet<String>()
+        val androidMediaPkgs = LinkedHashSet<String>()
+        val topEntries = LinkedHashSet<String>()
+        val scanAll = relativePaths.isEmpty()
+
+        for (raw in relativePaths) {
+            val clean = raw.trim().trimStart('/').removePrefix("data/media/0/").removePrefix("storage/emulated/0/")
+            if (clean.isBlank() || clean.contains("..")) continue
+            when {
+                clean.startsWith("Android/data/", ignoreCase = false) -> {
+                    val pkg = clean.removePrefix("Android/data/").substringBefore('/').trim()
+                    if (pkg.isNotBlank()) androidDataPkgs.add(pkg)
+                }
+                clean.startsWith("Android/obb/", ignoreCase = false) -> {
+                    val pkg = clean.removePrefix("Android/obb/").substringBefore('/').trim()
+                    if (pkg.isNotBlank()) androidObbPkgs.add(pkg)
+                }
+                clean.startsWith("Android/media/", ignoreCase = false) -> {
+                    val pkg = clean.removePrefix("Android/media/").substringBefore('/').trim()
+                    if (pkg.isNotBlank()) androidMediaPkgs.add(pkg)
+                }
+                clean == "Android" || clean == "Android/data" || clean == "Android/obb" || clean == "Android/media" -> {
+                    // Handled via dedicated Android parent/subfolder helpers without clobbering Android/data UIDs
+                }
+                else -> {
+                    val top = clean.substringBefore('/').trim()
+                    if (top.isNotBlank() && top != "." && top != "Android") {
+                        topEntries.add(top)
+                    }
+                }
+            }
+        }
+
+        val script = buildString {
+            appendLine("""
+                ROOT_DIR=$rootQ
+                [ -d "${'$'}ROOT_DIR" ] || { echo "ERR:Storage root missing"; exit 1; }
+                FIXED_COUNT=0
+                resolve_pkg_uid() {
+                    P="${'$'}1"
+                    U=${'$'}(stat -L -c '%u' "/data/user/0/${'$'}P" 2>/dev/null || stat -L -c '%u' "/data/data/${'$'}P" 2>/dev/null || echo '')
+                    if [ -z "${'$'}U" ] || [ "${'$'}U" = "0" ]; then
+                        U=${'$'}(dumpsys package "${'$'}P" 2>/dev/null | grep -m1 -E 'userId=|appId=' | sed -E 's/.*(userId|appId)=([0-9]+).*/\2/' || echo '')
+                    fi
+                    if [ -n "${'$'}U" ] && [ "${'$'}U" -gt 0 ] 2>/dev/null; then
+                        echo "${'$'}U"
+                    fi
+                }
+                fix_android_parents() {
+                    if [ -d "${'$'}ROOT_DIR/Android" ]; then
+                        chown 1023:1023 "${'$'}ROOT_DIR/Android" >/dev/null 2>&1 || chown media_rw:media_rw "${'$'}ROOT_DIR/Android" >/dev/null 2>&1 || true
+                        chmod 2771 "${'$'}ROOT_DIR/Android" >/dev/null 2>&1 || chmod 0771 "${'$'}ROOT_DIR/Android" >/dev/null 2>&1 || true
+                        restorecon "${'$'}ROOT_DIR/Android" >/dev/null 2>&1 || true
+                    fi
+                    if [ -d "${'$'}ROOT_DIR/Android/media" ]; then
+                        chown 1023:1023 "${'$'}ROOT_DIR/Android/media" >/dev/null 2>&1 || chown media_rw:media_rw "${'$'}ROOT_DIR/Android/media" >/dev/null 2>&1 || true
+                        chmod 2771 "${'$'}ROOT_DIR/Android/media" >/dev/null 2>&1 || chmod 0771 "${'$'}ROOT_DIR/Android/media" >/dev/null 2>&1 || true
+                        restorecon "${'$'}ROOT_DIR/Android/media" >/dev/null 2>&1 || true
+                    fi
+                    if [ -d "${'$'}ROOT_DIR/Android/data" ]; then
+                        chown 1023:ext_data_rw "${'$'}ROOT_DIR/Android/data" >/dev/null 2>&1 || chown 1023:1078 "${'$'}ROOT_DIR/Android/data" >/dev/null 2>&1 || chown 1023:1023 "${'$'}ROOT_DIR/Android/data" >/dev/null 2>&1 || true
+                        chmod 2771 "${'$'}ROOT_DIR/Android/data" >/dev/null 2>&1 || chmod 0771 "${'$'}ROOT_DIR/Android/data" >/dev/null 2>&1 || true
+                        restorecon "${'$'}ROOT_DIR/Android/data" >/dev/null 2>&1 || true
+                    fi
+                    if [ -d "${'$'}ROOT_DIR/Android/obb" ]; then
+                        chown 1023:ext_obb_rw "${'$'}ROOT_DIR/Android/obb" >/dev/null 2>&1 || chown 1023:1079 "${'$'}ROOT_DIR/Android/obb" >/dev/null 2>&1 || chown 1023:1023 "${'$'}ROOT_DIR/Android/obb" >/dev/null 2>&1 || true
+                        chmod 2771 "${'$'}ROOT_DIR/Android/obb" >/dev/null 2>&1 || chmod 0771 "${'$'}ROOT_DIR/Android/obb" >/dev/null 2>&1 || true
+                        restorecon "${'$'}ROOT_DIR/Android/obb" >/dev/null 2>&1 || true
+                    fi
+                }
+                fix_media_tree() {
+                    T="${'$'}1"
+                    [ -e "${'$'}T" ] || return 0
+                    chown -R 1023:1023 "${'$'}T" >/dev/null 2>&1 || chown -R media_rw:media_rw "${'$'}T" >/dev/null 2>&1 || true
+                    if [ -d "${'$'}T" ]; then
+                        find "${'$'}T" -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 "${'$'}T" >/dev/null 2>&1 || true
+                        find "${'$'}T" -type f -exec chmod 0660 {} + 2>/dev/null || true
+                    else
+                        chmod 0660 "${'$'}T" >/dev/null 2>&1 || true
+                    fi
+                    restorecon -RF "${'$'}T" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 "${'$'}T" >/dev/null 2>&1 || true
+                    FIXED_COUNT=${'$'}((FIXED_COUNT + 1))
+                }
+                fix_android_media_pkg() {
+                    P="${'$'}1"; D="${'$'}ROOT_DIR/Android/media/${'$'}P"
+                    [ -d "${'$'}D" ] || return 0
+                    U=${'$'}(resolve_pkg_uid "${'$'}P")
+                    if [ -n "${'$'}U" ]; then
+                        chown -R "${'$'}U:1023" "${'$'}D" >/dev/null 2>&1 || chown -R "${'$'}U:media_rw" "${'$'}D" >/dev/null 2>&1 || chown -R 1023:1023 "${'$'}D" >/dev/null 2>&1 || true
+                    else
+                        chown -R 1023:1023 "${'$'}D" >/dev/null 2>&1 || chown -R media_rw:media_rw "${'$'}D" >/dev/null 2>&1 || true
+                    fi
+                    find "${'$'}D" -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 "${'$'}D" >/dev/null 2>&1 || true
+                    find "${'$'}D" -type f -exec chmod 0660 {} + 2>/dev/null || true
+                    restorecon -RF "${'$'}D" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 "${'$'}D" >/dev/null 2>&1 || true
+                    FIXED_COUNT=${'$'}((FIXED_COUNT + 1))
+                }
+                fix_android_data_pkg() {
+                    P="${'$'}1"; D="${'$'}ROOT_DIR/Android/data/${'$'}P"
+                    [ -d "${'$'}D" ] || return 0
+                    U=${'$'}(resolve_pkg_uid "${'$'}P")
+                    if [ -n "${'$'}U" ]; then
+                        chown -R "${'$'}U:ext_data_rw" "${'$'}D" >/dev/null 2>&1 || chown -R "${'$'}U:1078" "${'$'}D" >/dev/null 2>&1 || chown -R "${'$'}U:1023" "${'$'}D" >/dev/null 2>&1 || true
+                    else
+                        chown -R 1023:1023 "${'$'}D" >/dev/null 2>&1 || true
+                    fi
+                    find "${'$'}D" -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 "${'$'}D" >/dev/null 2>&1 || true
+                    find "${'$'}D" -type f -exec chmod 0660 {} + 2>/dev/null || true
+                    restorecon -RF "${'$'}D" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 "${'$'}D" >/dev/null 2>&1 || true
+                    FIXED_COUNT=${'$'}((FIXED_COUNT + 1))
+                }
+                fix_android_obb_pkg() {
+                    P="${'$'}1"; D="${'$'}ROOT_DIR/Android/obb/${'$'}P"
+                    [ -d "${'$'}D" ] || return 0
+                    U=${'$'}(resolve_pkg_uid "${'$'}P")
+                    if [ -n "${'$'}U" ]; then
+                        chown -R "${'$'}U:ext_obb_rw" "${'$'}D" >/dev/null 2>&1 || chown -R "${'$'}U:1079" "${'$'}D" >/dev/null 2>&1 || chown -R 1023:obb "${'$'}D" >/dev/null 2>&1 || chown -R 1023:1023 "${'$'}D" >/dev/null 2>&1 || true
+                    else
+                        chown -R 1023:ext_obb_rw "${'$'}D" >/dev/null 2>&1 || chown -R 1023:obb "${'$'}D" >/dev/null 2>&1 || chown -R 1023:1023 "${'$'}D" >/dev/null 2>&1 || true
+                    fi
+                    find "${'$'}D" -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 "${'$'}D" >/dev/null 2>&1 || true
+                    find "${'$'}D" -type f -exec chmod 0660 {} + 2>/dev/null || true
+                    restorecon -RF "${'$'}D" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 "${'$'}D" >/dev/null 2>&1 || true
+                    FIXED_COUNT=${'$'}((FIXED_COUNT + 1))
+                }
+            """.trimIndent())
+
+            if (scanAll) {
+                appendLine("""
+                    fix_android_parents
+                    for entry in "${'$'}ROOT_DIR"/*; do
+                        [ -e "${'$'}entry" ] || continue
+                        NAME=${'$'}(basename "${'$'}entry")
+                        if [ "${'$'}NAME" = "Android" ]; then continue; fi
+                        fix_media_tree "${'$'}entry"
+                    done
+                    if [ -d "${'$'}ROOT_DIR/Android/media" ]; then
+                        for d in "${'$'}ROOT_DIR/Android/media"/*; do
+                            [ -d "${'$'}d" ] || continue
+                            fix_android_media_pkg "${'$'}(basename "${'$'}d")"
+                        done
+                    fi
+                    if [ -d "${'$'}ROOT_DIR/Android/data" ]; then
+                        for d in "${'$'}ROOT_DIR/Android/data"/*; do
+                            [ -d "${'$'}d" ] || continue
+                            fix_android_data_pkg "${'$'}(basename "${'$'}d")"
+                        done
+                    fi
+                    if [ -d "${'$'}ROOT_DIR/Android/obb" ]; then
+                        for d in "${'$'}ROOT_DIR/Android/obb"/*; do
+                            [ -d "${'$'}d" ] || continue
+                            fix_android_obb_pkg "${'$'}(basename "${'$'}d")"
+                        done
+                    fi
+                """.trimIndent())
+            } else {
+                if (androidMediaPkgs.isNotEmpty() || androidDataPkgs.isNotEmpty() || androidObbPkgs.isNotEmpty()) {
+                    appendLine("fix_android_parents")
+                }
+                for (pkg in androidMediaPkgs) {
+                    appendLine("fix_android_media_pkg ${shellQuote(pkg)}")
+                }
+                for (pkg in androidDataPkgs) {
+                    appendLine("fix_android_data_pkg ${shellQuote(pkg)}")
+                }
+                for (pkg in androidObbPkgs) {
+                    appendLine("fix_android_obb_pkg ${shellQuote(pkg)}")
+                }
+                for (top in topEntries) {
+                    appendLine("fix_media_tree ${shellQuote("$cleanRoot/$top")}")
+                }
+            }
+
+            appendLine("sync")
+            appendLine("echo \"REPAIR_OK:${'$'}FIXED_COUNT\"")
+        }
+
+        val res = runRootCommand(script, timeoutSeconds = 240)
+        // Trigger app-process MediaScanner on repaired folders so Gallery, Files, WhatsApp & Swift Backup detect them immediately
+        val mediaScanPaths = if (scanAll) {
+            listOf(
+                "/storage/emulated/0/DCIM",
+                "/storage/emulated/0/Pictures",
+                "/storage/emulated/0/Movies",
+                "/storage/emulated/0/Download",
+                "/storage/emulated/0/Documents",
+                "/storage/emulated/0/Music",
+                "/storage/emulated/0/WhatsApp",
+                "/storage/emulated/0/SwiftBackup",
+                "/storage/emulated/0/Android/media/com.whatsapp",
+                "/storage/emulated/0/Android/media/com.whatsapp.w4b"
+            )
+        } else {
+            topEntries.map { toEmulatedStoragePath("$cleanRoot/$it") } +
+                androidMediaPkgs.map { toEmulatedStoragePath("$cleanRoot/Android/media/$it") }
+        }
+        if (mediaScanPaths.isNotEmpty()) {
+            scanRestoredPathsWithMediaStore(mediaScanPaths)
+        }
+        val okLine = res.stdout.lines().lastOrNull { it.startsWith("REPAIR_OK:") }
+        if (okLine != null) {
+            val count = okLine.removePrefix("REPAIR_OK:").trim().toIntOrNull() ?: 0
+            true to "Fixed FUSE permissions (2770/0660), UID ownership & SELinux on $count folder(s) — restart WhatsApp/Swift Backup if open."
+        } else {
+            val err = res.stdout.lines().lastOrNull { it.startsWith("ERR:") }?.removePrefix("ERR:")
+                ?: res.stderr.take(160).ifBlank { "Storage permission repair failed" }
             false to err
         }
     }

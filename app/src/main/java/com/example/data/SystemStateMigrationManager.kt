@@ -441,12 +441,25 @@ class SystemStateMigrationManager(
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
         val launcherPkg = context.packageManager.resolveActivity(intent, 0)?.activityInfo?.packageName
             ?: return false
-        val pkgQ = rootManager.shellQuote(launcherPkg)
         val outQ = rootManager.shellQuote(outTar.absolutePath)
         val res = rootManager.runRootCommand(
             """
-            if [ -d "/data/data/$launcherPkg/databases" ]; then
-                tar -cf $outQ -C "/data/data/$launcherPkg" databases shared_prefs 2>/dev/null && chmod 644 $outQ && echo "LAUNCHER_OK"
+            DATA_DIR=""
+            if [ -d "/data/user/0/$launcherPkg" ]; then
+                DATA_DIR="/data/user/0/$launcherPkg"
+            elif [ -d "/data/data/$launcherPkg" ]; then
+                DATA_DIR="/data/data/$launcherPkg"
+            fi
+            if [ -n "${'$'}DATA_DIR" ] && [ -d "${'$'}DATA_DIR/databases" ]; then
+                if command -v sqlite3 >/dev/null 2>&1; then
+                    find "${'$'}DATA_DIR/databases" -type f -name '*-wal' 2>/dev/null | while IFS= read -r w; do
+                        DB="${'$'}{w%-wal}"
+                        [ -f "${'$'}DB" ] && sqlite3 "${'$'}DB" 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null 2>&1 || true
+                    done
+                fi
+                TARGETS="databases"
+                if [ -d "${'$'}DATA_DIR/shared_prefs" ]; then TARGETS="databases shared_prefs"; fi
+                tar --numeric-owner -cf $outQ -C "${'$'}DATA_DIR" ${'$'}TARGETS 2>/dev/null && chmod 644 $outQ && echo "LAUNCHER_OK"
             fi
             """.trimIndent(),
             timeoutSeconds = 15
@@ -462,12 +475,25 @@ class SystemStateMigrationManager(
         val pkgQ = rootManager.shellQuote(launcherPkg)
         val res = rootManager.runRootCommand(
             """
-            UID_VAL=\$(stat -c '%u' "/data/data/$launcherPkg" 2>/dev/null || echo "")
-            if [ -n "${'$'}UID_VAL" ] && [ -f $inQ ]; then
+            DATA_DIR=""
+            if [ -d "/data/user/0/$launcherPkg" ]; then
+                DATA_DIR="/data/user/0/$launcherPkg"
+            elif [ -d "/data/data/$launcherPkg" ]; then
+                DATA_DIR="/data/data/$launcherPkg"
+            fi
+            UID_VAL=""
+            if [ -n "${'$'}DATA_DIR" ]; then
+                UID_VAL=${'$'}(stat -L -c '%u' "${'$'}DATA_DIR" 2>/dev/null || echo "")
+            fi
+            if [ -n "${'$'}UID_VAL" ] && [ "${'$'}UID_VAL" -gt 0 ] 2>/dev/null && [ -f $inQ ]; then
+                SE_CTX=${'$'}(ls -Zd "${'$'}DATA_DIR" 2>/dev/null | awk '{print $1}' | head -n 1)
                 am force-stop $pkgQ >/dev/null 2>&1 || true
-                tar -xpf $inQ -C "/data/data/$launcherPkg" 2>/dev/null
-                chown -R "${'$'}UID_VAL:${'$'}UID_VAL" "/data/data/$launcherPkg"
-                restorecon -RF "/data/data/$launcherPkg" >/dev/null 2>&1 || true
+                tar --no-same-owner -xpf $inQ -C "${'$'}DATA_DIR" 2>/dev/null || exit 1
+                chown -R "${'$'}UID_VAL:${'$'}UID_VAL" "${'$'}DATA_DIR/databases" "${'$'}DATA_DIR/shared_prefs" 2>/dev/null || chown -R "${'$'}UID_VAL:${'$'}UID_VAL" "${'$'}DATA_DIR"
+                case "${'$'}SE_CTX" in
+                    *:*:*) chcon -R "${'$'}SE_CTX" "${'$'}DATA_DIR/databases" "${'$'}DATA_DIR/shared_prefs" >/dev/null 2>&1 || restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true ;;
+                    *) restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true ;;
+                esac
                 echo "LAUNCHER_RESTORED"
             fi
             """.trimIndent(),

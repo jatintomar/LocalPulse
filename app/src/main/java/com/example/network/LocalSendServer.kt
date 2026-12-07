@@ -1746,7 +1746,9 @@ class LocalSendServer(
         while (remaining > 0L) {
             val toRead = minOf(buf.size.toLong(), remaining).toInt()
             val read = input.read(buf, 0, toRead)
-            if (read <= 0) break
+            if (read <= 0) {
+                throw IllegalStateException("Unexpected EOF inside fixed-length HTTP body ($remaining bytes missing)")
+            }
             onChunk(buf, read)
             remaining -= read
         }

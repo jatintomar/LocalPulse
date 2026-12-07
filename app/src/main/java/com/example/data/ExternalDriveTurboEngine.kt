@@ -1078,6 +1078,7 @@ class ExternalDriveTurboEngine(
         """.trimIndent()
 
         var copyExitCode = -1
+        var finalObservedSize = -1L
         val proc = rm.buildRootProcess(script).redirectErrorStream(true).start()
         activeRootProcess.set(proc)
         try {
@@ -1100,8 +1101,11 @@ class ExternalDriveTurboEngine(
                         line.startsWith("D|") -> {
                             val parts = line.split('|')
                             copyExitCode = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: -1
-                            val finalSz = parts.getOrNull(2)?.trim()?.toLongOrNull() ?: item.size
-                            onProgress(finalSz.coerceAtMost(item.size), false)
+                            val finalSz = parts.getOrNull(2)?.trim()?.toLongOrNull()
+                            if (finalSz != null) {
+                                finalObservedSize = finalSz
+                                onProgress(finalSz.coerceAtMost(item.size), false)
+                            }
                         }
                     }
                 }
@@ -1120,6 +1124,10 @@ class ExternalDriveTurboEngine(
         if (cancelRequested.get()) return FileCopyOutcome.CANCELLED
         if (pauseRequested.get()) return FileCopyOutcome.PAUSED
         if (copyExitCode != 0) return FileCopyOutcome.FAILED
+        if (item.size > 0L && finalObservedSize != item.size) {
+            rm.runRootCommand("rm -f $partQ", timeoutSeconds = 5)
+            return FileCopyOutcome.FAILED
+        }
 
         // Optional hardware-accelerated native SHA-256 verification
         if (verifySha256) {
@@ -1212,7 +1220,9 @@ class ExternalDriveTurboEngine(
                             if (pauseRequested.get()) return FileCopyOutcome.PAUSED
                             val chunk = minOf(ZERO_COPY_CHUNK_BYTES, total - copied)
                             val transferred = inCh.transferTo(copied, chunk, outCh)
-                            if (transferred <= 0L) break
+                            if (transferred <= 0L) {
+                                throw IOException("Short transferTo ($copied/$total bytes)")
+                            }
                             copied += transferred
                             onProgress(copied, false)
                         }
@@ -1255,6 +1265,9 @@ class ExternalDriveTurboEngine(
                         fos.flush()
                     }
                 }
+            }
+            if (item.size > 0L && partFile.length() != item.size) {
+                throw IOException("Incomplete copy (${partFile.length()}/${item.size} bytes)")
             }
             true
         }.getOrDefault(false)

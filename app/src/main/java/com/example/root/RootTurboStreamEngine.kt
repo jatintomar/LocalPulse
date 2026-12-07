@@ -399,6 +399,7 @@ class RootTurboStreamEngine(
         val lastUiEmitMs: AtomicLong = AtomicLong(0L),
         val completedApps: AtomicInteger = AtomicInteger(0),
         val touchedMediaRoot: AtomicBoolean = AtomicBoolean(false),
+        val touchedRootRelPaths: MutableSet<String> = java.util.Collections.newSetFromMap(ConcurrentHashMap()),
         val compressionSavedBytes: AtomicLong = AtomicLong(0L),
         val apkInstallMutex: Mutex = Mutex(),
         val completedSectionCount: AtomicInteger = AtomicInteger(0),
@@ -1356,7 +1357,8 @@ class RootTurboStreamEngine(
             val outBuf = ByteArray(CHUNK_BUF_BYTES)
             val inflater = Inflater(true)
             val pendingMtimeFixes = ArrayList<Pair<String, Long>>(DIRECT_BATCH_MAX_FILES)
-            val touchedRelPaths = HashSet<String>(1024)
+            val touchedNormalPaths = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+            val touchedRootPaths = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
             var sock: Socket? = null
             var lastSpeedUpdateMs = startedMs
             var lastSpeedBytes = 0L
@@ -1434,13 +1436,33 @@ class RootTurboStreamEngine(
                     return@launch
                 }
 
-                // Compute local file map for Delta Sync skip-existing
+                // Compute local file map for Delta Sync skip-existing (normal Java walk for normal folders, root only if protected)
                 val localMap = if (skipExistingFiles) {
                     val topTargets = remoteEntries.map { it.relativePath.substringBefore('/') }
                         .filter { it.isNotBlank() && it != "." }
                         .distinct()
                     if (topTargets.isEmpty()) {
                         emptyMap()
+                    } else if (distinctPaths.none { needsRootSpecialPermission(it) } &&
+                        topTargets.none { needsRootSpecialPermission(it) } &&
+                        emulatedDestRoot.canRead()
+                    ) {
+                        val scanned = HashMap<String, Pair<Long, Long>>(remoteEntries.size)
+                        val baseNorm = emulatedDestRoot.absolutePath.trimEnd('/')
+                        for (top in topTargets) {
+                            val topEntry = File(emulatedDestRoot, top)
+                            if (!topEntry.exists()) continue
+                            for (f in topEntry.walkTopDown().onEnter { d ->
+                                d.name != ".trashed" && d.name != ".thumbnails" && d.canRead()
+                            }) {
+                                if (!f.isFile || f.name.endsWith(".lp_part")) continue
+                                val rel = f.absolutePath.removePrefix("$baseNorm/").trimStart('/')
+                                if (rel.isNotEmpty()) {
+                                    scanned[rel] = f.length() to (f.lastModified() / 1000L)
+                                }
+                            }
+                        }
+                        scanned
                     } else {
                         val quoted = topTargets.joinToString(" ") { rootManager.shellQuote(it) }
                         val localCmd = """
@@ -1492,6 +1514,12 @@ class RootTurboStreamEngine(
                 out.flush()
 
                 if (needed.isEmpty()) {
+                    val rootVerifyPaths = distinctPaths.filter { needsRootSpecialPermission(it) }.toSet()
+                    val normalVerifyPaths = distinctPaths.filterNot { needsRootSpecialPermission(it) }.toSet()
+                    if (rootVerifyPaths.isNotEmpty()) {
+                        reportPullProgress(0L, RootClonePhase.RESTORING_PERMISSIONS, "Verifying protected folder permissions & ownership...", true)
+                    }
+                    finalizePulledPathsOwnership(destRoot, restoreToLiveStorage, normalVerifyPaths, rootVerifyPaths)
                     _state.value = _state.value.copy(
                         isRunning = false,
                         boostActive = false,
@@ -1504,9 +1532,7 @@ class RootTurboStreamEngine(
                 }
 
                 appendLog("Pulling ${needed.size} file(s) (${NetworkUtils.formatBytes(plannedBytes)}) -> ${if (restoreToLiveStorage) "Internal Storage" else "LocalPulse/"}")
-                needed.forEach { touchedRelPaths.add(it.relativePath) }
 
-                val tarDestRoot = rootManager.shellQuote(destRoot)
                 while (coroutineContext.isActive && !senderCancelFlag.get()) {
                     val frameType = try {
                         inp.readByte()
@@ -1519,14 +1545,16 @@ class RootTurboStreamEngine(
                         PULL_FRAME_TAR -> {
                             val batchCount = inp.readInt().coerceAtLeast(0)
                             val label = "Restoring small-file batch ($batchCount items)..."
-                            val cmd = "mkdir -p $tarDestRoot && tar -xf - -C $tarDestRoot 2>/dev/null || true"
-                            pipeChunkedSectionIntoRootCommand(
+                            extractChunkedTarNormalFirst(
                                 inp = inp,
-                                rootCommand = cmd,
+                                destRoot = destRoot,
+                                emulatedDestRoot = emulatedDestRoot,
                                 isV2Chunked = true,
                                 inflater = inflater,
                                 compressionSavedBytes = compSaved,
                                 sessionCancelled = senderCancelFlag,
+                                touchedNormalPaths = touchedNormalPaths,
+                                touchedRootPaths = touchedRootPaths,
                                 onBytes = { d -> reportPullProgress(d, RootClonePhase.STREAMING_STORAGE, label, false) }
                             )
                             completedFiles.addAndGet(batchCount)
@@ -1545,14 +1573,19 @@ class RootTurboStreamEngine(
                             }
 
                             val fileLabel = "Restoring ${relPath.substringAfterLast('/')}..."
+                            val forceRootForPath = needsRootSpecialPermission(relPath)
                             val destFile = File(emulatedDestRoot, relPath)
                             val partSuffix = ".pull.${android.os.Process.myPid()}.lp_part"
                             val partFile = File(destFile.parentFile, "${destFile.name}$partSuffix")
-                            val directOut = runCatching {
-                                destFile.parentFile?.mkdirs()
-                                val rawFos = java.io.FileOutputStream(partFile)
-                                if (originalSize <= CHUNK_BUF_BYTES.toLong()) rawFos else BufferedOutputStream(rawFos, 256 * 1024)
-                            }.getOrNull()
+                            val directOut = if (!forceRootForPath) {
+                                runCatching {
+                                    destFile.parentFile?.mkdirs()
+                                    val rawFos = java.io.FileOutputStream(partFile)
+                                    if (originalSize <= CHUNK_BUF_BYTES.toLong()) rawFos else BufferedOutputStream(rawFos, 256 * 1024)
+                                }.getOrNull()
+                            } else {
+                                null
+                            }
 
                             if (directOut != null) {
                                 var writeOk = false
@@ -1581,19 +1614,23 @@ class RootTurboStreamEngine(
                                         val qPart = rootManager.shellQuote("$destRoot/${relPath}$partSuffix")
                                         val qDest = rootManager.shellQuote("$destRoot/$relPath")
                                         rootManager.runRootCommand("mv -f $qPart $qDest >/dev/null 2>&1 || true", timeoutSeconds = 10)
+                                        touchedRootPaths.add(relPath)
+                                    } else {
+                                        touchedNormalPaths.add(relPath)
                                     }
                                     if (mtimeSec > 0L) {
                                         val applied = runCatching { destFile.setLastModified(mtimeSec * 1000L) }.getOrDefault(false)
-                                        if (!applied) pendingMtimeFixes.add(relPath to mtimeSec)
+                                        if (!applied && !renamed) pendingMtimeFixes.add(relPath to mtimeSec)
                                     }
                                 }
                             } else {
+                                touchedRootPaths.add(relPath)
                                 val rootDest = "$destRoot/$relPath"
                                 val rootPart = "$rootDest$partSuffix"
                                 val qParent = rootManager.shellQuote(rootDest.substringBeforeLast('/'))
                                 val qPart = rootManager.shellQuote(rootPart)
                                 val qDest = rootManager.shellQuote(rootDest)
-                                val proc = rootManager.buildRootProcess("mkdir -p $qParent && cat > $qPart").start()
+                                val proc = rootManager.buildRootProcess("umask 0007; mkdir -p $qParent && cat > $qPart").start()
                                 trackProcess(proc)
                                 var rootOk = false
                                 try {
@@ -1643,9 +1680,10 @@ class RootTurboStreamEngine(
                     }
                 }
 
-                // Finalize ownership, UID for Android/data & SELinux contexts
-                reportPullProgress(0L, RootClonePhase.RESTORING_PERMISSIONS, "Fixing permissions, UID & SELinux contexts...", true)
-                finalizePulledPathsOwnership(destRoot, restoreToLiveStorage, touchedRelPaths)
+                if (touchedRootPaths.isNotEmpty()) {
+                    reportPullProgress(0L, RootClonePhase.RESTORING_PERMISSIONS, "Fixing permissions, UID & SELinux contexts for protected folders...", true)
+                }
+                finalizePulledPathsOwnership(destRoot, restoreToLiveStorage, touchedNormalPaths, touchedRootPaths)
 
                 val doneBytes = bytesReceived.get()
                 val targetDesc = if (restoreToLiveStorage) "Internal Storage" else "LocalPulse/"
@@ -1705,13 +1743,16 @@ class RootTurboStreamEngine(
     private suspend fun finalizePulledPathsOwnership(
         destRoot: String,
         restoreToLiveStorage: Boolean,
-        touchedRelPaths: Set<String>
+        touchedNormalPaths: Set<String>,
+        touchedRootPaths: Set<String>
     ) {
         if (!restoreToLiveStorage) {
-            rootManager.runRootCommand(
-                "mkdir -p $RECEIVER_CLONE_ROOT && chown -R media_rw:media_rw $RECEIVER_CLONE_ROOT >/dev/null 2>&1 || true; restorecon -RF $RECEIVER_CLONE_ROOT >/dev/null 2>&1 || true; sync",
-                timeoutSeconds = 60
-            )
+            if (touchedRootPaths.isNotEmpty()) {
+                rootManager.repairInternalStoragePermissions(
+                    relativePaths = touchedRootPaths,
+                    baseRoot = RECEIVER_CLONE_ROOT
+                )
+            }
             runCatching {
                 MediaScannerConnection.scanFile(
                     context,
@@ -1723,58 +1764,32 @@ class RootTurboStreamEngine(
             return
         }
 
-        val androidDataPkgs = HashSet<String>()
-        val androidObbPkgs = HashSet<String>()
-        val topFolders = HashSet<String>()
-        for (rel in touchedRelPaths) {
-            val clean = rel.trimStart('/')
-            if (clean.startsWith("Android/data/")) {
-                val pkg = clean.removePrefix("Android/data/").substringBefore('/')
-                if (pkg.isNotBlank()) androidDataPkgs.add(sanitizePackageName(pkg))
-            } else if (clean.startsWith("Android/obb/")) {
-                val pkg = clean.removePrefix("Android/obb/").substringBefore('/')
-                if (pkg.isNotBlank()) androidObbPkgs.add(sanitizePackageName(pkg))
-            } else {
-                val top = clean.substringBefore('/')
-                if (top.isNotBlank() && top != ".") topFolders.add(top)
-            }
+        if (touchedRootPaths.isNotEmpty()) {
+            rootManager.repairInternalStoragePermissions(
+                relativePaths = touchedRootPaths,
+                baseRoot = destRoot
+            )
         }
 
-        val script = buildString {
-            for (pkg in androidDataPkgs) {
-                val qPkg = rootManager.shellQuote(pkg)
-                val qDir = rootManager.shellQuote("$destRoot/Android/data/$pkg")
-                appendLine("""
-                    if [ -d $qDir ]; then
-                        UID_VAL=${'$'}(stat -c '%u' "/data/data/$pkg" 2>/dev/null || dumpsys package $qPkg 2>/dev/null | grep -m1 'userId=' | sed 's/.*userId=\([0-9]*\).*/\1/')
-                        if [ -n "${'$'}UID_VAL" ]; then
-                            chown -R "${'$'}UID_VAL:ext_data_rw" $qDir >/dev/null 2>&1 || chown -R "${'$'}UID_VAL:media_rw" $qDir >/dev/null 2>&1 || true
-                        else
-                            chown -R media_rw:media_rw $qDir >/dev/null 2>&1 || true
-                        fi
-                        restorecon -RF $qDir >/dev/null 2>&1 || true
-                    fi
-                """.trimIndent())
-            }
-            for (pkg in androidObbPkgs) {
-                val qDir = rootManager.shellQuote("$destRoot/Android/obb/$pkg")
-                appendLine("""
-                    if [ -d $qDir ]; then
-                        chown -R media_rw:obb $qDir >/dev/null 2>&1 || chown -R media_rw:media_rw $qDir >/dev/null 2>&1 || true
-                        restorecon -RF $qDir >/dev/null 2>&1 || true
-                    fi
-                """.trimIndent())
-            }
-            for (top in topFolders) {
-                val qDir = rootManager.shellQuote("$destRoot/$top")
-                appendLine("if [ -e $qDir ]; then chown -R media_rw:media_rw $qDir >/dev/null 2>&1 || true; restorecon -RF $qDir >/dev/null 2>&1 || true; fi")
-            }
-            appendLine("sync")
+        val allTouched = LinkedHashSet<String>(touchedNormalPaths.size + touchedRootPaths.size).apply {
+            addAll(touchedNormalPaths)
+            addAll(touchedRootPaths)
         }
-        if (script.isNotBlank()) {
-            rootManager.runRootCommand(script, timeoutSeconds = 90)
-        }
-        val scanTargets = topFolders.map { rootManager.toEmulatedStoragePath("$destRoot/$it") }.toTypedArray()
+        val scanTargets = allTouched
+            .map { rel ->
+                val clean = rel.trimStart('/')
+                when {
+                    clean.startsWith("Android/media/") -> {
+                        val pkg = clean.removePrefix("Android/media/").substringBefore('/')
+                        if (pkg.isNotBlank()) "Android/media/$pkg" else clean.substringBefore('/')
+                    }
+                    else -> clean.substringBefore('/')
+                }
+            }
+            .filter { it.isNotBlank() && it != "." && it != "Android" }
+            .distinct()
+            .map { rootManager.toEmulatedStoragePath("$destRoot/$it") }
+            .toTypedArray()
         if (scanTargets.isNotEmpty()) {
             runCatching { MediaScannerConnection.scanFile(context, scanTargets, null, null) }
         }
@@ -3487,11 +3502,22 @@ class RootTurboStreamEngine(
                         reportReceiveProgress(ctx, 0L, RootClonePhase.RESTORING_PERMISSIONS, "Restoring UID ownership & SELinux for $safePkg...", true)
                         val fixScript = """
                             am force-stop ${rootManager.shellQuote(safePkg)} >/dev/null 2>&1 || true
-                            UID_VAL=${'$'}(stat -c '%u' "/data/data/$safePkg" 2>/dev/null || dumpsys package ${rootManager.shellQuote(safePkg)} 2>/dev/null | grep -m1 'userId=' | sed 's/.*userId=\([0-9]*\).*/\1/')
-                            if [ -n "${'$'}UID_VAL" ] && [ -d "/data/data/$safePkg" ]; then
-                                chown -R "${'$'}UID_VAL:${'$'}UID_VAL" "/data/data/$safePkg" >/dev/null 2>&1 || true
-                                restorecon -RF "/data/data/$safePkg" >/dev/null 2>&1 || true
+                            DATA_DIR="/data/user/0/$safePkg"
+                            if [ ! -d "${'$'}DATA_DIR" ] && [ -d "/data/data/$safePkg" ]; then DATA_DIR="/data/data/$safePkg"; fi
+                            UID_VAL=${'$'}(stat -L -c '%u' "/data/user/0/$safePkg" 2>/dev/null || stat -L -c '%u' "/data/data/$safePkg" 2>/dev/null || echo '')
+                            if [ -z "${'$'}UID_VAL" ] || [ "${'$'}UID_VAL" = "0" ]; then
+                                UID_VAL=${'$'}(dumpsys package ${rootManager.shellQuote(safePkg)} 2>/dev/null | grep -m1 -E 'userId=|appId=' | sed -E 's/.*(userId|appId)=([0-9]+).*/\2/' || echo '')
                             fi
+                            if [ -n "${'$'}UID_VAL" ] && [ "${'$'}UID_VAL" -gt 0 ] 2>/dev/null && [ -d "${'$'}DATA_DIR" ]; then
+                                CE_CTX=${'$'}(ls -Zd "${'$'}DATA_DIR" 2>/dev/null | awk '{print ${'$'}1}')
+                                chown -R "${'$'}UID_VAL:${'$'}UID_VAL" "${'$'}DATA_DIR" >/dev/null 2>&1 || true
+                                if [ -n "${'$'}CE_CTX" ] && echo "${'$'}CE_CTX" | grep -qE 'app_data_file|privapp_data_file'; then
+                                    chcon -R "${'$'}CE_CTX" "${'$'}DATA_DIR" >/dev/null 2>&1 || restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true
+                                else
+                                    restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true
+                                fi
+                            fi
+                            dumpsys deviceidle whitelist +${rootManager.shellQuote(safePkg)} >/dev/null 2>&1 || true
                         """.trimIndent()
                         rootManager.runRootCommand(fixScript, timeoutSeconds = 30)
                         val done = ctx.completedApps.incrementAndGet()
@@ -3515,12 +3541,14 @@ class RootTurboStreamEngine(
                     }
                     CMD_FINALIZE_MEDIA -> {
                         if (ctx.touchedMediaRoot.get()) {
-                            reportReceiveProgress(ctx, 0L, RootClonePhase.RESTORING_PERMISSIONS, "Restoring LocalPulse ownership, SELinux & syncing...", true)
-                            appendLog("Finalizing $RECEIVER_CLONE_ROOT ownership & MediaStore...")
-                            rootManager.runRootCommand(
-                                "mkdir -p $RECEIVER_CLONE_ROOT && chown -R media_rw:media_rw $RECEIVER_CLONE_ROOT >/dev/null 2>&1 || true; restorecon -RF $RECEIVER_CLONE_ROOT >/dev/null 2>&1 || true; sync",
-                                timeoutSeconds = 60
-                            )
+                            if (ctx.touchedRootRelPaths.isNotEmpty()) {
+                                reportReceiveProgress(ctx, 0L, RootClonePhase.RESTORING_PERMISSIONS, "Restoring protected LocalPulse ownership, SELinux & syncing...", true)
+                                appendLog("Finalizing protected entries in $RECEIVER_CLONE_ROOT...")
+                                rootManager.repairInternalStoragePermissions(
+                                    relativePaths = ctx.touchedRootRelPaths.toList(),
+                                    baseRoot = RECEIVER_CLONE_ROOT
+                                )
+                            }
                             runCatching {
                                 MediaScannerConnection.scanFile(
                                     context,
@@ -3659,11 +3687,13 @@ class RootTurboStreamEngine(
         }
 
         if (ctx.touchedMediaRoot.get()) {
-            reportReceiveProgress(ctx, 0L, RootClonePhase.RESTORING_PERMISSIONS, "Restoring LocalPulse ownership & SELinux contexts...", true)
-            rootManager.runRootCommand(
-                "mkdir -p $RECEIVER_CLONE_ROOT && chown -R media_rw:media_rw $RECEIVER_CLONE_ROOT >/dev/null 2>&1 || true; restorecon -RF $RECEIVER_CLONE_ROOT >/dev/null 2>&1 || true; sync",
-                timeoutSeconds = 60
-            )
+            if (ctx.touchedRootRelPaths.isNotEmpty()) {
+                reportReceiveProgress(ctx, 0L, RootClonePhase.RESTORING_PERMISSIONS, "Restoring protected LocalPulse ownership & SELinux contexts...", true)
+                rootManager.repairInternalStoragePermissions(
+                    relativePaths = ctx.touchedRootRelPaths.toList(),
+                    baseRoot = RECEIVER_CLONE_ROOT
+                )
+            }
             runCatching {
                 MediaScannerConnection.scanFile(
                     context,
@@ -3716,19 +3746,26 @@ class RootTurboStreamEngine(
             SECTION_INTERNAL_STORAGE -> {
                 ctx.touchedMediaRoot.set(true)
                 reportReceiveProgress(ctx, 0L, RootClonePhase.STREAMING_STORAGE, "Dumping Internal Storage → LocalPulse/...", true)
-                pipeChunkedSectionIntoRootCommand(
+                val emulatedCloneRoot = File(rootManager.toEmulatedStoragePath(RECEIVER_CLONE_ROOT))
+                runCatching { emulatedCloneRoot.mkdirs() }
+                extractChunkedTarNormalFirst(
                     inp = inp,
-                    rootCommand = "mkdir -p $RECEIVER_CLONE_ROOT && tar -xf - -C $RECEIVER_CLONE_ROOT 2>/dev/null || true",
+                    destRoot = RECEIVER_CLONE_ROOT,
+                    emulatedDestRoot = emulatedCloneRoot,
                     isV2Chunked = isV2Chunked,
                     inflater = inflater,
                     compressionSavedBytes = ctx.compressionSavedBytes,
                     sessionCancelled = ctx.cancelled,
+                    touchedNormalPaths = null,
+                    touchedRootPaths = ctx.touchedRootRelPaths,
                     onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.STREAMING_STORAGE, "Dumping Internal Storage → LocalPulse/...", false) }
                 )
             }
 
             SECTION_ANDROID_DATA -> {
                 ctx.touchedMediaRoot.set(true)
+                ctx.touchedRootRelPaths.add("Android/data")
+                ctx.touchedRootRelPaths.add("Android/obb")
                 reportReceiveProgress(ctx, 0L, RootClonePhase.STREAMING_ANDROID_DATA, "Dumping Android/data & OBB → LocalPulse/...", true)
                 pipeChunkedSectionIntoRootCommand(
                     inp = inp,
@@ -3744,13 +3781,18 @@ class RootTurboStreamEngine(
             SECTION_SELECTED_ENTRIES -> {
                 ctx.touchedMediaRoot.set(true)
                 reportReceiveProgress(ctx, 0L, RootClonePhase.STREAMING_SELECTED, "Dumping selected files & folders → LocalPulse/...", true)
-                pipeChunkedSectionIntoRootCommand(
+                val emulatedCloneRoot = File(rootManager.toEmulatedStoragePath(RECEIVER_CLONE_ROOT))
+                runCatching { emulatedCloneRoot.mkdirs() }
+                extractChunkedTarNormalFirst(
                     inp = inp,
-                    rootCommand = "mkdir -p $RECEIVER_CLONE_ROOT && tar -xf - -C $RECEIVER_CLONE_ROOT 2>/dev/null || true",
+                    destRoot = RECEIVER_CLONE_ROOT,
+                    emulatedDestRoot = emulatedCloneRoot,
                     isV2Chunked = isV2Chunked,
                     inflater = inflater,
                     compressionSavedBytes = ctx.compressionSavedBytes,
                     sessionCancelled = ctx.cancelled,
+                    touchedNormalPaths = null,
+                    touchedRootPaths = ctx.touchedRootRelPaths,
                     onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.STREAMING_SELECTED, "Dumping selected files & folders → LocalPulse/...", false) }
                 )
             }
@@ -3758,13 +3800,18 @@ class RootTurboStreamEngine(
             SECTION_WHATSAPP_MEDIA -> {
                 ctx.touchedMediaRoot.set(true)
                 reportReceiveProgress(ctx, 0L, RootClonePhase.CLONING_WHATSAPP, "Dumping WhatsApp Media & Backups → LocalPulse/...", true)
-                pipeChunkedSectionIntoRootCommand(
+                val emulatedCloneRoot = File(rootManager.toEmulatedStoragePath(RECEIVER_CLONE_ROOT))
+                runCatching { emulatedCloneRoot.mkdirs() }
+                extractChunkedTarNormalFirst(
                     inp = inp,
-                    rootCommand = "mkdir -p $RECEIVER_CLONE_ROOT/Android/media/com.whatsapp && tar -xf - -C $RECEIVER_CLONE_ROOT 2>/dev/null || true",
+                    destRoot = RECEIVER_CLONE_ROOT,
+                    emulatedDestRoot = emulatedCloneRoot,
                     isV2Chunked = isV2Chunked,
                     inflater = inflater,
                     compressionSavedBytes = ctx.compressionSavedBytes,
                     sessionCancelled = ctx.cancelled,
+                    touchedNormalPaths = null,
+                    touchedRootPaths = ctx.touchedRootRelPaths,
                     onBytes = { reportReceiveProgress(ctx, it, RootClonePhase.CLONING_WHATSAPP, "Dumping WhatsApp Media & Backups → LocalPulse/...", false) }
                 )
             }
@@ -3791,35 +3838,61 @@ class RootTurboStreamEngine(
                         ctx.apkInstallMutex.withLock {
                             reportReceiveProgress(ctx, 0L, phase, "Installing $safePkg (base + split APKs)...", true)
                             val installScript = """
-                                APKS=${'$'}(ls "$tmpDir"/*.apk 2>/dev/null)
-                                if [ -n "${'$'}APKS" ]; then
+                                TOTAL=0; CNT=0
+                                for f in "$tmpDir"/*.apk; do
+                                    [ -f "${'$'}f" ] || continue
+                                    SZ=${'$'}(stat -c '%s' "${'$'}f" 2>/dev/null || wc -c < "${'$'}f" | tr -d ' \t\r\n')
+                                    if [ -n "${'$'}SZ" ] && [ "${'$'}SZ" -gt 0 ] 2>/dev/null; then
+                                        TOTAL=${'$'}((TOTAL + SZ)); CNT=${'$'}((CNT + 1))
+                                    fi
+                                done
+                                INST_OK=0; LAST_ERR=""
+                                if [ "${'$'}CNT" -gt 0 ]; then
                                     mkdir -p "$RECEIVER_CLONE_ROOT/Apps/$safePkg" >/dev/null 2>&1 || true
                                     cp -f "$tmpDir"/*.apk "$RECEIVER_CLONE_ROOT/Apps/$safePkg/" >/dev/null 2>&1 || true
-                                    TOTAL=0
-                                    for f in ${'$'}APKS; do
-                                        SZ=${'$'}(wc -c < "${'$'}f")
-                                        TOTAL=${'$'}((TOTAL + SZ))
+                                    for FLAGS in "-r -g -i com.android.vending --bypass-low-target-sdk-block" "-r -g -i com.android.vending" "-r -g --bypass-low-target-sdk-block" "-r -g" "-r" "-r -g --user 0" "-r --user 0" "-r -d -g" "-r -d"; do
+                                        SID=${'$'}(pm install-create ${'$'}FLAGS -S "${'$'}TOTAL" 2>&1 | sed -n 's/.*\[\([0-9]*\)\].*/\1/p' | head -n 1)
+                                        [ -n "${'$'}SID" ] || continue
+                                        IDX=0; WOK=1
+                                        if [ -f "$tmpDir/base.apk" ]; then
+                                            SZ=${'$'}(stat -c '%s' "$tmpDir/base.apk" 2>/dev/null || wc -c < "$tmpDir/base.apk" | tr -d ' \t\r\n')
+                                            WOUT=${'$'}(pm install-write -S "${'$'}SZ" "${'$'}SID" "base.apk" - < "$tmpDir/base.apk" 2>&1)
+                                            if [ ${'$'}? -ne 0 ]; then LAST_ERR="${'$'}WOUT"; WOK=0; fi
+                                            IDX=1
+                                        fi
+                                        if [ "${'$'}WOK" -eq 1 ]; then
+                                            for f in "$tmpDir"/*.apk; do
+                                                [ -f "${'$'}f" ] || continue
+                                                BN=${'$'}(basename "${'$'}f")
+                                                [ "${'$'}BN" = "base.apk" ] && continue
+                                                SZ=${'$'}(stat -c '%s' "${'$'}f" 2>/dev/null || wc -c < "${'$'}f" | tr -d ' \t\r\n')
+                                                WOUT=${'$'}(pm install-write -S "${'$'}SZ" "${'$'}SID" "split_${'$'}IDX.apk" - < "${'$'}f" 2>&1)
+                                                if [ ${'$'}? -ne 0 ]; then LAST_ERR="${'$'}WOUT"; WOK=0; break; fi
+                                                IDX=${'$'}((IDX + 1))
+                                            done
+                                        fi
+                                        if [ "${'$'}WOK" -eq 1 ]; then
+                                            COUT=${'$'}(pm install-commit "${'$'}SID" 2>&1)
+                                            if printf '%s' "${'$'}COUT" | grep -q 'Success'; then INST_OK=1; break; else LAST_ERR="${'$'}COUT"; fi
+                                        fi
+                                        pm install-abandon "${'$'}SID" >/dev/null 2>&1 || true
                                     done
-                                    SID=${'$'}(pm install-create -r -g -i com.android.vending -S "${'$'}TOTAL" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)\].*/\1/p')
-                                    if [ -z "${'$'}SID" ]; then
-                                        SID=${'$'}(pm install-create -r -g -S "${'$'}TOTAL" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)\].*/\1/p')
-                                    fi
-                                    if [ -n "${'$'}SID" ]; then
-                                        IDX=0
-                                        for f in ${'$'}APKS; do
-                                            SZ=${'$'}(wc -c < "${'$'}f")
-                                            pm install-write -S "${'$'}SZ" "${'$'}SID" "apk_${'$'}IDX.apk" "${'$'}f" >/dev/null 2>&1
-                                            IDX=${'$'}((IDX + 1))
-                                        done
-                                        pm install-commit "${'$'}SID" >/dev/null 2>&1
-                                    else
-                                        for f in ${'$'}APKS; do pm install -r -g -i com.android.vending "${'$'}f" >/dev/null 2>&1 || pm install -r -g "${'$'}f" >/dev/null 2>&1; done
-                                    fi
                                 fi
                                 rm -rf "$tmpDir"
+                                if [ "${'$'}INST_OK" -eq 1 ] && [ -n "${'$'}(pm path "$safePkg" 2>/dev/null)" ]; then
+                                    dumpsys deviceidle whitelist +"$safePkg" >/dev/null 2>&1 || true
+                                    echo "INSTALL_VERIFIED"
+                                else
+                                    echo "INSTALL_ERR:${'$'}(printf '%s' "${'$'}LAST_ERR" | tr '\n\r' '  ' | head -c 160)"
+                                fi
                             """.trimIndent()
-                            rootManager.runRootCommand(installScript, timeoutSeconds = 90)
-                            appendLog("Installed $safePkg (APKs backed up in LocalPulse/Apps/$safePkg)")
+                            val instRes = rootManager.runRootCommand(installScript, timeoutSeconds = 120)
+                            if (instRes.stdout.contains("INSTALL_VERIFIED")) {
+                                appendLog("✓ Installed $safePkg (APKs backed up in LocalPulse/Apps/$safePkg)")
+                            } else {
+                                val err = instRes.stdout.lines().firstOrNull { it.startsWith("INSTALL_ERR:") }?.removePrefix("INSTALL_ERR:")?.trim().orEmpty()
+                                appendLog("⚠ Could not install $safePkg (${err.ifBlank { "pm install failed" }}) — APKs saved in LocalPulse/Apps/$safePkg")
+                            }
                         }
                         ctx.touchedMediaRoot.set(true)
                     }
@@ -3839,7 +3912,7 @@ class RootTurboStreamEngine(
                 reportReceiveProgress(ctx, 0L, phase, "Restoring /data/data/$safePkg (Delta Sync)...", true)
                 pipeChunkedSectionIntoRootCommand(
                     inp = inp,
-                    rootCommand = "if [ -d '/data/data/$safePkg' ]; then tar -xpf - -C '/data/data/$safePkg' 2>/dev/null || true; else cat >/dev/null; fi",
+                    rootCommand = "DATA_DIR='/data/user/0/$safePkg'; [ -d \"\$DATA_DIR\" ] || DATA_DIR='/data/data/$safePkg'; if [ -d \"\$DATA_DIR\" ]; then tar --no-same-owner --exclude='./lib' --exclude='lib' -xpf - -C \"\$DATA_DIR\" 2>/dev/null || tar --exclude='./lib' --exclude='lib' -xpf - -C \"\$DATA_DIR\"; else cat >/dev/null; fi",
                     isV2Chunked = isV2Chunked,
                     inflater = inflater,
                     compressionSavedBytes = ctx.compressionSavedBytes,
@@ -3851,21 +3924,25 @@ class RootTurboStreamEngine(
             SECTION_APP_DATA -> {
                 val safePkg = sanitizePackageName(sectionName)
                 val phase = if (safePkg == "com.whatsapp") RootClonePhase.CLONING_WHATSAPP else RootClonePhase.CLONING_APPS
+                ctx.pendingApkSignals[safePkg]?.await()
                 reportReceiveProgress(ctx, 0L, phase, "Restoring app data (/data/data/$safePkg)...", true)
 
                 val uidProbe = rootManager.runRootCommand(
                     """
                         am force-stop $safePkg >/dev/null 2>&1 || true
-                        UID_VAL=${'$'}(stat -c '%u' "/data/data/$safePkg" 2>/dev/null || dumpsys package "$safePkg" 2>/dev/null | grep -m1 'userId=' | sed 's/.*userId=\([0-9]*\).*/\1/')
+                        UID_VAL=${'$'}(stat -L -c '%u' "/data/user/0/$safePkg" 2>/dev/null || stat -L -c '%u' "/data/data/$safePkg" 2>/dev/null || echo '')
+                        if [ -z "${'$'}UID_VAL" ] || [ "${'$'}UID_VAL" = "0" ]; then
+                            UID_VAL=${'$'}(dumpsys package "$safePkg" 2>/dev/null | grep -m1 -E 'userId=|appId=' | sed -E 's/.*(userId|appId)=([0-9]+).*/\2/' || echo '')
+                        fi
                         echo "${'$'}UID_VAL"
                     """.trimIndent(),
                     timeoutSeconds = 10
                 )
-                val targetUid = uidProbe.stdout.lines().lastOrNull()?.trim()?.takeIf { it.all(Char::isDigit) && it.isNotEmpty() }
+                val targetUid = uidProbe.stdout.lines().lastOrNull()?.trim()?.takeIf { it.all(Char::isDigit) && it.isNotEmpty() && it != "0" }
 
                 val restoredBytes = pipeChunkedSectionIntoRootCommand(
                     inp = inp,
-                    rootCommand = "if [ -d '/data/data/$safePkg' ]; then tar -xpf - -C '/data/data/$safePkg' 2>/dev/null || true; else cat >/dev/null; fi",
+                    rootCommand = "DATA_DIR='/data/user/0/$safePkg'; [ -d \"\$DATA_DIR\" ] || DATA_DIR='/data/data/$safePkg'; if [ -d \"\$DATA_DIR\" ]; then find \"\$DATA_DIR\" -mindepth 1 -maxdepth 1 ! -name 'lib' -exec rm -rf {} + 2>/dev/null || true; tar --no-same-owner --exclude='./lib' --exclude='lib' -xpf - -C \"\$DATA_DIR\" 2>/dev/null || tar --exclude='./lib' --exclude='lib' -xpf - -C \"\$DATA_DIR\"; else cat >/dev/null; fi",
                     isV2Chunked = isV2Chunked,
                     inflater = inflater,
                     compressionSavedBytes = ctx.compressionSavedBytes,
@@ -3874,12 +3951,21 @@ class RootTurboStreamEngine(
 
                 if (restoredBytes > 0L && targetUid != null) {
                     val fixOwnershipScript = """
-                        if [ -d "/data/data/$safePkg" ]; then
-                            chown -R "$targetUid:$targetUid" "/data/data/$safePkg" >/dev/null 2>&1 || true
-                            restorecon -RF "/data/data/$safePkg" >/dev/null 2>&1 || true
+                        DATA_DIR="/data/user/0/$safePkg"
+                        [ -d "${'$'}DATA_DIR" ] || DATA_DIR="/data/data/$safePkg"
+                        if [ -d "${'$'}DATA_DIR" ]; then
+                            CE_CTX=${'$'}(ls -Zd "${'$'}DATA_DIR" 2>/dev/null | awk '{print ${'$'}1}')
+                            chown -R "$targetUid:$targetUid" "${'$'}DATA_DIR" >/dev/null 2>&1 || true
+                            if [ -n "${'$'}CE_CTX" ] && echo "${'$'}CE_CTX" | grep -qE 'app_data_file|privapp_data_file'; then
+                                chcon -R "${'$'}CE_CTX" "${'$'}DATA_DIR" >/dev/null 2>&1 || restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true
+                            else
+                                restorecon -RF "${'$'}DATA_DIR" >/dev/null 2>&1 || true
+                            fi
                         fi
                     """.trimIndent()
                     rootManager.runRootCommand(fixOwnershipScript, timeoutSeconds = 30)
+                } else if (targetUid == null) {
+                    appendLog("⚠ Skipped /data/data restore for $safePkg because app is not installed on this phone")
                 }
                 val done = ctx.completedApps.incrementAndGet()
                 _state.value = _state.value.copy(completedAppsCount = done)
@@ -3939,9 +4025,9 @@ class RootTurboStreamEngine(
             }.getOrDefault(false)
         }
 
+        var writeFailed = false
         if (canWriteDirect) {
             var remaining = chunkLen
-            var writeFailed = false
             try {
                 RandomAccessFile(partFile, "rw").use { raf ->
                     raf.seek(chunkOffset)
@@ -3965,6 +4051,7 @@ class RootTurboStreamEngine(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: java.io.IOException) {
+                writeFailed = true
                 if (remaining > 0L) skipDataInput(inp, remaining, ioBuf)
             }
         } else {
@@ -3998,19 +4085,25 @@ class RootTurboStreamEngine(
                                 sink.write(ioBuf, 0, toRead)
                             } catch (_: java.io.IOException) {
                                 sinkBroken = true
+                                writeFailed = true
                             }
                         }
                         reportReceiveProgress(ctx, toRead.toLong(), RootClonePhase.STREAMING_STORAGE, fileLabel, false)
                     }
                     if (!sinkBroken) runCatching { sink.flush() }
                 }
-                runCatching { proc.waitFor() }
+                val exit = runCatching { proc.waitFor() }.getOrDefault(-1)
+                if (exit != 0) writeFailed = true
             } finally {
                 untrackProcess(proc)
                 runCatching { proc.destroyForcibly() }
             }
         }
 
+        if (writeFailed) {
+            appendLog("⚠ Chunk write failed for $relPath at offset $chunkOffset")
+            return
+        }
         val writtenNow = state.bytesWritten.addAndGet(chunkLen)
         if (writtenNow >= totalFileSize && state.finalized.compareAndSet(false, true)) {
             ctx.stripedFiles.remove(relPath)
@@ -4458,6 +4551,439 @@ class RootTurboStreamEngine(
         } finally {
             untrackProcess(proc)
             runCatching { proc.destroyForcibly() }
+        }
+    }
+
+    private fun needsRootSpecialPermission(relPath: String): Boolean {
+        val raw = relPath.trim().replace('\\', '/')
+        val normalized = raw
+            .removePrefix("/data/media/0/")
+            .removePrefix("data/media/0/")
+            .removePrefix("/storage/emulated/0/")
+            .removePrefix("storage/emulated/0/")
+            .trimStart('/')
+        val lower = normalized.lowercase(java.util.Locale.ROOT)
+        return lower == "android/data" ||
+            lower.startsWith("android/data/") ||
+            lower == "android/obb" ||
+            lower.startsWith("android/obb/") ||
+            lower.startsWith("data/data/") ||
+            lower.startsWith("data/user/") ||
+            lower.startsWith("data/user_de/") ||
+            lower.startsWith("data/system/")
+    }
+
+    /**
+     * Streams a chunked (optionally deflated) POSIX ustar tar archive cleanly in Kotlin:
+     * - Normal paths (`!needsRootSpecialPermission`) are extracted via native `java.io.FileOutputStream`
+     *   preserving modification timestamps with ZERO `su` shells and ZERO root file ownership.
+     * - Protected paths (`Android/data`, `Android/obb`, `/data/...`) or entries whose normal write fails
+     *   are forwarded verbatim (preserving PAX `'x'` / GNU `'L'` long-name blocks) to a single lazily
+     *   opened `su -mm` `tar -xf -` pipe.
+     */
+    private suspend fun extractChunkedTarNormalFirst(
+        inp: DataInputStream,
+        destRoot: String,
+        emulatedDestRoot: File,
+        isV2Chunked: Boolean,
+        inflater: Inflater?,
+        compressionSavedBytes: AtomicLong,
+        sessionCancelled: AtomicBoolean? = null,
+        touchedNormalPaths: MutableSet<String>?,
+        touchedRootPaths: MutableSet<String>?,
+        onBytes: (Long) -> Unit
+    ) {
+        val callerContext = coroutineContext
+        val chunkStream = object : InputStream() {
+            private val inBuf = ByteArray(CHUNK_BUF_BYTES + 4096)
+            private val inflateTmp = ByteArray(CHUNK_BUF_BYTES)
+            private var inflatedBuf = ByteArray(CHUNK_BUF_BYTES + 65536)
+            private var inflatedLen = 0
+            private var inflatedPos = 0
+            private var rawRemaining = 0
+            var streamEnded = false
+
+            private fun ensureChunkData(): Boolean {
+                while (true) {
+                    if (inflatedPos < inflatedLen || rawRemaining > 0) return true
+                    if (streamEnded) return false
+                    if (receiverStopFlag.get() || sessionCancelled?.get() == true || !callerContext.isActive) {
+                        throw CancellationException("Cancelled")
+                    }
+                    val chunkLen = inp.readInt()
+                    if (chunkLen <= 0) {
+                        streamEnded = true
+                        return false
+                    }
+                    val flags = if (isV2Chunked) inp.readByte() else CHUNK_FLAG_RAW
+                    if (flags == CHUNK_FLAG_DEFLATE && inflater != null && chunkLen <= inBuf.size) {
+                        inp.readFully(inBuf, 0, chunkLen)
+                        inflater.reset()
+                        inflater.setInput(inBuf, 0, chunkLen)
+                        var totalUncomp = 0
+                        while (!inflater.finished()) {
+                            val n = inflater.inflate(inflateTmp)
+                            if (n <= 0) break
+                            if (totalUncomp + n > inflatedBuf.size) {
+                                inflatedBuf = inflatedBuf.copyOf(maxOf(inflatedBuf.size * 2, totalUncomp + n + 4096))
+                            }
+                            System.arraycopy(inflateTmp, 0, inflatedBuf, totalUncomp, n)
+                            totalUncomp += n
+                        }
+                        if (totalUncomp > chunkLen) {
+                            compressionSavedBytes.addAndGet((totalUncomp - chunkLen).toLong())
+                        }
+                        if (totalUncomp > 0) {
+                            inflatedLen = totalUncomp
+                            inflatedPos = 0
+                            onBytes(totalUncomp.toLong())
+                            return true
+                        }
+                    } else {
+                        rawRemaining = chunkLen
+                        return true
+                    }
+                }
+            }
+
+            override fun read(): Int {
+                val one = ByteArray(1)
+                val n = read(one, 0, 1)
+                return if (n <= 0) -1 else (one[0].toInt() and 0xFF)
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (len <= 0) return 0
+                if (!ensureChunkData()) return -1
+                if (inflatedPos < inflatedLen) {
+                    val avail = inflatedLen - inflatedPos
+                    val toCopy = minOf(len, avail)
+                    System.arraycopy(inflatedBuf, inflatedPos, b, off, toCopy)
+                    inflatedPos += toCopy
+                    return toCopy
+                }
+                val toRead = minOf(len, rawRemaining)
+                val n = inp.read(b, off, toRead)
+                if (n <= 0) {
+                    rawRemaining = 0
+                    streamEnded = true
+                    return -1
+                }
+                rawRemaining -= n
+                onBytes(n.toLong())
+                return n
+            }
+
+            fun drainRemainingChunks() {
+                while (!streamEnded) {
+                    if (rawRemaining > 0) {
+                        val skipBuf = ByteArray(minOf(rawRemaining, 65536))
+                        while (rawRemaining > 0) {
+                            val n = inp.read(skipBuf, 0, minOf(rawRemaining, skipBuf.size))
+                            if (n <= 0) {
+                                rawRemaining = 0
+                                streamEnded = true
+                                return
+                            }
+                            rawRemaining -= n
+                        }
+                    }
+                    val chunkLen = try { inp.readInt() } catch (_: Exception) { -1 }
+                    if (chunkLen <= 0) {
+                        streamEnded = true
+                        break
+                    }
+                    if (isV2Chunked) runCatching { inp.readByte() }
+                    var left = chunkLen
+                    while (left > 0) {
+                        val toRead = minOf(left, inBuf.size)
+                        val n = inp.read(inBuf, 0, toRead)
+                        if (n <= 0) {
+                            streamEnded = true
+                            return
+                        }
+                        left -= n
+                    }
+                }
+            }
+        }
+
+        fun readFullyTar(buf: ByteArray, len: Int): Int {
+            var total = 0
+            while (total < len) {
+                val n = chunkStream.read(buf, total, len - total)
+                if (n <= 0) break
+                total += n
+            }
+            return total
+        }
+
+        fun skipTarBytes(bytesToSkip: Long) {
+            var left = bytesToSkip
+            val scratch = ByteArray(64 * 1024)
+            while (left > 0L) {
+                val n = chunkStream.read(scratch, 0, minOf(left, scratch.size.toLong()).toInt())
+                if (n <= 0) break
+                left -= n
+            }
+        }
+
+        fun extractTarString(hdr: ByteArray, offset: Int, len: Int): String {
+            var end = offset
+            val limit = offset + len
+            while (end < limit && hdr[end].toInt() != 0) end++
+            return String(hdr, offset, end - offset, Charsets.UTF_8)
+        }
+
+        fun parseTarNumber(hdr: ByteArray, offset: Int, len: Int): Long {
+            val first = hdr[offset].toInt() and 0xFF
+            if ((first and 0x80) != 0) {
+                var value = if ((first and 0x40) != 0) -1L else 0L
+                value = (value shl 7) or (first and 0x7F).toLong()
+                for (i in 1 until len) {
+                    value = (value shl 8) or (hdr[offset + i].toInt() and 0xFF).toLong()
+                }
+                return value.coerceAtLeast(0L)
+            }
+            val raw = extractTarString(hdr, offset, len).trim()
+            if (raw.isEmpty()) return 0L
+            return raw.toLongOrNull(8)?.coerceAtLeast(0L) ?: 0L
+        }
+
+        fun parsePaxPath(bytes: ByteArray): String? {
+            val text = String(bytes, Charsets.UTF_8)
+            for (line in text.lineSequence()) {
+                val eq = line.indexOf('=')
+                if (eq <= 0) continue
+                val keyPart = line.substring(0, eq).substringAfter(' ')
+                if (keyPart == "path") {
+                    return line.substring(eq + 1)
+                }
+            }
+            return null
+        }
+
+        val tarDestQ = rootManager.shellQuote(destRoot)
+        var lazyRootProc: Process? = null
+        var lazyRootOut: BufferedOutputStream? = null
+        var lazyRootBroken = false
+
+        fun ensureLazyRootTar(): BufferedOutputStream? {
+            if (lazyRootBroken) return null
+            if (lazyRootOut != null) return lazyRootOut
+            return try {
+                val cmd = "umask 0007; mkdir -p $tarDestQ && tar -xpf - -C $tarDestQ"
+                val proc = rootManager.buildRootProcess(cmd).start()
+                trackProcess(proc)
+                lazyRootProc = proc
+                val out = BufferedOutputStream(proc.outputStream, CHUNK_BUF_BYTES)
+                lazyRootOut = out
+                out
+            } catch (_: Exception) {
+                lazyRootBroken = true
+                null
+            }
+        }
+
+        fun forwardToRootTar(metaBlocks: List<ByteArray>, hdr: ByteArray, entrySize: Long, padLen: Int) {
+            val rootSink = ensureLazyRootTar()
+            if (rootSink != null) {
+                try {
+                    for (blk in metaBlocks) rootSink.write(blk)
+                    rootSink.write(hdr)
+                    val buf = ByteArray(64 * 1024)
+                    var left = entrySize
+                    while (left > 0L) {
+                        val n = chunkStream.read(buf, 0, minOf(left, buf.size.toLong()).toInt())
+                        if (n <= 0) break
+                        rootSink.write(buf, 0, n)
+                        left -= n
+                    }
+                    if (padLen > 0) {
+                        val padBuf = ByteArray(padLen)
+                        val r = readFullyTar(padBuf, padLen)
+                        if (r > 0) rootSink.write(padBuf, 0, r)
+                    }
+                    return
+                } catch (_: Exception) {
+                    lazyRootBroken = true
+                }
+            }
+            skipTarBytes(entrySize + padLen)
+        }
+
+        val hdr = ByteArray(512)
+        val ioBuf = ByteArray(128 * 1024)
+        var pendingLongName: String? = null
+        var pendingPaxPath: String? = null
+        val pendingMetaBlocks = ArrayList<ByteArray>(2)
+
+        try {
+            while (true) {
+                if (receiverStopFlag.get() || sessionCancelled?.get() == true || !coroutineContext.isActive) {
+                    throw CancellationException("Cancelled")
+                }
+                val got = readFullyTar(hdr, 512)
+                if (got < 512) break
+                if (hdr.all { it.toInt() == 0 }) {
+                    // End-of-archive zero block; consume remaining trailer chunks
+                    break
+                }
+
+                val rawType = hdr[156].toInt()
+                val typeChar = if (rawType == 0) '0' else rawType.toChar()
+                val entrySize = parseTarNumber(hdr, 124, 12)
+                val mtimeSec = parseTarNumber(hdr, 136, 12)
+                val padLen = ((512L - (entrySize % 512L)) % 512L).toInt()
+
+                if (typeChar == 'L' || typeChar == 'x') {
+                    val payloadSize = entrySize.coerceIn(0L, 64 * 1024L).toInt()
+                    val payload = ByteArray(payloadSize)
+                    val readPayload = readFullyTar(payload, payloadSize)
+                    val remainingPayload = entrySize - readPayload
+                    if (remainingPayload > 0L) skipTarBytes(remainingPayload)
+                    val padBuf = ByteArray(padLen)
+                    val readPad = if (padLen > 0) readFullyTar(padBuf, padLen) else 0
+
+                    val rawBlk = ByteArray(512 + readPayload + readPad)
+                    System.arraycopy(hdr, 0, rawBlk, 0, 512)
+                    if (readPayload > 0) System.arraycopy(payload, 0, rawBlk, 512, readPayload)
+                    if (readPad > 0) System.arraycopy(padBuf, 0, rawBlk, 512 + readPayload, readPad)
+                    pendingMetaBlocks.add(rawBlk)
+
+                    if (typeChar == 'L') {
+                        pendingLongName = String(payload, 0, readPayload, Charsets.UTF_8).trimEnd('\u0000')
+                    } else {
+                        parsePaxPath(payload.copyOf(readPayload))?.let { pendingPaxPath = it }
+                    }
+                    continue
+                }
+
+                if (typeChar == 'g' || typeChar == 'K') {
+                    pendingMetaBlocks.clear()
+                    skipTarBytes(entrySize + padLen)
+                    continue
+                }
+
+                val namePart = extractTarString(hdr, 0, 100)
+                val prefixPart = extractTarString(hdr, 345, 155)
+                val basePath = if (prefixPart.isNotEmpty()) "$prefixPart/$namePart" else namePart
+                val relPath = (pendingPaxPath ?: pendingLongName ?: basePath)
+                    .trim()
+                    .trimStart('/')
+                    .removePrefix("./")
+                pendingPaxPath = null
+                pendingLongName = null
+
+                if (relPath.isEmpty() || relPath == "." || relPath.contains("..")) {
+                    pendingMetaBlocks.clear()
+                    skipTarBytes(entrySize + padLen)
+                    continue
+                }
+
+                if (typeChar == '5') {
+                    if (needsRootSpecialPermission(relPath)) {
+                        touchedRootPaths?.add(relPath)
+                        forwardToRootTar(pendingMetaBlocks, hdr, entrySize, padLen)
+                    } else {
+                        val dir = File(emulatedDestRoot, relPath)
+                        val created = runCatching { dir.exists() || dir.mkdirs() }.getOrDefault(false)
+                        if (created) {
+                            touchedNormalPaths?.add(relPath)
+                            skipTarBytes(entrySize + padLen)
+                        } else {
+                            touchedRootPaths?.add(relPath)
+                            forwardToRootTar(pendingMetaBlocks, hdr, entrySize, padLen)
+                        }
+                    }
+                    pendingMetaBlocks.clear()
+                    continue
+                }
+
+                if (typeChar == '0') {
+                    if (needsRootSpecialPermission(relPath)) {
+                        touchedRootPaths?.add(relPath)
+                        forwardToRootTar(pendingMetaBlocks, hdr, entrySize, padLen)
+                        pendingMetaBlocks.clear()
+                        continue
+                    }
+
+                    val destFile = File(emulatedDestRoot, relPath)
+                    val preCheckedWritable = runCatching {
+                        val parent = destFile.parentFile
+                        val parentOk = parent == null || ((parent.exists() || parent.mkdirs()) && parent.canWrite())
+                        parentOk && (!destFile.exists() || destFile.canWrite() || destFile.delete())
+                    }.getOrDefault(false)
+
+                    val normalFos = if (preCheckedWritable) {
+                        runCatching { java.io.FileOutputStream(destFile) }.getOrNull()
+                    } else null
+
+                    if (normalFos != null) {
+                        var writeFailed = false
+                        var left = entrySize
+                        try {
+                            normalFos.use { fos ->
+                                while (left > 0L) {
+                                    val n = chunkStream.read(ioBuf, 0, minOf(left, ioBuf.size.toLong()).toInt())
+                                    if (n <= 0) break
+                                    if (!writeFailed) {
+                                        try {
+                                            fos.write(ioBuf, 0, n)
+                                        } catch (_: Exception) {
+                                            writeFailed = true
+                                        }
+                                    }
+                                    left -= n
+                                }
+                                if (!writeFailed) fos.flush()
+                            }
+                        } catch (_: Exception) {
+                            writeFailed = true
+                        }
+                        if (left > 0L) skipTarBytes(left)
+                        skipTarBytes(padLen.toLong())
+                        if (writeFailed) {
+                            runCatching { destFile.delete() }
+                            touchedRootPaths?.add(relPath)
+                            appendLog("⚠ Normal write interrupted for $relPath")
+                        } else {
+                            if (mtimeSec > 0L) {
+                                runCatching { destFile.setLastModified(mtimeSec * 1000L) }
+                            }
+                            touchedNormalPaths?.add(relPath)
+                        }
+                    } else {
+                        touchedRootPaths?.add(relPath)
+                        forwardToRootTar(pendingMetaBlocks, hdr, entrySize, padLen)
+                    }
+                    pendingMetaBlocks.clear()
+                } else {
+                    if (needsRootSpecialPermission(relPath) || typeChar == '2' || typeChar == '1') {
+                        touchedRootPaths?.add(relPath)
+                        forwardToRootTar(pendingMetaBlocks, hdr, entrySize, padLen)
+                    } else {
+                        skipTarBytes(entrySize + padLen)
+                    }
+                    pendingMetaBlocks.clear()
+                }
+            }
+        } finally {
+            runCatching { chunkStream.drainRemainingChunks() }
+            val proc = lazyRootProc
+            val rootOut = lazyRootOut
+            if (rootOut != null) {
+                runCatching {
+                    rootOut.write(ByteArray(1024))
+                    rootOut.flush()
+                    rootOut.close()
+                }
+            }
+            if (proc != null) {
+                runCatching { proc.waitFor() }
+                untrackProcess(proc)
+                runCatching { proc.destroyForcibly() }
+            }
         }
     }
 

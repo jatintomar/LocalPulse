@@ -521,6 +521,7 @@ class RootAppSsaidBackupManager(
                 for dir in "${'$'}ROOT_DIR"/*; do
                     [ -d "${'$'}dir" ] || continue
                     PKG=${'$'}(basename "${'$'}dir")
+                    case "${'$'}PKG" in *.staging) continue ;; esac
                     SZ_KB=${'$'}(du -sk "${'$'}dir" 2>/dev/null | awk '{print $1}')
                     B64=""
                     if [ -f "${'$'}dir/manifest.json" ]; then
@@ -811,6 +812,7 @@ class RootAppSsaidBackupManager(
             }
 
             val rootWorkerSem = Semaphore(if (isExternalFs) 2 else 4)
+            val failedFilesAtomic = AtomicInteger(0)
             coroutineScope {
                 batches.mapIndexed { idx, (paths, bytesInBatch) ->
                     async(Dispatchers.IO) {
@@ -820,18 +822,32 @@ class RootAppSsaidBackupManager(
                             try {
                                 val cmd = """
                                     (cd $srcQ && tar -cf - -T $listQ 2>/dev/null) | tar -$tarExtractFlags - -C $dstQ 2>/dev/null || true
+                                    MISS_CNT=0
                                     while IFS= read -r rel; do
                                         [ -z "${'$'}rel" ] && continue
                                         if [ ! -e "$dstDir/${'$'}rel" ] && [ -e "$srcDir/${'$'}rel" ]; then
                                             mkdir -p "$dstDir/${'$'}(dirname "${'$'}rel")" 2>/dev/null || true
-                                            cp $cpFlags "$srcDir/${'$'}rel" "$dstDir/${'$'}rel" 2>/dev/null || true
+                                            if ! cp $cpFlags "$srcDir/${'$'}rel" "$dstDir/${'$'}rel" 2>/dev/null; then
+                                                MISS_CNT=${'$'}((MISS_CNT + 1))
+                                            fi
                                         fi
                                     done < $listQ
+                                    echo "DM_MISS=${'$'}MISS_CNT"
                                 """.trimIndent()
-                                rootManager.runRootCommand(cmd, timeoutSeconds = 600)
-                                copiedFilesAtomic.addAndGet(paths.size)
-                                copiedBytesAtomic.addAndGet(bytesInBatch)
-                                onBytesCopied(bytesInBatch)
+                                val r = rootManager.runRootCommand(cmd, timeoutSeconds = 600)
+                                val miss = r.stdout.lines()
+                                    .firstOrNull { it.startsWith("DM_MISS=") }
+                                    ?.removePrefix("DM_MISS=")?.trim()?.toIntOrNull()
+                                    ?: if (r.isSuccess) 0 else paths.size
+                                if (miss > 0) {
+                                    failedFilesAtomic.addAndGet(miss)
+                                }
+                                val okInBatch = (paths.size - miss).coerceAtLeast(0)
+                                copiedFilesAtomic.addAndGet(okInBatch)
+                                if (okInBatch > 0) {
+                                    copiedBytesAtomic.addAndGet(bytesInBatch)
+                                    onBytesCopied(bytesInBatch)
+                                }
                             } finally {
                                 runCatching { listFile.delete() }
                             }
@@ -839,13 +855,21 @@ class RootAppSsaidBackupManager(
                     }
                 }.awaitAll()
             }
+            return@withContext DeltaMirrorResult(
+                copiedFiles = copiedFilesAtomic.get(),
+                copiedBytes = copiedBytesAtomic.get(),
+                skippedFiles = skippedFiles,
+                skippedBytes = skippedBytes,
+                failedFiles = failedFilesAtomic.get()
+            )
         }
 
         DeltaMirrorResult(
             copiedFiles = copiedFilesAtomic.get(),
             copiedBytes = copiedBytesAtomic.get(),
             skippedFiles = skippedFiles,
-            skippedBytes = skippedBytes
+            skippedBytes = skippedBytes,
+            failedFiles = 0
         )
     }
 
@@ -853,7 +877,8 @@ class RootAppSsaidBackupManager(
         val copiedFiles: Int = 0,
         val copiedBytes: Long = 0L,
         val skippedFiles: Int = 0,
-        val skippedBytes: Long = 0L
+        val skippedBytes: Long = 0L,
+        val failedFiles: Int = 0
     )
 
     data class PermissionsBundle(
@@ -929,14 +954,52 @@ class RootAppSsaidBackupManager(
         }
 
         val appOps = LinkedHashMap<String, String>()
-        val opRegex = Regex("""(?:Uid mode:\s*)?([A-Z][A-Z0-9_]{2,}):\s*(allow|ignore|deny|foreground)\b""")
+        val inlineOpRegex = Regex("""^(?:Uid mode:\s*)?([A-Z][A-Z0-9_]{2,}):\s*(allow|ignore|deny|foreground)\b""")
+        val bareModeRegex = Regex("""^(?:mode=)?(allow|ignore|deny|foreground)\b""")
+        var currentMultilineOp: String? = null
         appOpsText.lineSequence().forEach { line ->
             val trimmed = line.trim()
-            if (trimmed.isEmpty() || trimmed.equals("No operations.", ignoreCase = true)) return@forEach
-            val m = opRegex.find(trimmed) ?: return@forEach
-            val op = m.groupValues[1]
-            val mode = m.groupValues[2].lowercase(Locale.US)
-            appOps[op] = mode
+            if (trimmed.isEmpty() || trimmed.equals("No operations.", ignoreCase = true)) {
+                currentMultilineOp = null
+                return@forEach
+            }
+            val inlineMatch = inlineOpRegex.find(trimmed)
+            if (inlineMatch != null) {
+                val op = inlineMatch.groupValues[1]
+                val mode = inlineMatch.groupValues[2].lowercase(Locale.US)
+                appOps[op] = mode
+                currentMultilineOp = null
+                return@forEach
+            }
+            if (trimmed.startsWith("Uid mode:", ignoreCase = true)) {
+                val remainder = trimmed.removePrefix("Uid mode:").trim()
+                val headerOp = remainder.substringBefore(':').trim()
+                if (headerOp.matches(Regex("^[A-Z][A-Z0-9_]{2,}$"))) {
+                    val trailingMode = remainder.substringAfter(':', "").trim().lowercase(Locale.US)
+                    if (trailingMode in setOf("allow", "ignore", "deny", "foreground")) {
+                        appOps[headerOp] = trailingMode
+                        currentMultilineOp = null
+                    } else {
+                        currentMultilineOp = headerOp
+                    }
+                }
+                return@forEach
+            }
+            val pendingOp = currentMultilineOp
+            if (pendingOp != null) {
+                val modeMatch = bareModeRegex.find(trimmed.lowercase(Locale.US))
+                if (modeMatch != null) {
+                    appOps[pendingOp] = modeMatch.groupValues[1]
+                    currentMultilineOp = null
+                    return@forEach
+                }
+            }
+            if (trimmed.endsWith(":")) {
+                val maybeOp = trimmed.removeSuffix(":").trim()
+                if (maybeOp.matches(Regex("^[A-Z][A-Z0-9_]{2,}$"))) {
+                    currentMultilineOp = maybeOp
+                }
+            }
         }
 
         PermissionsBundle(
@@ -1029,14 +1092,22 @@ class RootAppSsaidBackupManager(
         val applyScript = buildString {
             appendLine("P_OK=0")
             appendLine("A_OK=0")
+            appendLine("UID_VAL=\$(stat -L -c '%u' \"/data/user/0/$packageName\" 2>/dev/null || stat -L -c '%u' \"/data/data/$packageName\" 2>/dev/null || echo '')")
             for (perm in perms) {
-                appendLine("if pm grant --user 0 $pkgQ ${rootManager.shellQuote(perm)} >/dev/null 2>&1; then P_OK=\$((P_OK + 1)); fi")
+                val permQ = rootManager.shellQuote(perm)
+                appendLine("if pm grant --user 0 $pkgQ $permQ >/dev/null 2>&1; then P_OK=\$((P_OK + 1)); pm set-permission-flags --user 0 $pkgQ $permQ user-set >/dev/null 2>&1 || true; fi")
             }
             for ((op, mode) in ops) {
                 val opQ = rootManager.shellQuote(op)
                 val modeQ = rootManager.shellQuote(mode)
-                appendLine("if (cmd appops set --user 0 $pkgQ $opQ $modeQ >/dev/null 2>&1 || appops set --user 0 $pkgQ $opQ $modeQ >/dev/null 2>&1); then A_OK=\$((A_OK + 1)); fi")
+                appendLine("if (cmd appops set --user 0 $pkgQ $opQ $modeQ >/dev/null 2>&1 || appops set --user 0 $pkgQ $opQ $modeQ >/dev/null 2>&1); then")
+                appendLine("  A_OK=\$((A_OK + 1))")
+                appendLine("  if [ -n \"\${UID_VAL}\" ] && [ \"\${UID_VAL}\" -gt 0 ] 2>/dev/null; then")
+                appendLine("    cmd appops set --uid \"\${UID_VAL}\" $opQ $modeQ >/dev/null 2>&1 || true")
+                appendLine("  fi")
+                appendLine("fi")
             }
+            appendLine("dumpsys deviceidle whitelist +$pkgQ >/dev/null 2>&1 || true")
             appendLine("echo \"PERMS_RESTORED=\${P_OK}|\${A_OK}\"")
         }
 
@@ -1136,73 +1207,133 @@ class RootAppSsaidBackupManager(
             }
         }
 
-        // 2) App Data & External Android/data + OBB + Media
-        if (!options.compressArchives) {
-            // TURBO ZERO-FUSE DELTA MIRROR MODE (Default — 5-10x faster than gzip & instant repeat backups!)
-            val sections = mutableListOf<Triple<String, String, List<String>>>()
-            if (options.includeUserData) {
-                sections.add(Triple("/data/data/$pkg", "mirror_data", listOf("cache", "code_cache", "lib", "no_backup")))
-                sections.add(Triple("/data/user_de/0/$pkg", "mirror_data_de", listOf("cache", "code_cache")))
+        // 2) App Data (Swift Backup method: POSIX/symlink/numeric-owner .tar/.tar.gz archive + WAL checkpointing)
+        //    + External Android/data, OBB & Media (Zero-FUSE Delta Sync when !compressArchives or .tar.gz when compressed)
+        var dataBackupOk = true
+        if (options.includeUserData) {
+            val ceExt = if (options.compressArchives) "tar.gz" else "tar"
+            val ceFlag = if (options.compressArchives) "-czf" else "-cf"
+            val privateTarScript = buildString {
+                appendLine("rm -rf $destQ/mirror_data $destQ/mirror_data_de $destQ/data.tar $destQ/data.tar.gz $destQ/data_de.tar $destQ/data_de.tar.gz >/dev/null 2>&1 || true")
+                appendLine("CE_SRC=\"/data/user/0/$pkg\"")
+                appendLine("if [ ! -d \"\${CE_SRC}\" ] && [ -d \"/data/data/$pkg\" ]; then CE_SRC=\"/data/data/$pkg\"; fi")
+                appendLine("if [ -d \"\${CE_SRC}\" ]; then")
+                appendLine("  if command -v sqlite3 >/dev/null 2>&1; then")
+                appendLine("    find \"\${CE_SRC}\" -maxdepth 4 -type f -name '*.db' 2>/dev/null | while IFS= read -r db; do")
+                appendLine("      sqlite3 \"\${db}\" 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null 2>&1 || true")
+                appendLine("    done")
+                appendLine("  fi")
+                appendLine("  if [ -n \"\$(ls -A \"\${CE_SRC}\" 2>/dev/null)\" ]; then")
+                appendLine("    OUT_CE=$destQ/data.$ceExt")
+                appendLine("    TMP_CE=\"\${OUT_CE}.lp_tmp\"")
+                appendLine("    (cd \"\${CE_SRC}\" && tar --numeric-owner $ceFlag \"\${TMP_CE}\" --exclude='./cache' --exclude='./code_cache' --exclude='./lib' --exclude='./no_backup' . 2>/dev/null || cd \"\${CE_SRC}\" && tar $ceFlag \"\${TMP_CE}\" --exclude='cache' --exclude='code_cache' --exclude='lib' --exclude='no_backup' .)")
+                appendLine("    RC=\$?")
+                appendLine("    if [ \$RC -ne 0 ] || [ ! -s \"\${TMP_CE}\" ]; then")
+                appendLine("      rm -f \"\${TMP_CE}\" >/dev/null 2>&1 || true")
+                appendLine("      echo \"ERR:CE tar failed (exit \$RC)\"")
+                appendLine("      exit 1")
+                appendLine("    fi")
+                appendLine("    mv -f \"\${TMP_CE}\" \"\${OUT_CE}\"")
+                appendLine("    SZ_CE=\$(stat -c '%s' \"\${OUT_CE}\" 2>/dev/null || echo 0)")
+                appendLine("    echo \"CE_BYTES=\${SZ_CE}\"")
+                appendLine("  fi")
+                appendLine("fi")
+                appendLine("DE_SRC=\"/data/user_de/0/$pkg\"")
+                appendLine("if [ -d \"\${DE_SRC}\" ] && [ -n \"\$(ls -A \"\${DE_SRC}\" 2>/dev/null)\" ]; then")
+                appendLine("  if command -v sqlite3 >/dev/null 2>&1; then")
+                appendLine("    find \"\${DE_SRC}\" -maxdepth 4 -type f -name '*.db' 2>/dev/null | while IFS= read -r db; do")
+                appendLine("      sqlite3 \"\${db}\" 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null 2>&1 || true")
+                appendLine("    done")
+                appendLine("  fi")
+                appendLine("  OUT_DE=$destQ/data_de.$ceExt")
+                appendLine("  TMP_DE=\"\${OUT_DE}.lp_tmp\"")
+                appendLine("  (cd \"\${DE_SRC}\" && tar --numeric-owner $ceFlag \"\${TMP_DE}\" --exclude='./cache' --exclude='./code_cache' . 2>/dev/null || cd \"\${DE_SRC}\" && tar $ceFlag \"\${TMP_DE}\" --exclude='cache' --exclude='code_cache' .)")
+                appendLine("  RC=\$?")
+                appendLine("  if [ \$RC -ne 0 ] || [ ! -s \"\${TMP_DE}\" ]; then")
+                appendLine("    rm -f \"\${TMP_DE}\" >/dev/null 2>&1 || true")
+                appendLine("    echo \"ERR:DE tar failed (exit \$RC)\"")
+                appendLine("    exit 1")
+                appendLine("  fi")
+                appendLine("  mv -f \"\${TMP_DE}\" \"\${OUT_DE}\"")
+                appendLine("  SZ_DE=\$(stat -c '%s' \"\${OUT_DE}\" 2>/dev/null || echo 0)")
+                appendLine("  echo \"DE_BYTES=\${SZ_DE}\"")
+                appendLine("fi")
+                appendLine("echo 'PRIVATE_TAR_OK'")
             }
-            if (options.includeExternalDataAndObb) {
-                sections.add(Triple("/data/media/0/Android/data/$pkg", "mirror_ext_data", listOf("cache")))
-                sections.add(Triple("/data/media/0/Android/obb/$pkg", "mirror_obb", emptyList()))
-                sections.add(Triple("/data/media/0/Android/media/$pkg", "mirror_ext_media", emptyList()))
+            val privateRes = rootManager.runRootCommand(privateTarScript, timeoutSeconds = 1200)
+            if (!privateRes.stdout.contains("PRIVATE_TAR_OK")) {
+                val err = privateRes.stdout.lines().firstOrNull { it.startsWith("ERR:") }?.removePrefix("ERR:")
+                    ?: privateRes.stderr.take(120)
+                onDetailLog("✗ Failed ${app.label} private data: $err")
+                dataBackupOk = false
+            } else {
+                val ceBytes = privateRes.stdout.lines().firstOrNull { it.startsWith("CE_BYTES=") }
+                    ?.removePrefix("CE_BYTES=")?.trim()?.toLongOrNull() ?: 0L
+                val deBytes = privateRes.stdout.lines().firstOrNull { it.startsWith("DE_BYTES=") }
+                    ?.removePrefix("DE_BYTES=")?.trim()?.toLongOrNull() ?: 0L
+                val writtenPriv = ceBytes + deBytes
+                if (writtenPriv > 0L) {
+                    totalCopiedFiles += (if (ceBytes > 0L) 1 else 0) + (if (deBytes > 0L) 1 else 0)
+                    totalCopiedBytes += writtenPriv
+                    onBytesCopied(writtenPriv)
+                }
             }
+        }
 
-            // Clear legacy tar archives only if we're replacing with mirror_*
-            rootManager.runRootCommand(
-                "rm -f $destQ/data.tar $destQ/data.tar.gz $destQ/data_de.tar $destQ/data_de.tar.gz $destQ/ext_data.tar $destQ/ext_data.tar.gz $destQ/obb.tar $destQ/obb.tar.gz $destQ/ext_media.tar $destQ/ext_media.tar.gz >/dev/null 2>&1 || true",
-                timeoutSeconds = 10
-            )
-
-            for ((srcPath, mirrorName, excludes) in sections) {
-                val res = deltaMirrorDirectory(
-                    srcDir = srcPath,
-                    dstDir = "$destDir/$mirrorName",
-                    excludes = excludes,
-                    isExternalFs = isExternalFs,
-                    onBytesCopied = onBytesCopied
+        if (dataBackupOk && options.includeExternalDataAndObb) {
+            if (!options.compressArchives) {
+                val extSections = listOf(
+                    Triple("/data/media/0/Android/data/$pkg", "mirror_ext_data", listOf("cache")),
+                    Triple("/data/media/0/Android/obb/$pkg", "mirror_obb", emptyList()),
+                    Triple("/data/media/0/Android/media/$pkg", "mirror_ext_media", emptyList())
                 )
-                totalCopiedFiles += res.copiedFiles
-                totalCopiedBytes += res.copiedBytes
-                totalSkippedFiles += res.skippedFiles
-                totalSkippedBytes += res.skippedBytes
-            }
-        } else {
-            // Optional Gzip Compressed Archive Mode
-            val tarScript = buildString {
-                appendLine("set -e")
-                appendLine("rm -rf $destQ/mirror_data $destQ/mirror_data_de $destQ/mirror_ext_data $destQ/mirror_obb $destQ/mirror_ext_media $destQ/data.tar $destQ/data.tar.gz $destQ/data_de.tar $destQ/data_de.tar.gz $destQ/ext_data.tar $destQ/ext_data.tar.gz $destQ/obb.tar $destQ/obb.tar.gz $destQ/ext_media.tar $destQ/ext_media.tar.gz")
-                if (options.includeUserData) {
-                    appendLine("if [ -d \"/data/data/$pkg\" ]; then")
-                    appendLine("  tar -czf $destQ/data.tar.gz --exclude='cache' --exclude='code_cache' --exclude='lib' -C \"/data/data/$pkg\" . 2>/dev/null || tar -czf $destQ/data.tar.gz -C \"/data/data/$pkg\" . 2>/dev/null || true")
-                    appendLine("fi")
-                    appendLine("if [ -d \"/data/user_de/0/$pkg\" ]; then")
-                    appendLine("  tar -czf $destQ/data_de.tar.gz --exclude='cache' --exclude='code_cache' -C \"/data/user_de/0/$pkg\" . 2>/dev/null || true")
-                    appendLine("fi")
+                rootManager.runRootCommand(
+                    "rm -f $destQ/ext_data.tar $destQ/ext_data.tar.gz $destQ/obb.tar $destQ/obb.tar.gz $destQ/ext_media.tar $destQ/ext_media.tar.gz >/dev/null 2>&1 || true",
+                    timeoutSeconds = 10
+                )
+                for ((srcPath, mirrorName, excludes) in extSections) {
+                    val res = deltaMirrorDirectory(
+                        srcDir = srcPath,
+                        dstDir = "$destDir/$mirrorName",
+                        excludes = excludes,
+                        isExternalFs = isExternalFs,
+                        onBytesCopied = onBytesCopied
+                    )
+                    totalCopiedFiles += res.copiedFiles
+                    totalCopiedBytes += res.copiedBytes
+                    totalSkippedFiles += res.skippedFiles
+                    totalSkippedBytes += res.skippedBytes
+                    if (res.failedFiles > 0) {
+                        onDetailLog("✗ ${app.label}: ${res.failedFiles} file(s) failed in $mirrorName")
+                        dataBackupOk = false
+                    }
                 }
-                if (options.includeExternalDataAndObb) {
-                    appendLine("if [ -d \"/data/media/0/Android/data/$pkg\" ]; then")
-                    appendLine("  tar -czf $destQ/ext_data.tar.gz --exclude='cache' -C \"/data/media/0/Android/data/$pkg\" . 2>/dev/null || true")
+            } else {
+                val extTarScript = buildString {
+                    appendLine("rm -rf $destQ/mirror_ext_data $destQ/mirror_obb $destQ/mirror_ext_media $destQ/ext_data.tar $destQ/ext_data.tar.gz $destQ/obb.tar $destQ/obb.tar.gz $destQ/ext_media.tar $destQ/ext_media.tar.gz >/dev/null 2>&1 || true")
+                    appendLine("if [ -d \"/data/media/0/Android/data/$pkg\" ] && [ -n \"\$(ls -A \"/data/media/0/Android/data/$pkg\" 2>/dev/null)\" ]; then")
+                    appendLine("  tar -czf $destQ/ext_data.tar.gz --exclude='cache' -C \"/data/media/0/Android/data/$pkg\" . || { echo 'ERR:ext_data tar failed'; exit 1; }")
                     appendLine("fi")
-                    appendLine("if [ -d \"/data/media/0/Android/obb/$pkg\" ]; then")
-                    appendLine("  tar -czf $destQ/obb.tar.gz -C \"/data/media/0/Android/obb/$pkg\" . 2>/dev/null || true")
+                    appendLine("if [ -d \"/data/media/0/Android/obb/$pkg\" ] && [ -n \"\$(ls -A \"/data/media/0/Android/obb/$pkg\" 2>/dev/null)\" ]; then")
+                    appendLine("  tar -czf $destQ/obb.tar.gz -C \"/data/media/0/Android/obb/$pkg\" . || { echo 'ERR:obb tar failed'; exit 1; }")
                     appendLine("fi")
-                    appendLine("if [ -d \"/data/media/0/Android/media/$pkg\" ]; then")
-                    appendLine("  tar -czf $destQ/ext_media.tar.gz -C \"/data/media/0/Android/media/$pkg\" . 2>/dev/null || true")
+                    appendLine("if [ -d \"/data/media/0/Android/media/$pkg\" ] && [ -n \"\$(ls -A \"/data/media/0/Android/media/$pkg\" 2>/dev/null)\" ]; then")
+                    appendLine("  tar -czf $destQ/ext_media.tar.gz -C \"/data/media/0/Android/media/$pkg\" . || { echo 'ERR:ext_media tar failed'; exit 1; }")
                     appendLine("fi")
+                    appendLine("echo 'TAR_EXT_OK'")
                 }
-                appendLine("echo 'TAR_APP_OK'")
+                val tarRes = rootManager.runRootCommand(extTarScript, timeoutSeconds = 1800)
+                if (!tarRes.stdout.contains("TAR_EXT_OK")) {
+                    onDetailLog("✗ Failed ${app.label} external data: ${tarRes.stderr.take(100)}")
+                    dataBackupOk = false
+                } else if (app.androidFolderBytes > 0L) {
+                    onBytesCopied(app.androidFolderBytes)
+                }
             }
-            val tarRes = rootManager.runRootCommand(tarScript, timeoutSeconds = 1800)
-            if (!tarRes.stdout.contains("TAR_APP_OK")) {
-                onDetailLog("✗ Failed ${app.label}: ${tarRes.stderr.take(100)}")
-                return@withContext false to DeltaMirrorResult()
-            }
-            val approxBytes = (if (options.includeUserData) app.dataBytes else 0L) +
-                (if (options.includeExternalDataAndObb) app.androidFolderBytes else 0L)
-            if (approxBytes > 0L) onBytesCopied(approxBytes)
+        }
+
+        if (!dataBackupOk) {
+            return@withContext false to DeltaMirrorResult()
         }
 
         // 3) Capture Runtime Permissions & AppOps (pm grant / appops set bundle)
@@ -1241,6 +1372,7 @@ class RootAppSsaidBackupManager(
             if (permsBundle.appOps.isNotEmpty()) {
                 put("appOps", JSONArray(permsBundle.appOps.map { (op, mode) -> "$op $mode" }))
             }
+            put("swiftArchivePrivateData", true)
             put("deltaMirrorFormat", !options.compressArchives)
         }.toString(2)
 
@@ -1271,6 +1403,7 @@ class RootAppSsaidBackupManager(
             }
             if (!isExternalFs) {
                 appendLine("chown -R media_rw:media_rw $destQ >/dev/null 2>&1 || true")
+                appendLine("find $destQ -maxdepth 1 -type f -exec chmod 0660 {} + >/dev/null 2>&1 || true")
                 appendLine("restorecon -RF $destQ >/dev/null 2>&1 || true")
             }
             appendLine("echo 'MANIFEST_OK'")
@@ -1447,6 +1580,198 @@ class RootAppSsaidBackupManager(
     private val pmInstallMutex = Mutex()
     private val ssaidWriteMutex = Mutex()
 
+    private data class ApkInstallOutcome(
+        val installed: Boolean,
+        val skippedAlreadyInstalled: Boolean,
+        val errorMessage: String = ""
+    )
+
+    /**
+     * Installs all `.apk` files (base + split APKs) inside [apksDir] using `pm install-create`
+     * with stdin streaming (`pm install-write ... - < "$f"`), avoiding `/data/media/0` SELinux/FUSE
+     * denials on Android 11–16 (OxygenOS/ColorOS/HyperOS/Pixel). Automatically retries without
+     * `-i com.android.vending`, without `-g`, with `--user 0`, with `-d`, and via `/data/local/tmp`
+     * staging if needed, and strictly verifies installation via `pm path <pkg>`.
+     */
+    @Suppress("DEPRECATION")
+    private fun getInstalledPackageVersionAndUid(pkg: String): Pair<Long, Int> {
+        return runCatching {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L))
+            } else {
+                context.packageManager.getPackageInfo(pkg, 0)
+            }
+            val vc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else info.versionCode.toLong()
+            val uid = info.applicationInfo?.uid ?: 0
+            vc to uid
+        }.getOrDefault(0L to 0)
+    }
+
+    /**
+     * Installs all `.apk` files (base + split APKs) inside [apksDir] using `pm install-create`
+     * with stdin streaming (`pm install-write ... - < "$f"`), avoiding `/data/media/0` SELinux/FUSE
+     * denials on Android 11–16 (OxygenOS/ColorOS/HyperOS/Pixel). Automatically retries without
+     * `-i com.android.vending`, without `-g`, with `--user 0`, with `-d`, and via `/data/local/tmp`
+     * staging if needed, and strictly verifies installation via `pm path <pkg>`.
+     */
+    private suspend fun installApkFolderViaRoot(
+        pkg: String,
+        apksDir: String,
+        expectedVersionCode: Long
+    ): ApkInstallOutcome {
+        val pkgQ = rootManager.shellQuote(pkg)
+        val apksDirQ = rootManager.shellQuote(apksDir)
+        val (installedVcFromPm, _) = getInstalledPackageVersionAndUid(pkg)
+        val alreadyExactVersion = expectedVersionCode > 0L && installedVcFromPm == expectedVersionCode
+        val installScript = buildString {
+            appendLine("APKS_DIR=$apksDirQ")
+            appendLine("if [ ! -d \"\${APKS_DIR}\" ]; then echo 'ERR:APK folder missing'; exit 1; fi")
+            if (alreadyExactVersion) {
+                appendLine("EXISTING_PATH=\$(pm path $pkgQ 2>/dev/null | head -n 1)")
+                appendLine("if [ -n \"\${EXISTING_PATH}\" ]; then")
+                appendLine("  echo 'APK_ALREADY_INSTALLED'")
+                appendLine("  exit 0")
+                appendLine("fi")
+            }
+            appendLine("TOTAL=0")
+            appendLine("APK_COUNT=0")
+            appendLine("for f in \"\${APKS_DIR}\"/*.apk; do")
+            appendLine("  [ -f \"\${f}\" ] || continue")
+            appendLine("  SZ=\$(stat -c '%s' \"\${f}\" 2>/dev/null || wc -c < \"\${f}\" | tr -d ' \\t\\r\\n')")
+            appendLine("  if [ -n \"\${SZ}\" ] && [ \"\${SZ}\" -gt 0 ] 2>/dev/null; then")
+            appendLine("    TOTAL=\$((TOTAL + SZ))")
+            appendLine("    APK_COUNT=\$((APK_COUNT + 1))")
+            appendLine("  fi")
+            appendLine("done")
+            appendLine("if [ \"\${APK_COUNT}\" -eq 0 ] || [ \"\${TOTAL}\" -le 0 ]; then")
+            appendLine("  echo 'ERR:No valid APK files found in backup'")
+            appendLine("  exit 1")
+            appendLine("fi")
+            appendLine("LAST_ERR=''")
+            appendLine("run_pm_session_stdin() {")
+            appendLine("  CREATE_OUT=\$(pm install-create \$@ -S \"\${TOTAL}\" 2>&1)")
+            appendLine("  SID=\$(printf '%s\\n' \"\${CREATE_OUT}\" | sed -n 's/.*\\[\\([0-9]*\\)\\].*/\\1/p' | head -n 1)")
+            appendLine("  if [ -z \"\${SID}\" ]; then")
+            appendLine("    LAST_ERR=\"\${CREATE_OUT}\"")
+            appendLine("    return 1")
+            appendLine("  fi")
+            appendLine("  IDX=0")
+            appendLine("  # Write base.apk first if present, then remaining split APKs")
+            appendLine("  if [ -f \"\${APKS_DIR}/base.apk\" ]; then")
+            appendLine("    SZ=\$(stat -c '%s' \"\${APKS_DIR}/base.apk\" 2>/dev/null || wc -c < \"\${APKS_DIR}/base.apk\" | tr -d ' \\t\\r\\n')")
+            appendLine("    W_OUT=\$(pm install-write -S \"\${SZ}\" \"\${SID}\" \"base.apk\" - < \"\${APKS_DIR}/base.apk\" 2>&1)")
+            appendLine("    if [ \$? -ne 0 ]; then")
+            appendLine("      LAST_ERR=\"\${W_OUT}\"")
+            appendLine("      pm install-abandon \"\${SID}\" >/dev/null 2>&1 || true")
+            appendLine("      return 1")
+            appendLine("    fi")
+            appendLine("    IDX=1")
+            appendLine("  fi")
+            appendLine("  for f in \"\${APKS_DIR}\"/*.apk; do")
+            appendLine("    [ -f \"\${f}\" ] || continue")
+            appendLine("    BN=\$(basename \"\${f}\")")
+            appendLine("    if [ \"\${BN}\" = 'base.apk' ]; then continue; fi")
+            appendLine("    SZ=\$(stat -c '%s' \"\${f}\" 2>/dev/null || wc -c < \"\${f}\" | tr -d ' \\t\\r\\n')")
+            appendLine("    [ \"\${SZ:-0}\" -gt 0 ] 2>/dev/null || continue")
+            appendLine("    W_OUT=\$(pm install-write -S \"\${SZ}\" \"\${SID}\" \"split_\${IDX}.apk\" - < \"\${f}\" 2>&1)")
+            appendLine("    if [ \$? -ne 0 ]; then")
+            appendLine("      LAST_ERR=\"\${W_OUT}\"")
+            appendLine("      pm install-abandon \"\${SID}\" >/dev/null 2>&1 || true")
+            appendLine("      return 1")
+            appendLine("    fi")
+            appendLine("    IDX=\$((IDX + 1))")
+            appendLine("  done")
+            appendLine("  COMMIT_OUT=\$(pm install-commit \"\${SID}\" 2>&1)")
+            appendLine("  if printf '%s' \"\${COMMIT_OUT}\" | grep -q 'Success'; then")
+            appendLine("    return 0")
+            appendLine("  fi")
+            appendLine("  LAST_ERR=\"\${COMMIT_OUT}\"")
+            appendLine("  pm install-abandon \"\${SID}\" >/dev/null 2>&1 || true")
+            appendLine("  return 1")
+            appendLine("}")
+            appendLine("INSTALLED=0")
+            appendLine("if run_pm_session_stdin -r -g -i com.android.vending --bypass-low-target-sdk-block; then INSTALLED=1")
+            appendLine("elif run_pm_session_stdin -r -g -i com.android.vending; then INSTALLED=1")
+            appendLine("elif run_pm_session_stdin -r -g --bypass-low-target-sdk-block; then INSTALLED=1")
+            appendLine("elif run_pm_session_stdin -r -g; then INSTALLED=1")
+            appendLine("elif run_pm_session_stdin -r --bypass-low-target-sdk-block; then INSTALLED=1")
+            appendLine("elif run_pm_session_stdin -r; then INSTALLED=1")
+            appendLine("elif run_pm_session_stdin -r -g --user 0; then INSTALLED=1")
+            appendLine("elif run_pm_session_stdin -r --user 0; then INSTALLED=1")
+            appendLine("elif run_pm_session_stdin -r -d -g; then INSTALLED=1")
+            appendLine("elif run_pm_session_stdin -r -d; then INSTALLED=1")
+            appendLine("fi")
+            appendLine("# Fallback via /data/local/tmp (world-readable shell_data_file) if stdin streaming was rejected by ROM")
+            appendLine("if [ \"\${INSTALLED}\" -eq 0 ]; then")
+            appendLine("  TMP_INST=\"/data/local/tmp/lp_inst_\$\$_$pkg\"")
+            appendLine("  rm -rf \"\${TMP_INST}\" && mkdir -p \"\${TMP_INST}\" && chmod 0755 \"\${TMP_INST}\"")
+            appendLine("  cp -f \"\${APKS_DIR}\"/*.apk \"\${TMP_INST}/\" 2>/dev/null || true")
+            appendLine("  chmod 0644 \"\${TMP_INST}\"/*.apk 2>/dev/null || true")
+            appendLine("  if [ \"\${APK_COUNT}\" -eq 1 ]; then")
+            appendLine("    SINGLE_APK=\$(ls \"\${TMP_INST}\"/*.apk 2>/dev/null | head -n 1)")
+            appendLine("    if [ -n \"\${SINGLE_APK}\" ]; then")
+            appendLine("      OUT=\$(pm install -r -g \"\${SINGLE_APK}\" 2>&1 || pm install -r \"\${SINGLE_APK}\" 2>&1 || pm install -r -d \"\${SINGLE_APK}\" 2>&1)")
+            appendLine("      if printf '%s' \"\${OUT}\" | grep -q 'Success'; then INSTALLED=1; else LAST_ERR=\"\${OUT}\"; fi")
+            appendLine("    fi")
+            appendLine("  else")
+            appendLine("    SID=\$(pm install-create -r -g -S \"\${TOTAL}\" 2>&1 | sed -n 's/.*\\[\\([0-9]*\\)\\].*/\\1/p' | head -n 1)")
+            appendLine("    if [ -z \"\${SID}\" ]; then SID=\$(pm install-create -r -S \"\${TOTAL}\" 2>&1 | sed -n 's/.*\\[\\([0-9]*\\)\\].*/\\1/p' | head -n 1); fi")
+            appendLine("    if [ -z \"\${SID}\" ]; then SID=\$(pm install-create -r -d -S \"\${TOTAL}\" 2>&1 | sed -n 's/.*\\[\\([0-9]*\\)\\].*/\\1/p' | head -n 1); fi")
+            appendLine("    if [ -n \"\${SID}\" ]; then")
+            appendLine("      IDX=0; W_OK=1")
+            appendLine("      if [ -f \"\${TMP_INST}/base.apk\" ]; then")
+            appendLine("        SZ=\$(stat -c '%s' \"\${TMP_INST}/base.apk\" 2>/dev/null || wc -c < \"\${TMP_INST}/base.apk\" | tr -d ' \\t\\r\\n')")
+            appendLine("        W_OUT=\$(pm install-write -S \"\${SZ}\" \"\${SID}\" \"base.apk\" \"\${TMP_INST}/base.apk\" 2>&1)")
+            appendLine("        if [ \$? -ne 0 ]; then LAST_ERR=\"\${W_OUT}\"; W_OK=0; fi")
+            appendLine("        IDX=1")
+            appendLine("      fi")
+            appendLine("      if [ \"\${W_OK}\" -eq 1 ]; then")
+            appendLine("        for tf in \"\${TMP_INST}\"/*.apk; do")
+            appendLine("          [ -f \"\${tf}\" ] || continue")
+            appendLine("          BN=\$(basename \"\${tf}\")")
+            appendLine("          if [ \"\${BN}\" = 'base.apk' ]; then continue; fi")
+            appendLine("          SZ=\$(stat -c '%s' \"\${tf}\" 2>/dev/null || wc -c < \"\${tf}\" | tr -d ' \\t\\r\\n')")
+            appendLine("          W_OUT=\$(pm install-write -S \"\${SZ}\" \"\${SID}\" \"split_\${IDX}.apk\" \"\${tf}\" 2>&1)")
+            appendLine("          if [ \$? -ne 0 ]; then LAST_ERR=\"\${W_OUT}\"; W_OK=0; break; fi")
+            appendLine("          IDX=\$((IDX + 1))")
+            appendLine("        done")
+            appendLine("      fi")
+            appendLine("      if [ \"\${W_OK}\" -eq 1 ]; then")
+            appendLine("        COMMIT_OUT=\$(pm install-commit \"\${SID}\" 2>&1)")
+            appendLine("        if printf '%s' \"\${COMMIT_OUT}\" | grep -q 'Success'; then INSTALLED=1; else LAST_ERR=\"\${COMMIT_OUT}\"; pm install-abandon \"\${SID}\" >/dev/null 2>&1 || true; fi")
+            appendLine("      else")
+            appendLine("        pm install-abandon \"\${SID}\" >/dev/null 2>&1 || true")
+            appendLine("      fi")
+            appendLine("    fi")
+            appendLine("  fi")
+            appendLine("  rm -rf \"\${TMP_INST}\" >/dev/null 2>&1 || true")
+            appendLine("fi")
+            appendLine("PKG_PATH=\$(pm path $pkgQ 2>/dev/null | head -n 1)")
+            appendLine("if [ \"\${INSTALLED}\" -eq 1 ] && [ -n \"\${PKG_PATH}\" ]; then")
+            appendLine("  echo \"APK_INSTALL_OK:\${PKG_PATH}\"")
+            appendLine("  exit 0")
+            appendLine("fi")
+            appendLine("CLEAN_ERR=\$(printf '%s' \"\${LAST_ERR}\" | tr '\\n\\r' '  ' | head -c 220)")
+            appendLine("echo \"ERR:APK install failed (\${CLEAN_ERR:-unknown pm error})\"")
+            appendLine("exit 1")
+        }
+
+        val instRes = rootManager.runRootCommand(installScript, timeoutSeconds = 180)
+        if (instRes.stdout.contains("APK_ALREADY_INSTALLED")) {
+            return ApkInstallOutcome(installed = true, skippedAlreadyInstalled = true)
+        }
+        if (instRes.stdout.contains("APK_INSTALL_OK:")) {
+            return ApkInstallOutcome(installed = true, skippedAlreadyInstalled = false)
+        }
+        val errMsg = instRes.stdout.lines()
+            .firstOrNull { it.startsWith("ERR:") }
+            ?.removePrefix("ERR:")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: instRes.stderr.trim().take(200).ifBlank { "pm install failed (exit ${instRes.exitCode})" }
+        return ApkInstallOutcome(installed = false, skippedAlreadyInstalled = false, errorMessage = errMsg)
+    }
+
     /**
      * Restores a batch of apps in parallel (3 concurrent extraction workers, serialized `pm install`
      * with smart same-versionCode APK skip, Delta Sync external restore, and serialized SSAID writes).
@@ -1455,6 +1780,7 @@ class RootAppSsaidBackupManager(
     suspend fun restoreAppsBatchTurbo(
         backups: List<AppSsaidBackupRecord>,
         options: AppSsaidRestoreOptions,
+        onPackageResult: (packageName: String, succeeded: Boolean) -> Unit = { _, _ -> },
         onProgress: (completed: Int, total: Int, currentLabel: String, logLine: String?) -> Unit = { _, _, _, _ -> }
     ): Triple<Int, Int, Int> = withContext(Dispatchers.IO) {
         if (backups.isEmpty()) return@withContext Triple(0, 0, 0)
@@ -1475,78 +1801,114 @@ class RootAppSsaidBackupManager(
 
                         onProgress(completedCount.get(), backups.size, backup.label, null)
 
-                        // 1) Serialized APK install with smart skip if exact versionCode is already installed
+                        // 1) Serialized APK install with strict post-install `pm path` verification
                         var apkSkipped = false
-                        if (options.restoreApk && backup.hasApk) {
-                            pmInstallMutex.withLock {
-                                val installScript = buildString {
-                                    appendLine("set -e")
-                                    appendLine("if [ ! -d $srcQ ]; then echo 'ERR:Backup folder missing'; exit 1; fi")
-                                    if (backup.versionCode > 0L) {
-                                        appendLine("INSTALLED_VC=\$(dumpsys package $pkgQ 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\\([0-9]*\\).*/\\1/' || echo '')")
-                                        appendLine("if [ \"\${INSTALLED_VC}\" = \"${backup.versionCode}\" ] && [ -d \"/data/data/$pkg\" ]; then")
-                                        appendLine("  echo 'APK_ALREADY_INSTALLED'")
-                                        appendLine("  exit 0")
-                                        appendLine("fi")
-                                    }
-                                    appendLine("APKS=\$(ls $srcQ/apks/*.apk 2>/dev/null)")
-                                    appendLine("if [ -n \"\${APKS}\" ]; then")
-                                    appendLine("  TOTAL=0")
-                                    appendLine("  for f in \${APKS}; do SZ=\$(wc -c < \"\${f}\"); TOTAL=\$((TOTAL + SZ)); done")
-                                    appendLine("  SID=\$(pm install-create -r -g -i com.android.vending -S \"\${TOTAL}\" 2>/dev/null | sed -n 's/.*\\[\\([0-9]*\\)\\].*/\\1/p')")
-                                    appendLine("  if [ -z \"\${SID}\" ]; then SID=\$(pm install-create -r -g -S \"\${TOTAL}\" 2>/dev/null | sed -n 's/.*\\[\\([0-9]*\\)\\].*/\\1/p'); fi")
-                                    appendLine("  if [ -n \"\${SID}\" ]; then")
-                                    appendLine("    IDX=0")
-                                    appendLine("    for f in \${APKS}; do")
-                                    appendLine("      SZ=\$(wc -c < \"\${f}\")")
-                                    appendLine("      pm install-write -S \"\${SZ}\" \"\${SID}\" \"apk_\${IDX}.apk\" \"\${f}\" >/dev/null 2>&1")
-                                    appendLine("      IDX=\$((IDX + 1))")
-                                    appendLine("    done")
-                                    appendLine("    pm install-commit \"\${SID}\" >/dev/null 2>&1 || true")
-                                    appendLine("  fi")
-                                    appendLine("fi")
-                                    appendLine("echo 'APK_INSTALL_DONE'")
+                        if (options.restoreApk) {
+                            if (backup.hasApk) {
+                                val installOutcome = pmInstallMutex.withLock {
+                                    installApkFolderViaRoot(
+                                        pkg = pkg,
+                                        apksDir = "$srcDir/apks",
+                                        expectedVersionCode = backup.versionCode
+                                    )
                                 }
-                                val instRes = rootManager.runRootCommand(installScript, timeoutSeconds = 120)
-                                apkSkipped = instRes.stdout.contains("APK_ALREADY_INSTALLED")
+                                if (!installOutcome.installed) {
+                                    failedCount.incrementAndGet()
+                                    onPackageResult(pkg, false)
+                                    val done = completedCount.incrementAndGet()
+                                    onProgress(
+                                        done,
+                                        backups.size,
+                                        backup.label,
+                                        "✗ [$done/${backups.size}] Failed to install ${backup.label}: ${installOutcome.errorMessage}"
+                                    )
+                                    return@withPermit
+                                }
+                                apkSkipped = installOutcome.skippedAlreadyInstalled
+                            } else {
+                                // Data-only backup: verify the app is already installed before claiming success
+                                val checkRes = rootManager.runRootCommand("pm path $pkgQ 2>/dev/null | head -n 1", timeoutSeconds = 8)
+                                if (checkRes.stdout.trim().isBlank()) {
+                                    failedCount.incrementAndGet()
+                                    onPackageResult(pkg, false)
+                                    val done = completedCount.incrementAndGet()
+                                    onProgress(
+                                        done,
+                                        backups.size,
+                                        backup.label,
+                                        "✗ [$done/${backups.size}] Skipped ${backup.label}: Backup has no APK files (data-only) and app is not installed on this phone"
+                                    )
+                                    return@withPermit
+                                }
                             }
                         }
 
                         // 2) Parallel Data + External Android/data, OBB & Media extraction
+                        val (_, pmUid) = getInstalledPackageVersionAndUid(pkg)
+                        val requireInstalledPackage = options.restoreApk || (options.restoreUserData && (backup.hasUserData || backup.hasDeData))
                         val restoreDataScript = buildString {
-                            appendLine("set -e")
                             appendLine("if [ ! -d $srcQ ]; then echo 'ERR:Backup folder missing'; exit 1; fi")
+                            appendLine("PKG_PATH=\$(pm path $pkgQ 2>/dev/null | head -n 1 || echo '')")
                             appendLine("am force-stop $pkgQ >/dev/null 2>&1 || true")
-                            appendLine("UID_VAL=\$(stat -c '%u' \"/data/data/$pkg\" 2>/dev/null || dumpsys package $pkgQ 2>/dev/null | grep -m1 'userId=' | sed 's/.*userId=\\([0-9]*\\).*/\\1/' || echo '')")
+                            appendLine("DATA_TARGET=\"/data/user/0/$pkg\"")
+                            appendLine("if [ ! -d \"\${DATA_TARGET}\" ] && [ -d \"/data/data/$pkg\" ]; then DATA_TARGET=\"/data/data/$pkg\"; fi")
+                            appendLine("UID_VAL=\$(stat -L -c '%u' \"/data/user/0/$pkg\" 2>/dev/null || stat -L -c '%u' \"/data/data/$pkg\" 2>/dev/null || echo '')")
+                            appendLine("if [ -z \"\${UID_VAL}\" ] || [ \"\${UID_VAL}\" = '0' ]; then")
+                            appendLine("  UID_VAL=\$(dumpsys package $pkgQ 2>/dev/null | grep -m1 -E 'userId=|appId=' | sed -E 's/.*(userId|appId)=([0-9]+).*/\\2/' || echo '')")
+                            appendLine("fi")
+                            if (pmUid > 0) {
+                                appendLine("if [ -z \"\${UID_VAL}\" ] || [ \"\${UID_VAL}\" = '0' ]; then UID_VAL=$pmUid; fi")
+                            }
                             appendLine("echo \"RESOLVED_UID=\${UID_VAL}\"")
+                            if (requireInstalledPackage) {
+                                appendLine("if [ -z \"\${PKG_PATH}\" ]; then echo 'ERR:App is not installed on this phone — enable Restore APK or install it first'; exit 1; fi")
+                                appendLine("if [ -z \"\${UID_VAL}\" ] || [ \"\${UID_VAL}\" -le 0 ] 2>/dev/null; then echo 'ERR:Could not resolve valid app UID after install'; exit 1; fi")
+                            }
 
                             if (options.restoreUserData && (backup.hasUserData || backup.hasDeData)) {
-                                appendLine("if [ -n \"\${UID_VAL}\" ] && [ -d \"/data/data/$pkg\" ]; then")
-                                appendLine("  if [ -d $srcQ/mirror_data ] || [ -f $srcQ/data.tar.gz ] || [ -f $srcQ/data.tar ]; then")
-                                appendLine("    find \"/data/data/$pkg\" -mindepth 1 -maxdepth 1 ! -name 'lib' -exec rm -rf {} + 2>/dev/null || true")
-                                appendLine("    if [ -d $srcQ/mirror_data ]; then")
-                                appendLine("      (cd $srcQ/mirror_data && tar -cf - .) | tar -xpf - -C \"/data/data/$pkg\" 2>/dev/null || true")
-                                appendLine("    elif [ -f $srcQ/data.tar.gz ]; then")
-                                appendLine("      tar -xzf $srcQ/data.tar.gz -C \"/data/data/$pkg\" 2>/dev/null || true")
+                                appendLine("if [ -n \"\${UID_VAL}\" ] && [ \"\${UID_VAL}\" -gt 0 ] 2>/dev/null; then")
+                                appendLine("  if [ -f $srcQ/data.tar.gz ] || [ -f $srcQ/data.tar ] || [ -d $srcQ/mirror_data ]; then")
+                                appendLine("    mkdir -p \"\${DATA_TARGET}\"")
+                                appendLine("    CE_CTX=\$(ls -Zd \"\${DATA_TARGET}\" 2>/dev/null | awk '{print \$1}')")
+                                appendLine("    find \"\${DATA_TARGET}\" -mindepth 1 -maxdepth 1 ! -name 'lib' -exec rm -rf {} + 2>/dev/null || true")
+                                appendLine("    TAR_RC=0")
+                                appendLine("    if [ -f $srcQ/data.tar.gz ]; then")
+                                appendLine("      tar --no-same-owner --exclude='./lib' --exclude='lib' -xpzf $srcQ/data.tar.gz -C \"\${DATA_TARGET}\" 2>/dev/null || tar --exclude='./lib' --exclude='lib' -xpzf $srcQ/data.tar.gz -C \"\${DATA_TARGET}\"; TAR_RC=\$?")
+                                appendLine("    elif [ -f $srcQ/data.tar ]; then")
+                                appendLine("      tar --no-same-owner --exclude='./lib' --exclude='lib' -xpf $srcQ/data.tar -C \"\${DATA_TARGET}\" 2>/dev/null || tar --exclude='./lib' --exclude='lib' -xpf $srcQ/data.tar -C \"\${DATA_TARGET}\"; TAR_RC=\$?")
                                 appendLine("    else")
-                                appendLine("      tar -xf $srcQ/data.tar -C \"/data/data/$pkg\" 2>/dev/null || true")
+                                appendLine("      (cd $srcQ/mirror_data && tar -cf - .) | (tar --no-same-owner --exclude='./lib' --exclude='lib' -xpf - -C \"\${DATA_TARGET}\" 2>/dev/null || tar --exclude='./lib' --exclude='lib' -xpf - -C \"\${DATA_TARGET}\"); TAR_RC=\$?")
                                 appendLine("    fi")
-                                appendLine("    chown -R \"\${UID_VAL}:\${UID_VAL}\" \"/data/data/$pkg\" 2>/dev/null || true")
-                                appendLine("    restorecon -RF \"/data/data/$pkg\" >/dev/null 2>&1 || true")
+                                appendLine("    if [ \$TAR_RC -ne 0 ]; then echo \"ERR:Private data extraction failed (exit \$TAR_RC)\"; exit 1; fi")
+                                appendLine("    chown -R \"\${UID_VAL}:\${UID_VAL}\" \"\${DATA_TARGET}\" 2>/dev/null || true")
+                                appendLine("    if [ -n \"\${CE_CTX}\" ] && echo \"\${CE_CTX}\" | grep -qE 'app_data_file|privapp_data_file'; then")
+                                appendLine("      chcon -R \"\${CE_CTX}\" \"\${DATA_TARGET}\" >/dev/null 2>&1 || restorecon -RF \"\${DATA_TARGET}\" >/dev/null 2>&1 || true")
+                                appendLine("    else")
+                                appendLine("      restorecon -RF \"\${DATA_TARGET}\" >/dev/null 2>&1 || true")
+                                appendLine("    fi")
                                 appendLine("  fi")
                                 appendLine("fi")
 
-                                appendLine("if [ -n \"\${UID_VAL}\" ] && ( [ -d $srcQ/mirror_data_de ] || [ -f $srcQ/data_de.tar.gz ] || [ -f $srcQ/data_de.tar ] ); then")
-                                appendLine("  mkdir -p \"/data/user_de/0/$pkg\"")
-                                appendLine("  if [ -d $srcQ/mirror_data_de ]; then")
-                                appendLine("    (cd $srcQ/mirror_data_de && tar -cf - .) | tar -xpf - -C \"/data/user_de/0/$pkg\" 2>/dev/null || true")
-                                appendLine("  elif [ -f $srcQ/data_de.tar.gz ]; then")
-                                appendLine("    tar -xzf $srcQ/data_de.tar.gz -C \"/data/user_de/0/$pkg\" 2>/dev/null || true")
+                                appendLine("if [ -n \"\${UID_VAL}\" ] && [ \"\${UID_VAL}\" -gt 0 ] 2>/dev/null && ( [ -f $srcQ/data_de.tar.gz ] || [ -f $srcQ/data_de.tar ] || [ -d $srcQ/mirror_data_de ] ); then")
+                                appendLine("  DE_TARGET=\"/data/user_de/0/$pkg\"")
+                                appendLine("  mkdir -p \"\${DE_TARGET}\"")
+                                appendLine("  DE_CTX=\$(ls -Zd \"\${DE_TARGET}\" 2>/dev/null | awk '{print \$1}')")
+                                appendLine("  find \"\${DE_TARGET}\" -mindepth 1 -maxdepth 1 ! -name 'lib' -exec rm -rf {} + 2>/dev/null || true")
+                                appendLine("  DE_RC=0")
+                                appendLine("  if [ -f $srcQ/data_de.tar.gz ]; then")
+                                appendLine("    tar --no-same-owner --exclude='./lib' --exclude='lib' -xpzf $srcQ/data_de.tar.gz -C \"\${DE_TARGET}\" 2>/dev/null || tar --exclude='./lib' --exclude='lib' -xpzf $srcQ/data_de.tar.gz -C \"\${DE_TARGET}\"; DE_RC=\$?")
+                                appendLine("  elif [ -f $srcQ/data_de.tar ]; then")
+                                appendLine("    tar --no-same-owner --exclude='./lib' --exclude='lib' -xpf $srcQ/data_de.tar -C \"\${DE_TARGET}\" 2>/dev/null || tar --exclude='./lib' --exclude='lib' -xpf $srcQ/data_de.tar -C \"\${DE_TARGET}\"; DE_RC=\$?")
                                 appendLine("  else")
-                                appendLine("    tar -xf $srcQ/data_de.tar -C \"/data/user_de/0/$pkg\" 2>/dev/null || true")
+                                appendLine("    (cd $srcQ/mirror_data_de && tar -cf - .) | (tar --no-same-owner --exclude='./lib' --exclude='lib' -xpf - -C \"\${DE_TARGET}\" 2>/dev/null || tar --exclude='./lib' --exclude='lib' -xpf - -C \"\${DE_TARGET}\"); DE_RC=\$?")
                                 appendLine("  fi")
-                                appendLine("  chown -R \"\${UID_VAL}:\${UID_VAL}\" \"/data/user_de/0/$pkg\" 2>/dev/null || true")
-                                appendLine("  restorecon -RF \"/data/user_de/0/$pkg\" >/dev/null 2>&1 || true")
+                                appendLine("  if [ \$DE_RC -ne 0 ]; then echo \"ERR:DE data extraction failed (exit \$DE_RC)\"; exit 1; fi")
+                                appendLine("  chown -R \"\${UID_VAL}:\${UID_VAL}\" \"\${DE_TARGET}\" 2>/dev/null || true")
+                                appendLine("  if [ -n \"\${DE_CTX}\" ] && echo \"\${DE_CTX}\" | grep -qE 'app_data_file|privapp_data_file'; then")
+                                appendLine("    chcon -R \"\${DE_CTX}\" \"\${DE_TARGET}\" >/dev/null 2>&1 || restorecon -RF \"\${DE_TARGET}\" >/dev/null 2>&1 || true")
+                                appendLine("  else")
+                                appendLine("    restorecon -RF \"\${DE_TARGET}\" >/dev/null 2>&1 || true")
+                                appendLine("  fi")
                                 appendLine("fi")
                             }
 
@@ -1554,15 +1916,15 @@ class RootAppSsaidBackupManager(
                                 // Legacy tar archives handled inline; mirror_* handled with Delta Sync below!
                                 appendLine("if [ ! -d $srcQ/mirror_ext_data ] && ( [ -f $srcQ/ext_data.tar.gz ] || [ -f $srcQ/ext_data.tar ] ); then")
                                 appendLine("  mkdir -p \"/data/media/0/Android/data/$pkg\"")
-                                appendLine("  if [ -f $srcQ/ext_data.tar.gz ]; then tar -xzf $srcQ/ext_data.tar.gz -C \"/data/media/0/Android/data/$pkg\" 2>/dev/null || true; else tar -xf $srcQ/ext_data.tar -C \"/data/media/0/Android/data/$pkg\" 2>/dev/null || true; fi")
+                                appendLine("  if [ -f $srcQ/ext_data.tar.gz ]; then tar -xzf $srcQ/ext_data.tar.gz -C \"/data/media/0/Android/data/$pkg\" || { echo 'ERR:ext_data extract failed'; exit 1; }; else tar -xf $srcQ/ext_data.tar -C \"/data/media/0/Android/data/$pkg\" || { echo 'ERR:ext_data extract failed'; exit 1; }; fi")
                                 appendLine("fi")
                                 appendLine("if [ ! -d $srcQ/mirror_obb ] && ( [ -f $srcQ/obb.tar.gz ] || [ -f $srcQ/obb.tar ] ); then")
                                 appendLine("  mkdir -p \"/data/media/0/Android/obb/$pkg\"")
-                                appendLine("  if [ -f $srcQ/obb.tar.gz ]; then tar -xzf $srcQ/obb.tar.gz -C \"/data/media/0/Android/obb/$pkg\" 2>/dev/null || true; else tar -xf $srcQ/obb.tar -C \"/data/media/0/Android/obb/$pkg\" 2>/dev/null || true; fi")
+                                appendLine("  if [ -f $srcQ/obb.tar.gz ]; then tar -xzf $srcQ/obb.tar.gz -C \"/data/media/0/Android/obb/$pkg\" || { echo 'ERR:obb extract failed'; exit 1; }; else tar -xf $srcQ/obb.tar -C \"/data/media/0/Android/obb/$pkg\" || { echo 'ERR:obb extract failed'; exit 1; }; fi")
                                 appendLine("fi")
                                 appendLine("if [ ! -d $srcQ/mirror_ext_media ] && ( [ -f $srcQ/ext_media.tar.gz ] || [ -f $srcQ/ext_media.tar ] ); then")
                                 appendLine("  mkdir -p \"/data/media/0/Android/media/$pkg\"")
-                                appendLine("  if [ -f $srcQ/ext_media.tar.gz ]; then tar -xzf $srcQ/ext_media.tar.gz -C \"/data/media/0/Android/media/$pkg\" 2>/dev/null || true; else tar -xf $srcQ/ext_media.tar -C \"/data/media/0/Android/media/$pkg\" 2>/dev/null || true; fi")
+                                appendLine("  if [ -f $srcQ/ext_media.tar.gz ]; then tar -xzf $srcQ/ext_media.tar.gz -C \"/data/media/0/Android/media/$pkg\" || { echo 'ERR:ext_media extract failed'; exit 1; }; else tar -xf $srcQ/ext_media.tar -C \"/data/media/0/Android/media/$pkg\" || { echo 'ERR:ext_media extract failed'; exit 1; }; fi")
                                 appendLine("fi")
                             }
                             appendLine("echo 'RESTORE_APP_OK'")
@@ -1570,37 +1932,65 @@ class RootAppSsaidBackupManager(
 
                         val res = rootManager.runRootCommand(restoreDataScript, timeoutSeconds = 240)
                         if (res.stdout.contains("RESTORE_APP_OK")) {
-                            val resolvedUid = res.stdout.lines()
+                            val resolvedUid = (res.stdout.lines()
                                 .firstOrNull { it.startsWith("RESOLVED_UID=") }
                                 ?.removePrefix("RESOLVED_UID=")
                                 ?.trim()
-                                ?.toIntOrNull() ?: 0
+                                ?.toIntOrNull() ?: 0).let { if (it > 0) it else pmUid }
 
                             // Delta-Sync mirror_* external folders (skips already-present WhatsApp media files!)
                             if (options.restoreExternalDataAndObb) {
-                                deltaMirrorDirectory("$srcDir/mirror_ext_data", "/data/media/0/Android/data/$pkg")
-                                deltaMirrorDirectory("$srcDir/mirror_obb", "/data/media/0/Android/obb/$pkg")
-                                deltaMirrorDirectory("$srcDir/mirror_ext_media", "/data/media/0/Android/media/$pkg")
+                                val dExt = deltaMirrorDirectory("$srcDir/mirror_ext_data", "/data/media/0/Android/data/$pkg")
+                                val dObb = deltaMirrorDirectory("$srcDir/mirror_obb", "/data/media/0/Android/obb/$pkg")
+                                val dMed = deltaMirrorDirectory("$srcDir/mirror_ext_media", "/data/media/0/Android/media/$pkg")
+                                val extFailedTotal = dExt.failedFiles + dObb.failedFiles + dMed.failedFiles
+                                if (extFailedTotal > 0) {
+                                    failedCount.incrementAndGet()
+                                    onPackageResult(pkg, false)
+                                    val done = completedCount.incrementAndGet()
+                                    onProgress(done, backups.size, backup.label, "✗ [$done/${backups.size}] Failed ${backup.label}: $extFailedTotal external file(s) failed to copy")
+                                    return@withPermit
+                                }
                                 val permScript = buildString {
+                                    appendLine("chown 1023:1023 /data/media/0/Android /data/media/0/Android/media >/dev/null 2>&1 || true")
+                                    appendLine("chmod 2771 /data/media/0/Android /data/media/0/Android/media >/dev/null 2>&1 || true")
                                     appendLine("if [ -d \"/data/media/0/Android/data/$pkg\" ]; then")
+                                    appendLine("  chown 1023:ext_data_rw /data/media/0/Android/data >/dev/null 2>&1 || chown 1023:1023 /data/media/0/Android/data >/dev/null 2>&1 || true")
+                                    appendLine("  chmod 2771 /data/media/0/Android/data >/dev/null 2>&1 || true")
                                     if (resolvedUid > 0) {
-                                        appendLine("  chown -R \"$resolvedUid:ext_data_rw\" \"/data/media/0/Android/data/$pkg\" >/dev/null 2>&1 || chown -R \"$resolvedUid:media_rw\" \"/data/media/0/Android/data/$pkg\" >/dev/null 2>&1 || true")
+                                        appendLine("  chown -R \"$resolvedUid:ext_data_rw\" \"/data/media/0/Android/data/$pkg\" >/dev/null 2>&1 || chown -R \"$resolvedUid:1078\" \"/data/media/0/Android/data/$pkg\" >/dev/null 2>&1 || chown -R \"$resolvedUid:1023\" \"/data/media/0/Android/data/$pkg\" >/dev/null 2>&1 || true")
                                     } else {
-                                        appendLine("  chown -R media_rw:media_rw \"/data/media/0/Android/data/$pkg\" >/dev/null 2>&1 || true")
+                                        appendLine("  chown -R 1023:1023 \"/data/media/0/Android/data/$pkg\" >/dev/null 2>&1 || true")
                                     }
-                                    appendLine("  restorecon -RF \"/data/media/0/Android/data/$pkg\" >/dev/null 2>&1 || true")
+                                    appendLine("  find \"/data/media/0/Android/data/$pkg\" -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 \"/data/media/0/Android/data/$pkg\" >/dev/null 2>&1 || true")
+                                    appendLine("  find \"/data/media/0/Android/data/$pkg\" -type f -exec chmod 0660 {} + 2>/dev/null || true")
+                                    appendLine("  restorecon -RF \"/data/media/0/Android/data/$pkg\" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 \"/data/media/0/Android/data/$pkg\" >/dev/null 2>&1 || true")
                                     appendLine("fi")
                                     appendLine("if [ -d \"/data/media/0/Android/obb/$pkg\" ]; then")
-                                    appendLine("  chown -R media_rw:obb \"/data/media/0/Android/obb/$pkg\" >/dev/null 2>&1 || chown -R media_rw:media_rw \"/data/media/0/Android/obb/$pkg\" >/dev/null 2>&1 || true")
-                                    appendLine("  restorecon -RF \"/data/media/0/Android/obb/$pkg\" >/dev/null 2>&1 || true")
+                                    appendLine("  chown 1023:ext_obb_rw /data/media/0/Android/obb >/dev/null 2>&1 || chown 1023:1023 /data/media/0/Android/obb >/dev/null 2>&1 || true")
+                                    appendLine("  chmod 2771 /data/media/0/Android/obb >/dev/null 2>&1 || true")
+                                    if (resolvedUid > 0) {
+                                        appendLine("  chown -R \"$resolvedUid:ext_obb_rw\" \"/data/media/0/Android/obb/$pkg\" >/dev/null 2>&1 || chown -R 1023:obb \"/data/media/0/Android/obb/$pkg\" >/dev/null 2>&1 || chown -R 1023:1023 \"/data/media/0/Android/obb/$pkg\" >/dev/null 2>&1 || true")
+                                    } else {
+                                        appendLine("  chown -R 1023:ext_obb_rw \"/data/media/0/Android/obb/$pkg\" >/dev/null 2>&1 || chown -R 1023:obb \"/data/media/0/Android/obb/$pkg\" >/dev/null 2>&1 || chown -R 1023:1023 \"/data/media/0/Android/obb/$pkg\" >/dev/null 2>&1 || true")
+                                    }
+                                    appendLine("  find \"/data/media/0/Android/obb/$pkg\" -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 \"/data/media/0/Android/obb/$pkg\" >/dev/null 2>&1 || true")
+                                    appendLine("  find \"/data/media/0/Android/obb/$pkg\" -type f -exec chmod 0660 {} + 2>/dev/null || true")
+                                    appendLine("  restorecon -RF \"/data/media/0/Android/obb/$pkg\" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 \"/data/media/0/Android/obb/$pkg\" >/dev/null 2>&1 || true")
                                     appendLine("fi")
                                     appendLine("if [ -d \"/data/media/0/Android/media/$pkg\" ]; then")
-                                    appendLine("  chown -R media_rw:media_rw \"/data/media/0/Android/media/$pkg\" >/dev/null 2>&1 || true")
-                                    appendLine("  restorecon -RF \"/data/media/0/Android/media/$pkg\" >/dev/null 2>&1 || true")
+                                    if (resolvedUid > 0) {
+                                        appendLine("  chown -R \"$resolvedUid:1023\" \"/data/media/0/Android/media/$pkg\" >/dev/null 2>&1 || chown -R \"$resolvedUid:media_rw\" \"/data/media/0/Android/media/$pkg\" >/dev/null 2>&1 || chown -R 1023:1023 \"/data/media/0/Android/media/$pkg\" >/dev/null 2>&1 || true")
+                                    } else {
+                                        appendLine("  chown -R 1023:1023 \"/data/media/0/Android/media/$pkg\" >/dev/null 2>&1 || true")
+                                    }
+                                    appendLine("  find \"/data/media/0/Android/media/$pkg\" -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 \"/data/media/0/Android/media/$pkg\" >/dev/null 2>&1 || true")
+                                    appendLine("  find \"/data/media/0/Android/media/$pkg\" -type f -exec chmod 0660 {} + 2>/dev/null || true")
+                                    appendLine("  restorecon -RF \"/data/media/0/Android/media/$pkg\" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 \"/data/media/0/Android/media/$pkg\" >/dev/null 2>&1 || true")
                                     appendLine("fi")
                                     appendLine("am force-stop $pkgQ >/dev/null 2>&1 || true")
                                 }
-                                rootManager.runRootCommand(permScript, timeoutSeconds = 30)
+                                rootManager.runRootCommand(permScript, timeoutSeconds = 60)
                             } else {
                                 rootManager.runRootCommand("am force-stop $pkgQ >/dev/null 2>&1 || true", timeoutSeconds = 8)
                             }
@@ -1627,14 +2017,16 @@ class RootAppSsaidBackupManager(
                             }
 
                             successCount.incrementAndGet()
+                            onPackageResult(pkg, true)
                             val done = completedCount.incrementAndGet()
                             val apkNote = if (apkSkipped) " • APK up-to-date" else ""
                             onProgress(done, backups.size, backup.label, "✓ [$done/${backups.size}] Restored ${backup.label}$apkNote$permsNote$ssaidStatusNote")
                         } else {
                             failedCount.incrementAndGet()
+                            onPackageResult(pkg, false)
                             val done = completedCount.incrementAndGet()
                             val err = res.stdout.lines().firstOrNull { it.startsWith("ERR:") }?.removePrefix("ERR:")
-                                ?: res.stderr.take(100)
+                                ?: res.stderr.take(160)
                             onProgress(done, backups.size, backup.label, "✗ [$done/${backups.size}] Failed ${backup.label}: $err")
                         }
                     }
@@ -1654,6 +2046,7 @@ class RootAppSsaidBackupManager(
     fun startRestore(
         backups: List<AppSsaidBackupRecord>,
         options: AppSsaidRestoreOptions,
+        onSucceededPackages: (List<String>) -> Unit = {},
         onFinished: (Boolean, String) -> Unit
     ) {
         if (backups.isEmpty()) return
@@ -1669,9 +2062,13 @@ class RootAppSsaidBackupManager(
             val boostSession = runCatching { rootManager.boostTransferProcessPriority() }.getOrNull()
             try {
                 appendLog("⚡ Turbo Restore (3× parallel workers + smart APK skip) for ${backups.size} app(s)...")
+                val succeededPackages = java.util.Collections.synchronizedList(mutableListOf<String>())
                 val (successCount, failedCount, ssaidUpdatedCount) = restoreAppsBatchTurbo(
                     backups = backups,
-                    options = options
+                    options = options,
+                    onPackageResult = { pkgName, ok ->
+                        if (ok) succeededPackages.add(pkgName)
+                    }
                 ) { completed, total, label, logLine ->
                     _state.update {
                         it.copy(
@@ -1703,6 +2100,7 @@ class RootAppSsaidBackupManager(
                         lastError = if (failedCount > 0) "$failedCount app(s) failed to restore" else null
                     )
                 }
+                onSucceededPackages(succeededPackages.toList())
                 onFinished(failedCount == 0, summary)
             } catch (ce: CancellationException) {
                 _state.update {
@@ -1798,24 +2196,28 @@ class RootAppSsaidBackupManager(
                         val label = rawLabel.ifBlank { pkg }
                         val qPkg = rootManager.shellQuote(pkg)
 
+                        val (_, pmHealthUid) = getInstalledPackageVersionAndUid(pkg)
                         suspend fun inspectOnce(wasFixed: Boolean): AppRestoreHealthItem {
                             val inspectScript = """
                                 APK_CNT=${'$'}(pm path $qPkg 2>/dev/null | grep -c '^package:' || echo 0)
-                                EXP_UID=${'$'}(dumpsys package $qPkg 2>/dev/null | grep -m1 -E 'userId=|appId=' | sed 's/.*=\([0-9]*\).*/\1/')
+                                EXP_UID=${'$'}(dumpsys package $qPkg 2>/dev/null | grep -m1 -E 'userId=|appId=' | sed -E 's/.*(userId|appId)=([0-9]+).*/\2/' || echo '')
+                                if [ -z "${'$'}EXP_UID" ] || [ "${'$'}EXP_UID" = "0" ]; then EXP_UID=${if (pmHealthUid > 0) pmHealthUid else -1}; fi
                                 ACT_UID=-1
                                 ROOT_FILES=0
                                 SE_OK=0
                                 WAL_CNT=0
-                                if [ -d "/data/data/$pkg" ]; then
-                                    ACT_UID=${'$'}(stat -c '%u' "/data/data/$pkg" 2>/dev/null || echo -1)
-                                    if [ -n "${'$'}EXP_UID" ] && [ "${'$'}EXP_UID" != "0" ]; then
-                                        ROOT_FILES=${'$'}(find "/data/data/$pkg" -maxdepth 4 -user 0 2>/dev/null | wc -l | tr -d ' ')
+                                DATA_DIR="/data/user/0/$pkg"
+                                if [ ! -d "${'$'}DATA_DIR" ] && [ -d "/data/data/$pkg" ]; then DATA_DIR="/data/data/$pkg"; fi
+                                if [ -d "${'$'}DATA_DIR" ]; then
+                                    ACT_UID=${'$'}(stat -L -c '%u' "${'$'}DATA_DIR" 2>/dev/null || echo -1)
+                                    if [ -n "${'$'}EXP_UID" ] && [ "${'$'}EXP_UID" != "0" ] && [ "${'$'}EXP_UID" != "-1" ]; then
+                                        ROOT_FILES=${'$'}(find "${'$'}DATA_DIR" -maxdepth 4 -user 0 2>/dev/null | wc -l | tr -d ' ')
                                     fi
-                                    SE_CTX=${'$'}(ls -Zd "/data/data/$pkg" 2>/dev/null || true)
+                                    SE_CTX=${'$'}(ls -Zd "${'$'}DATA_DIR" 2>/dev/null || true)
                                     case "${'$'}SE_CTX" in
                                         *app_data_file*|*privapp_data_file*) SE_OK=1 ;;
                                     esac
-                                    WAL_CNT=${'$'}(find "/data/data/$pkg/databases" -maxdepth 2 \( -name '*-wal' -o -name '*-shm' \) 2>/dev/null | wc -l | tr -d ' ')
+                                    WAL_CNT=${'$'}(find "${'$'}DATA_DIR/databases" -maxdepth 2 \( -name '*-wal' -o -name '*-shm' \) 2>/dev/null | wc -l | tr -d ' ')
                                 fi
                                 PERM_CNT=${'$'}(dumpsys package $qPkg 2>/dev/null | grep -c 'granted=true' || echo 0)
                                 echo "HEALTH|${'$'}{APK_CNT:-0}|${'$'}{EXP_UID:--1}|${'$'}{ACT_UID:--1}|${'$'}{ROOT_FILES:-0}|${'$'}{SE_OK:-0}|${'$'}{WAL_CNT:-0}|${'$'}{PERM_CNT:-0}"
@@ -1824,7 +2226,7 @@ class RootAppSsaidBackupManager(
                             val line = res.stdout.lineSequence().lastOrNull { it.startsWith("HEALTH|") } ?: "HEALTH|0|-1|-1|0|0|0|0"
                             val p = line.split('|')
                             val apkCnt = p.getOrNull(1)?.trim()?.toIntOrNull() ?: 0
-                            val expUid = p.getOrNull(2)?.trim()?.toIntOrNull() ?: -1
+                            val expUid = (p.getOrNull(2)?.trim()?.toIntOrNull() ?: -1).let { if (it > 0) it else pmHealthUid }
                             val actUid = p.getOrNull(3)?.trim()?.toIntOrNull() ?: -1
                             val rootFiles = p.getOrNull(4)?.trim()?.toIntOrNull() ?: 0
                             val seOk = (p.getOrNull(5)?.trim()?.toIntOrNull() ?: 0) == 1
@@ -1851,7 +2253,7 @@ class RootAppSsaidBackupManager(
                                 )
                             }
                             if (!seOk) issues.add("SELinux context mismatch")
-                            if (walCnt > 0) issues.add("$walCnt stale SQLite -wal/-shm lock(s)")
+                            if (walCnt > 0) issues.add("$walCnt active SQLite -wal/-shm journal(s)")
 
                             val status = when {
                                 issues.isNotEmpty() -> AppHealthStatus.NEEDS_ATTENTION
@@ -1860,7 +2262,7 @@ class RootAppSsaidBackupManager(
                             }
                             val summary = when {
                                 issues.isNotEmpty() -> issues.joinToString(" • ")
-                                wasFixed -> "Repaired UID ($expUid), SELinux & SQLite locks • Ready to launch"
+                                wasFixed -> "Repaired UID ($expUid), SELinux & WAL checkpoint • Ready to launch"
                                 else -> "APK ($apkCnt split${if (apkCnt == 1) "" else "s"}) • UID $expUid • SELinux OK • $permCnt perms"
                             }
 
@@ -1895,14 +2297,30 @@ class RootAppSsaidBackupManager(
                         val fixScript = buildString {
                             appendLine("am force-stop $qPkg >/dev/null 2>&1 || true")
                             if (uidVal > 0) {
-                                appendLine("if [ -d \"/data/data/$pkg\" ]; then")
-                                appendLine("  find \"/data/data/$pkg/databases\" -maxdepth 2 \\( -name '*-wal' -o -name '*-shm' \\) -delete 2>/dev/null || true")
-                                appendLine("  chown -R $uidVal:$uidVal \"/data/data/$pkg\" >/dev/null 2>&1 || true")
-                                appendLine("  restorecon -RF \"/data/data/$pkg\" >/dev/null 2>&1 || true")
+                                appendLine("DATA_DIR=\"/data/user/0/$pkg\"")
+                                appendLine("if [ ! -d \"\${DATA_DIR}\" ] && [ -d \"/data/data/$pkg\" ]; then DATA_DIR=\"/data/data/$pkg\"; fi")
+                                appendLine("if [ -d \"\${DATA_DIR}\" ]; then")
+                                appendLine("  if command -v sqlite3 >/dev/null 2>&1 && [ -d \"\${DATA_DIR}/databases\" ]; then")
+                                appendLine("    find \"\${DATA_DIR}/databases\" -maxdepth 2 -type f -name '*.db' 2>/dev/null | while IFS= read -r db; do")
+                                appendLine("      sqlite3 \"\${db}\" 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null 2>&1 || true")
+                                appendLine("    done")
+                                appendLine("  fi")
+                                appendLine("  CE_CTX=\$(ls -Zd \"\${DATA_DIR}\" 2>/dev/null | awk '{print \$1}')")
+                                appendLine("  chown -R $uidVal:$uidVal \"\${DATA_DIR}\" >/dev/null 2>&1 || true")
+                                appendLine("  if [ -n \"\${CE_CTX}\" ] && echo \"\${CE_CTX}\" | grep -qE 'app_data_file|privapp_data_file'; then")
+                                appendLine("    chcon -R \"\${CE_CTX}\" \"\${DATA_DIR}\" >/dev/null 2>&1 || restorecon -RF \"\${DATA_DIR}\" >/dev/null 2>&1 || true")
+                                appendLine("  else")
+                                appendLine("    restorecon -RF \"\${DATA_DIR}\" >/dev/null 2>&1 || true")
+                                appendLine("  fi")
                                 appendLine("fi")
                                 appendLine("if [ -d \"/data/user_de/0/$pkg\" ]; then")
+                                appendLine("  DE_CTX=\$(ls -Zd \"/data/user_de/0/$pkg\" 2>/dev/null | awk '{print \$1}')")
                                 appendLine("  chown -R $uidVal:$uidVal \"/data/user_de/0/$pkg\" >/dev/null 2>&1 || true")
-                                appendLine("  restorecon -RF \"/data/user_de/0/$pkg\" >/dev/null 2>&1 || true")
+                                appendLine("  if [ -n \"\${DE_CTX}\" ] && echo \"\${DE_CTX}\" | grep -qE 'app_data_file|privapp_data_file'; then")
+                                appendLine("    chcon -R \"\${DE_CTX}\" \"/data/user_de/0/$pkg\" >/dev/null 2>&1 || restorecon -RF \"/data/user_de/0/$pkg\" >/dev/null 2>&1 || true")
+                                appendLine("  else")
+                                appendLine("    restorecon -RF \"/data/user_de/0/$pkg\" >/dev/null 2>&1 || true")
+                                appendLine("  fi")
                                 appendLine("fi")
                             }
                             appendLine("dumpsys deviceidle whitelist +$qPkg >/dev/null 2>&1 || true")

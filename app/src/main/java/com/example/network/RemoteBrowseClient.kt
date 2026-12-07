@@ -323,6 +323,17 @@ class RemoteBrowseClient(
                             )
                         )
                         emit(SessionStatus.ACTIVE, 0L, null)
+                    } else {
+                        val detail = (finalized as? FinalizationResult.ChecksumMismatch)?.let {
+                            "SHA-256 mismatch (expected ${it.expected.take(12)}, got ${it.actual.take(12)})"
+                        } ?: "Finalization failed"
+                        progressList[idx] = progressList[idx].copy(
+                            bytesPerSecond = 0L,
+                            status = FileTransferStatus.FAILED,
+                            stageLabel = "Failed",
+                            errorMessage = detail
+                        )
+                        emit(SessionStatus.ACTIVE, 0L, null)
                     }
                 }
             } catch (_: CancellationException) {

@@ -520,8 +520,13 @@ class PartialStorageManager(
         val useLocalPulseSubfolder = saveLocationMode == SaveLocationMode.DOWNLOADS_LOCALPULSE
         var cleanupDestOnMismatch: (() -> Unit)? = null
 
-        // Optional zero-FUSE root write path in Normal Mode (bypassing SAF / MediaStore / FUSE)
-        if (saveLocationMode != SaveLocationMode.CUSTOM_SAF && useRootWriteProvider() && rootManager != null) {
+        val needsRootSpecial = subDirs.firstOrNull().equals("Android", ignoreCase = true) &&
+            (subDirs.getOrNull(1).equals("data", ignoreCase = true) || subDirs.getOrNull(1).equals("obb", ignoreCase = true))
+
+        fun trySaveViaRoot(): FinalizationResult? {
+            if (saveLocationMode == SaveLocationMode.CUSTOM_SAF || rootManager == null || !useRootWriteProvider()) {
+                return null
+            }
             if (needsDigest && expectedSha256 != null) {
                 val actualSha = NetworkUtils.computeSha256(partFile)
                 if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
@@ -544,25 +549,29 @@ class PartialStorageManager(
                 targetDirPath = targetDirPath,
                 fileName = safeName,
                 lastModifiedMs = lastModified
-            )
-            if (savedViaRoot != null) {
-                runCatching {
-                    MediaScannerConnection.scanFile(
-                        context,
-                        arrayOf(savedViaRoot),
-                        arrayOf(mimeType.ifBlank { "application/octet-stream" }),
-                        null
-                    )
-                }
-                lock.withLock {
-                    partFile.delete()
-                    metaFileForKey(stagingKey).delete()
-                }
-                return FinalizationResult.Success(
-                    savedLocation = savedViaRoot,
-                    verifiedSha256 = needsDigest || alreadyVerified
+            ) ?: return null
+
+            runCatching {
+                MediaScannerConnection.scanFile(
+                    context,
+                    arrayOf(savedViaRoot),
+                    arrayOf(mimeType.ifBlank { "application/octet-stream" }),
+                    null
                 )
             }
+            lock.withLock {
+                partFile.delete()
+                metaFileForKey(stagingKey).delete()
+            }
+            return FinalizationResult.Success(
+                savedLocation = savedViaRoot,
+                verifiedSha256 = needsDigest || alreadyVerified
+            )
+        }
+
+        val hasAllFilesAccess = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
+        if (needsRootSpecial && !hasAllFilesAccess) {
+            trySaveViaRoot()?.let { return it }
         }
 
         val savedLocation = if (saveLocationMode == SaveLocationMode.CUSTOM_SAF && !customSafTreeUri.isNullOrBlank()) {
@@ -594,18 +603,23 @@ class PartialStorageManager(
                 loc
             }
         } else {
-            val (loc, cleaner) = copyPartToDownloads(
-                partFile = partFile,
-                subDirs = subDirs,
-                fileName = safeName,
-                mimeType = mimeType,
-                includeLocalPulseFolder = useLocalPulseSubfolder,
-                digest = digest,
-                lastModified = lastModified,
-                overwriteExisting = overwriteExisting
-            )
-            cleanupDestOnMismatch = cleaner
-            loc
+            try {
+                val (loc, cleaner) = copyPartToDownloads(
+                    partFile = partFile,
+                    subDirs = subDirs,
+                    fileName = safeName,
+                    mimeType = mimeType,
+                    includeLocalPulseFolder = useLocalPulseSubfolder,
+                    digest = digest,
+                    lastModified = lastModified,
+                    overwriteExisting = overwriteExisting
+                )
+                cleanupDestOnMismatch = cleaner
+                loc
+            } catch (normalErr: Exception) {
+                trySaveViaRoot()?.let { return it }
+                throw normalErr
+            }
         }
 
         val finalVerified = if (needsDigest && digest != null) {

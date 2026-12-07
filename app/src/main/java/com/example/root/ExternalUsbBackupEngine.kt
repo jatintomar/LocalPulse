@@ -297,6 +297,10 @@ class ExternalUsbBackupEngine(
                 if [ -d "${'$'}snap/whatsapp_media" ] && [ -n "${'$'}(ls -A "${'$'}snap/whatsapp_media" 2>/dev/null)" ]; then
                     WA_KB=${'$'}(du -sk "${'$'}snap/whatsapp_media" 2>/dev/null | awk '{print $1}')
                 fi
+                if [ -d "${'$'}snap/whatsapp_business_media" ] && [ -n "${'$'}(ls -A "${'$'}snap/whatsapp_business_media" 2>/dev/null)" ]; then
+                    WAB_KB=${'$'}(du -sk "${'$'}snap/whatsapp_business_media" 2>/dev/null | awk '{print $1}')
+                    WA_KB=${'$'}((${'$'}{WA_KB:-0} + ${'$'}{WAB_KB:-0}))
+                fi
                 AD_KB=0
                 if [ -d "${'$'}snap/android_data" ] && [ -n "${'$'}(ls -A "${'$'}snap/android_data" 2>/dev/null)" ]; then
                     AD_KB=${'$'}(du -sk "${'$'}snap/android_data" 2>/dev/null | awk '{print $1}')
@@ -506,6 +510,20 @@ class ExternalUsbBackupEngine(
                             )
                         )
                     }
+                    val waBizSrc = rootManager.runRootCommand(
+                        "if [ -d '/data/media/0/Android/media/com.whatsapp.w4b/WhatsApp Business' ]; then echo '/data/media/0/Android/media/com.whatsapp.w4b/WhatsApp Business'; elif [ -d '/data/media/0/WhatsApp Business' ]; then echo '/data/media/0/WhatsApp Business'; fi",
+                        timeoutSeconds = 6
+                    ).stdout.trim()
+                    if (waBizSrc.isNotEmpty()) {
+                        copyTasks.add(
+                            CopyDirTask(
+                                srcPath = waBizSrc,
+                                dstPath = "$snapshotDir/whatsapp_business_media",
+                                excludes = emptyList(),
+                                label = "WhatsApp Business Media"
+                            )
+                        )
+                    }
                 }
 
                 if (options.includeAndroidDataAndObb) {
@@ -527,14 +545,15 @@ class ExternalUsbBackupEngine(
                     )
                 }
 
-                // Ensure WhatsApp app itself is included if includeWhatsAppFull is checked and installed
+                // Ensure WhatsApp / WhatsApp Business apps themselves are included if includeWhatsAppFull is checked and installed
                 val appsToBackup = LinkedHashMap<String, InstalledAppSsaidInfo>()
                 options.selectedApps.forEach { appsToBackup[it.packageName] = it }
-                if (options.includeWhatsAppFull && !appsToBackup.containsKey("com.whatsapp")) {
-                    val installedWa = appBackupManager.listInstalledAppsWithSsaid()
-                        .firstOrNull { it.packageName == "com.whatsapp" }
-                    if (installedWa != null) {
-                        appsToBackup["com.whatsapp"] = installedWa
+                if (options.includeWhatsAppFull) {
+                    val missingWaPkgs = listOf("com.whatsapp", "com.whatsapp.w4b").filter { !appsToBackup.containsKey(it) }
+                    if (missingWaPkgs.isNotEmpty()) {
+                        appBackupManager.listInstalledAppsWithSsaid()
+                            .filter { it.packageName in missingWaPkgs }
+                            .forEach { appsToBackup[it.packageName] = it }
                     }
                 }
 
@@ -747,6 +766,23 @@ class ExternalUsbBackupEngine(
                         )
                     )
                     pathsToFixPermissions.add("/data/media/0/Android/media/com.whatsapp")
+
+                    val waBizSrcCheck = rootManager.runRootCommand(
+                        "if [ -d ${rootManager.shellQuote("$snapDir/whatsapp_business_media")} ]; then echo YES; fi",
+                        timeoutSeconds = 6
+                    ).stdout
+                    if (waBizSrcCheck.contains("YES")) {
+                        val waBizDst = "/data/media/0/Android/media/com.whatsapp.w4b/WhatsApp Business"
+                        restoreTasks.add(
+                            CopyDirTask(
+                                srcPath = "$snapDir/whatsapp_business_media",
+                                dstPath = waBizDst,
+                                excludes = emptyList(),
+                                label = "WhatsApp Business Media"
+                            )
+                        )
+                        pathsToFixPermissions.add("/data/media/0/Android/media/com.whatsapp.w4b")
+                    }
                 }
 
                 if (selection.restoreAndroidDataAndObb) {
@@ -766,13 +802,47 @@ class ExternalUsbBackupEngine(
                             label = "Android/obb"
                         )
                     )
+                    pathsToFixPermissions.add("/data/media/0/Android/data")
+                    pathsToFixPermissions.add("/data/media/0/Android/obb")
                 }
 
                 val totalUnits = restoreTasks.size + selection.selectedApps.size
                 val completedUnits = AtomicInteger(0)
                 _state.update { it.copy(totalItems = totalUnits.coerceAtLeast(1)) }
 
-                // 1) Restore selected storage folders/files + WhatsApp Media + Android/data
+                // 1) Restore selected Apps + Data + SSAID FIRST so new UIDs exist before Android/{data,obb,media} permission repair!
+                var appsOk = 0
+                var appsFailed = 0
+                var ssaidCount = 0
+                if (selection.selectedApps.isNotEmpty()) {
+                    appendLog("Restoring ${selection.selectedApps.size} app(s) + SSAID (3× parallel workers)...", phase = "Restoring Apps + SSAID")
+                    val (okCnt, failCnt, ssaidCnt) = appBackupManager.restoreAppsBatchTurbo(
+                        backups = selection.selectedApps,
+                        options = selection.appRestoreOptions
+                    ) { completed, _, label, logLine ->
+                        completedUnits.set(completed)
+                        _state.update {
+                            it.copy(
+                                completedItems = completed,
+                                currentItemLabel = "Restoring $label..."
+                            )
+                        }
+                        if (!logLine.isNullOrBlank()) appendLog(logLine)
+                    }
+                    appsOk = okCnt
+                    appsFailed = failCnt
+                    ssaidCount = ssaidCnt
+                    completedUnits.set(selection.selectedApps.size)
+                }
+
+                if (selection.restoreWhatsAppMedia || selection.restoreAndroidDataAndObb) {
+                    rootManager.runRootCommand(
+                        "am force-stop com.whatsapp >/dev/null 2>&1 || true; am force-stop com.whatsapp.w4b >/dev/null 2>&1 || true",
+                        timeoutSeconds = 6
+                    )
+                }
+
+                // 2) Restore selected storage folders/files + WhatsApp Media + Android/data & OBB
                 for (task in restoreTasks) {
                     if (cancelled || !isActive) throw CancellationException("Cancelled")
                     appendLog("Restoring ${task.label} ← USB SSD...", phase = "Restoring ${task.label}")
@@ -798,40 +868,14 @@ class ExternalUsbBackupEngine(
                     appendLog("✓ Restored ${task.label}: ${res.copiedFiles} file(s)$skipNote")
                 }
 
-                // Fix media_rw ownership & SELinux contexts on restored storage folders
+                // Fix media_rw ownership, POSIX 2770/0660 group-write bits, Android/data/obb/media UIDs & MediaStore index
                 if (pathsToFixPermissions.isNotEmpty()) {
-                    appendLog("Fixing storage permissions & MediaStore index...", phase = "Applying Permissions")
-                    val quotedPaths = pathsToFixPermissions.joinToString(" ") { rootManager.shellQuote(it) }
-                    rootManager.runRootCommand(
-                        "for p in $quotedPaths; do [ -e \"\${p}\" ] && chown -R media_rw:media_rw \"\${p}\" >/dev/null 2>&1 && restorecon -RF \"\${p}\" >/dev/null 2>&1 || true; done",
-                        timeoutSeconds = 40
-                    )
-                    val scanPaths = pathsToFixPermissions.map { rootManager.toEmulatedStoragePath(it) }.toTypedArray()
-                    runCatching { MediaScannerConnection.scanFile(context, scanPaths, null, null) }
-                }
-
-                // 2) Restore selected Apps + Data + SSAID via parallel 3-worker Turbo engine!
-                var appsOk = 0
-                var appsFailed = 0
-                var ssaidCount = 0
-                if (selection.selectedApps.isNotEmpty()) {
-                    appendLog("Restoring ${selection.selectedApps.size} app(s) + SSAID (3× parallel workers)...", phase = "Restoring Apps + SSAID")
-                    val baseCompleted = completedUnits.get()
-                    val (okCnt, failCnt, ssaidCnt) = appBackupManager.restoreAppsBatchTurbo(
-                        backups = selection.selectedApps,
-                        options = selection.appRestoreOptions
-                    ) { completed, _, label, logLine ->
-                        _state.update {
-                            it.copy(
-                                completedItems = baseCompleted + completed,
-                                currentItemLabel = "Restoring $label..."
-                            )
-                        }
-                        if (!logLine.isNullOrBlank()) appendLog(logLine)
+                    appendLog("Fixing storage permissions (2770/0660), UIDs & MediaStore index...", phase = "Applying Permissions")
+                    val relPaths = pathsToFixPermissions.map {
+                        it.removePrefix("/data/media/0/").removePrefix("/storage/emulated/0/").trimStart('/')
                     }
-                    appsOk = okCnt
-                    appsFailed = failCnt
-                    ssaidCount = ssaidCnt
+                    rootManager.repairInternalStoragePermissions(relativePaths = relPaths, baseRoot = "/data/media/0")
+                    rootManager.scanRestoredPathsWithMediaStore(pathsToFixPermissions)
                 }
 
                 rootManager.runRootCommand("sync", timeoutSeconds = 20)
@@ -1056,10 +1100,15 @@ class ExternalUsbBackupEngine(
                             val b64 = Base64.encodeToString(paths.joinToString("\n").toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
                             val cmd = """
                                 echo '$b64' | base64 -d > '$listPath'
-                                (cd $srcQ && tar -cf - -T '$listPath' 2>/dev/null) | tar -$tarFlags - -C $dstQ 2>/dev/null || true
+                                (cd $srcQ && tar -cf - -T '$listPath') | tar -$tarFlags - -C $dstQ
+                                EC=${'$'}?
                                 rm -f '$listPath'
+                                exit ${'$'}EC
                             """.trimIndent()
-                            rootManager.runRootCommand(cmd, timeoutSeconds = 240)
+                            val res = rootManager.runRootCommand(cmd, timeoutSeconds = 240)
+                            if (res.exitCode != 0 && !cancelled) {
+                                throw IllegalStateException("USB root batch copy failed (exit ${res.exitCode})")
+                            }
                             copiedFiles.addAndGet(paths.size)
                             copiedBytes.addAndGet(batchByteSize)
                             onBytes(batchByteSize)
@@ -1180,8 +1229,11 @@ class ExternalUsbBackupEngine(
                 }
             }
         } finally {
-            runCatching { proc.waitFor() }
+            val exitCode = runCatching { proc.waitFor() }.getOrDefault(-1)
             runCatching { proc.destroy() }
+            if (exitCode != 0 && !cancelled) {
+                throw IllegalStateException("USB root file copy failed ($exitCode) for $srcFile")
+            }
         }
     }
 

@@ -334,6 +334,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private val _isRestoringLocalPulse = MutableStateFlow(false)
     val isRestoringLocalPulse: StateFlow<Boolean> = _isRestoringLocalPulse.asStateFlow()
 
+    private val _isRepairingStoragePermissions = MutableStateFlow(false)
+    val isRepairingStoragePermissions: StateFlow<Boolean> = _isRepairingStoragePermissions.asStateFlow()
+
     private val _cloneVerificationReport = MutableStateFlow<CloneVerificationReport?>(null)
     val cloneVerificationReport: StateFlow<CloneVerificationReport?> = _cloneVerificationReport.asStateFlow()
 
@@ -2190,6 +2193,33 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun repairRestoredStoragePermissions() {
+        if (_isRepairingStoragePermissions.value) return
+        viewModelScope.launch {
+            _isRepairingStoragePermissions.value = true
+            emitMessage("Repairing storage FUSE permissions (2770/0660), app UIDs & SELinux...")
+            val (ok, msg) = rootTurboManager.repairInternalStoragePermissions(
+                relativePaths = emptyList(),
+                baseRoot = "/data/media/0"
+            )
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                rootTurboManager.scanRestoredPathsWithMediaStore(
+                    listOf(
+                        "/storage/emulated/0/SwiftBackup",
+                        "/storage/emulated/0/Android/media/com.whatsapp",
+                        "/storage/emulated/0/Android/media/com.whatsapp.w4b",
+                        "/storage/emulated/0/WhatsApp",
+                        "/storage/emulated/0/WhatsApp Business",
+                        "/storage/emulated/0/LocalPulse",
+                        "/storage/emulated/0/Download/LocalPulse"
+                    )
+                )
+            }
+            _isRepairingStoragePermissions.value = false
+            emitMessage(if (ok) msg else "Permission repair error: $msg")
+        }
+    }
+
     fun verifyCloneIntegrityReport() {
         viewModelScope.launch {
             _isVerifyingClone.value = true
@@ -2751,13 +2781,24 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         deleteLocalCopyAfterRestore: Boolean = false
     ) {
         if (backups.isEmpty()) return
-        appSsaidBackupManager.startRestore(backups, options) { ok, summary ->
-            if (ok && deleteLocalCopyAfterRestore) {
+        var succeededPackages: List<String> = emptyList()
+        appSsaidBackupManager.startRestore(
+            backups = backups,
+            options = options,
+            onSucceededPackages = { succeededPackages = it }
+        ) { ok, summary ->
+            if (deleteLocalCopyAfterRestore && succeededPackages.isNotEmpty()) {
+                val toDelete = succeededPackages
                 viewModelScope.launch {
-                    backups.forEach { runCatching { appSsaidBackupManager.deleteBackup(it.packageName) } }
+                    toDelete.forEach { pkg -> runCatching { appSsaidBackupManager.deleteBackup(pkg) } }
                     loadSsaidBackups()
                     loadSsaidInstalledApps()
-                    emitMessage("$summary (cleaned up temp backup on this phone)")
+                    val note = if (ok) {
+                        "$summary (cleaned up temp backup on this phone)"
+                    } else {
+                        "$summary (kept failed app backup(s) for retry)"
+                    }
+                    emitMessage(note)
                 }
             } else {
                 emitMessage(summary)

@@ -253,6 +253,7 @@ private fun LocalPulseApp(
     val isRunningAppHealthCheck by viewModel.isRunningAppHealthCheck.collectAsStateWithLifecycle()
     val localPulseRestoreStatus by viewModel.localPulseRestoreStatus.collectAsStateWithLifecycle()
     val isRestoringLocalPulse by viewModel.isRestoringLocalPulse.collectAsStateWithLifecycle()
+    val isRepairingStoragePermissions by viewModel.isRepairingStoragePermissions.collectAsStateWithLifecycle()
     val cloneVerificationReport by viewModel.cloneVerificationReport.collectAsStateWithLifecycle()
     val isVerifyingClone by viewModel.isVerifyingClone.collectAsStateWithLifecycle()
     val storageCleanupResult by viewModel.storageCleanupScanResult.collectAsStateWithLifecycle()
@@ -775,6 +776,8 @@ private fun LocalPulseApp(
                             },
                             onRestoreFromLocalPulse = viewModel::restoreFromLocalPulseFolder,
                             onRefreshLocalPulseRestoreStatus = viewModel::refreshLocalPulseRestoreStatus,
+                            isRepairingStoragePermissions = isRepairingStoragePermissions,
+                            onRepairStoragePermissions = viewModel::repairRestoredStoragePermissions,
                             onVerifyCloneIntegrity = viewModel::verifyCloneIntegrityReport,
                             downloadsDir = downloadsDir,
                             storageRootDir = storageRootDir,

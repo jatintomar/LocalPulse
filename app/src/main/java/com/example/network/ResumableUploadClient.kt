@@ -53,6 +53,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
@@ -153,7 +154,8 @@ class ResumableUploadClient(
             primaryLabel = primaryLinkLabel,
             secondaryLabel = secondaryLinkLabel
         )
-        val rootFastPathActive = settings.useRootInNormalMode && rootManager != null
+        val hasRootItems = items.any { it.uriString?.startsWith("root:") == true }
+        val rootFastPathActive = rootManager != null && (settings.useRootInNormalMode || hasRootItems)
 
         if (cleanSecondaryIp != null && rootManager != null) {
             runCatching { rootManager.applyDualPathPolicyRouting(target.ip, cleanSecondaryIp) }
@@ -295,10 +297,12 @@ class ResumableUploadClient(
         }
 
         try {
-            // 1. Fast-Start Fingerprinting (eliminates multi-second/minute upfront hashing wait on big files!)
-            //    - Computes <5ms quickHash (size + first/last 64KB) for every file
-            //    - Computes full SHA-256 upfront ONLY for small files (<= 16 MB) when verifySha256 is enabled
-            emitThrottled(SessionStatus.PREPARING, banner = "Preparing fast-start fingerprints...", force = true)
+            // 1. Adaptive Parallel + Batched Fast-Start Fingerprinting:
+            //    - Never spawns per-file `su` shells (eliminates 30-min hang on huge Android/data folders like WhatsApp)
+            //    - Huge batches (>250 files) start in <1s using fast metadata / parallel quickHash
+            //    - Small/medium root batches use 120-path batched sha256sum; normal files hash in parallel (4 workers)
+            emitThrottled(SessionStatus.PREPARING, banner = "Preparing fast-start fingerprints (0/${items.size})...", force = true)
+            val activeItems = ArrayList<SelectedTransferItem>(items.size)
             for (item in items) {
                 ensureNotStopped()
                 if (cancelledFileIds.contains(item.id)) {
@@ -308,21 +312,120 @@ class ResumableUploadClient(
                         stageLabel = "Cancelled",
                         errorMessage = "Cancelled by user"
                     )
-                    continue
+                } else {
+                    activeItems.add(item)
                 }
-                val qh = computeItemQuickHash(item)
-                if (qh != null) quickHashCache[item.id] = qh
-                if (settings.verifySha256 && item.size <= FAST_FULL_HASH_THRESHOLD_BYTES) {
-                    progressMap[item.id] = progressMap[item.id]!!.copy(
-                        status = FileTransferStatus.HASHING,
-                        stageLabel = "Hashing"
-                    )
-                    val sha = computeItemSha256(item)
-                    if (sha != null) shaCache[item.id] = sha
-                    progressMap[item.id] = progressMap[item.id]!!.copy(
-                        status = FileTransferStatus.QUEUED,
-                        stageLabel = null
-                    )
+            }
+
+            fun isRootBackedItem(it: SelectedTransferItem): Boolean {
+                val u = it.uriString ?: return false
+                if (u.startsWith("root:")) return true
+                if (u.startsWith("file:")) {
+                    val path = Uri.parse(u).path ?: return false
+                    return !java.io.File(path).canRead()
+                }
+                return false
+            }
+
+            val totalActive = activeItems.size.coerceAtLeast(1)
+            val fingerprintedCount = AtomicInteger(0)
+            val isHugeTransfer = activeItems.size > ROOT_BATCH_PREHASH_MAX_COUNT
+
+            if (isHugeTransfer) {
+                val normalQuickTargets = ArrayList<SelectedTransferItem>()
+                for (item in activeItems) {
+                    if (isRootBackedItem(item) || activeItems.size > PARALLEL_QUICKHASH_MAX_FILES) {
+                        quickHashCache[item.id] = "m:${item.size}:${item.lastModified ?: 0L}"
+                        fingerprintedCount.incrementAndGet()
+                    } else {
+                        normalQuickTargets.add(item)
+                    }
+                }
+                if (normalQuickTargets.isNotEmpty()) {
+                    val hashSem = Semaphore(4)
+                    coroutineScope {
+                        normalQuickTargets.map { item ->
+                            async(Dispatchers.IO) {
+                                hashSem.withPermit {
+                                    ensureNotStopped()
+                                    val qh = computeItemQuickHash(item)
+                                    if (qh != null) quickHashCache[item.id] = qh
+                                    val done = fingerprintedCount.incrementAndGet()
+                                    emitThrottled(
+                                        SessionStatus.PREPARING,
+                                        banner = "Preparing fast-start fingerprints ($done/$totalActive)...",
+                                        force = false
+                                    )
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                }
+            } else {
+                val rootBatchItems = ArrayList<SelectedTransferItem>()
+                val normalItems = ArrayList<SelectedTransferItem>()
+                for (item in activeItems) {
+                    if (isRootBackedItem(item)) rootBatchItems.add(item) else normalItems.add(item)
+                }
+
+                if (rootBatchItems.isNotEmpty()) {
+                    if (settings.verifySha256 && rootManager != null) {
+                        val shaTargets = rootBatchItems.filter { it.size <= FAST_FULL_HASH_THRESHOLD_BYTES }
+                        val pathByItemId = LinkedHashMap<String, String>(shaTargets.size)
+                        for (it in shaTargets) {
+                            val p = it.uriString?.let { s -> Uri.parse(s).path }
+                            if (!p.isNullOrBlank()) pathByItemId[it.id] = p
+                        }
+                        val baseDone = fingerprintedCount.get()
+                        val shaMap = rootManager.computeRootSha256Batch(pathByItemId.values.toList()) { chunkDone ->
+                            emitThrottled(
+                                SessionStatus.PREPARING,
+                                banner = "Preparing fast-start fingerprints (${baseDone + chunkDone}/$totalActive)...",
+                                force = false
+                            )
+                        }
+                        for (item in rootBatchItems) {
+                            val p = pathByItemId[item.id]
+                            val sha = p?.let { shaMap[it] ?: shaMap[rootManager.toRootStoragePath(it)] }
+                            if (sha != null) {
+                                shaCache[item.id] = sha
+                                quickHashCache[item.id] = sha.take(32)
+                            } else {
+                                quickHashCache[item.id] = "r:${item.size}:${item.lastModified ?: 0L}"
+                            }
+                            fingerprintedCount.incrementAndGet()
+                        }
+                    } else {
+                        for (item in rootBatchItems) {
+                            quickHashCache[item.id] = "r:${item.size}:${item.lastModified ?: 0L}"
+                            fingerprintedCount.incrementAndGet()
+                        }
+                    }
+                }
+
+                if (normalItems.isNotEmpty()) {
+                    val hashSem = Semaphore(4)
+                    coroutineScope {
+                        normalItems.map { item ->
+                            async(Dispatchers.IO) {
+                                hashSem.withPermit {
+                                    ensureNotStopped()
+                                    val qh = computeItemQuickHash(item)
+                                    if (qh != null) quickHashCache[item.id] = qh
+                                    if (settings.verifySha256 && item.size <= FAST_FULL_HASH_THRESHOLD_BYTES) {
+                                        val sha = computeItemSha256(item)
+                                        if (sha != null) shaCache[item.id] = sha
+                                    }
+                                    val done = fingerprintedCount.incrementAndGet()
+                                    emitThrottled(
+                                        SessionStatus.PREPARING,
+                                        banner = "Preparing fast-start fingerprints ($done/$totalActive)...",
+                                        force = false
+                                    )
+                                }
+                            }
+                        }.awaitAll()
+                    }
                 }
             }
 
@@ -456,37 +559,42 @@ class ResumableUploadClient(
                 }
                 transportLabelRef.set(baseLabel)
                 val batchedChunks = eligibleForBatch.chunked(350)
+                val verifiedShaIds = if (settings.verifySha256) shaCache.keys.toSet() else emptySet()
+                val batchSemaphore = Semaphore(2)
                 coroutineScope {
                     batchedChunks.mapIndexed { idx, batch ->
                         async(Dispatchers.IO) {
-                            val (chosenIp, _) = multipathScheduler.acquireNextPath()
-                            val batchStartMs = System.currentTimeMillis()
-                            try {
-                                val ok = uploadSmallFileBatch(
-                                    targetIp = chosenIp,
-                                    targetPort = target.port,
-                                    targetAlias = target.alias,
-                                    targetFingerprint = target.fingerprint,
-                                    scheme = scheme,
-                                    sessionId = negotiatedSessionId,
-                                    batch = batch,
-                                    tokens = prepareResponse.files,
-                                    progressMap = progressMap,
-                                    fileSpeeds = fileSpeeds,
-                                    speedKey = "__batch_$idx",
-                                    useRootZeroFuse = rootFastPathActive,
-                                    onEmit = { st, banner, force -> emitThrottled(st, banner, force) },
-                                    onFileCompleted = onFileCompleted
-                                )
-                                val elapsedMs = (System.currentTimeMillis() - batchStartMs).coerceAtLeast(1L)
-                                if (ok) {
-                                    multipathScheduler.recordSuccess(chosenIp, batch.sumOf { it.size }, elapsedMs, elapsedMs / 4)
-                                    persistCheckpoint(SessionStatus.ACTIVE)
-                                } else {
-                                    multipathScheduler.recordFailure(chosenIp, "batch stream failed")
+                            batchSemaphore.withPermit {
+                                val (chosenIp, _) = multipathScheduler.acquireNextPath()
+                                val batchStartMs = System.currentTimeMillis()
+                                try {
+                                    val ok = uploadSmallFileBatch(
+                                        targetIp = chosenIp,
+                                        targetPort = target.port,
+                                        targetAlias = target.alias,
+                                        targetFingerprint = target.fingerprint,
+                                        scheme = scheme,
+                                        sessionId = negotiatedSessionId,
+                                        batch = batch,
+                                        tokens = prepareResponse.files,
+                                        verifiedShaIds = verifiedShaIds,
+                                        progressMap = progressMap,
+                                        fileSpeeds = fileSpeeds,
+                                        speedKey = "__batch_$idx",
+                                        useRootZeroFuse = rootFastPathActive,
+                                        onEmit = { st, banner, force -> emitThrottled(st, banner, force) },
+                                        onFileCompleted = onFileCompleted
+                                    )
+                                    val elapsedMs = (System.currentTimeMillis() - batchStartMs).coerceAtLeast(1L)
+                                    if (ok) {
+                                        multipathScheduler.recordSuccess(chosenIp, batch.sumOf { it.size }, elapsedMs, elapsedMs / 4)
+                                        persistCheckpoint(SessionStatus.ACTIVE)
+                                    } else {
+                                        multipathScheduler.recordFailure(chosenIp, "batch stream failed")
+                                    }
+                                } finally {
+                                    multipathScheduler.releasePath(chosenIp)
                                 }
-                            } finally {
-                                multipathScheduler.releasePath(chosenIp)
                             }
                         }
                     }.awaitAll()
@@ -1204,29 +1312,31 @@ class ResumableUploadClient(
         }
     }
 
+    private fun isProtectedRootPath(path: String?): Boolean {
+        if (path.isNullOrBlank()) return false
+        val norm = path.replace('\\', '/')
+        return norm.contains("/Android/data", ignoreCase = true) ||
+            norm.startsWith("Android/data", ignoreCase = true) ||
+            norm.contains("/Android/obb", ignoreCase = true) ||
+            norm.startsWith("Android/obb", ignoreCase = true) ||
+            norm.startsWith("/data/")
+    }
+
     private fun openItemStream(item: SelectedTransferItem, offset: Long = 0L): InputStream {
         if (item.textContent != null) {
             return ByteArrayInputStream(item.textContent.toByteArray(Charsets.UTF_8))
         }
         val uriStr = item.uriString ?: throw IOException("Source URI missing for ${item.fileName}")
         val uri = Uri.parse(uriStr)
-        val settings = settingsProvider()
         if (uri.scheme == "root") {
             val path = uri.path ?: throw IOException("Invalid root path for ${item.fileName}")
             return rootManager?.openRootReadStream(path, offset)
                 ?: throw IOException("Root engine unavailable for ${item.fileName}")
         }
-        // Root-Assisted Zero-FUSE Fast-Path for Normal Mode LAN sends
-        if (settings.useRootInNormalMode && rootManager != null) {
-            val directPath = resolveDirectStoragePath(uri)
-            if (directPath != null && directPath.startsWith("/storage/emulated/0")) {
-                return rootManager.openRootReadStream(directPath, offset)
-            }
-        }
         if (uri.scheme == "file") {
             val path = uri.path ?: throw IOException("Invalid file path for ${item.fileName}")
             val f = java.io.File(path)
-            if (!f.canRead() && rootManager != null) {
+            if ((!f.canRead() || isProtectedRootPath(path)) && rootManager != null) {
                 return rootManager.openRootReadStream(path, offset)
             }
             return java.io.FileInputStream(f)
@@ -1986,6 +2096,7 @@ class ResumableUploadClient(
         sessionId: String,
         batch: List<SelectedTransferItem>,
         tokens: Map<String, String>,
+        verifiedShaIds: Set<String>,
         progressMap: ConcurrentHashMap<String, FileProgressItem>,
         fileSpeeds: ConcurrentHashMap<String, Long>,
         speedKey: String,
@@ -1995,13 +2106,17 @@ class ResumableUploadClient(
     ): Boolean {
         val streamedItems = mutableListOf<SelectedTransferItem>()
 
-        // Check if all eligible items in this batch can be streamed through ONE Zero-FUSE `su -mm` pipe!
+        // Check if this batch actually needs root (root:// URIs or protected paths) and can stream over ONE `su -mm` pipe!
         val eligibleBatch = batch.filter { !cancelledFileIds.contains(it.id) && tokens[it.id] != null }
-        val resolvedRootPaths: List<Pair<SelectedTransferItem, String>>? = if (useRootZeroFuse && rootManager != null && eligibleBatch.isNotEmpty()) {
+        val batchRequiresRoot = eligibleBatch.any { item ->
+            val u = item.uriString
+            (u != null && u.startsWith("root:")) || isProtectedRootPath(item.relativePath)
+        }
+        val resolvedRootPaths: List<Pair<SelectedTransferItem, String>>? = if (useRootZeroFuse && rootManager != null && eligibleBatch.isNotEmpty() && batchRequiresRoot) {
             val mapped = eligibleBatch.mapNotNull { it ->
                 val uri = it.uriString?.let { s -> Uri.parse(s) } ?: return@mapNotNull null
                 val p = resolveDirectStoragePath(uri)?.takeIf { path ->
-                    path.startsWith("/storage/emulated/0") || uri.scheme == "root"
+                    path.startsWith("/storage/emulated/0") || path.startsWith("/data/") || uri.scheme == "root"
                 } ?: return@mapNotNull null
                 it to p
             }
@@ -2055,11 +2170,8 @@ class ResumableUploadClient(
                                 written += n
                                 windowBytes += n
                             }
-                            while (written < item.size) {
-                                val pad = minOf(buf.size.toLong(), item.size - written).toInt()
-                                java.util.Arrays.fill(buf, 0, pad, 0.toByte())
-                                sink.write(buf, 0, pad)
-                                written += pad
+                            if (written < item.size) {
+                                throw IOException("Unexpected EOF reading root batch file ${item.fileName} ($written/${item.size} bytes)")
                             }
 
                             streamedItems.add(item)
@@ -2116,11 +2228,8 @@ class ResumableUploadClient(
                                 written += n
                                 windowBytes += n
                             }
-                            while (written < item.size) {
-                                val pad = minOf(buf.size.toLong(), item.size - written).toInt()
-                                java.util.Arrays.fill(buf, 0, pad, 0.toByte())
-                                sink.write(buf, 0, pad)
-                                written += pad
+                            if (written < item.size) {
+                                throw IOException("Unexpected EOF reading ${item.fileName} ($written/${item.size} bytes)")
                             }
                         }
 
@@ -2177,12 +2286,13 @@ class ResumableUploadClient(
                 }
                 val now = System.currentTimeMillis()
                 for (item in streamedItems) {
+                    val itemVerified = item.id in verifiedShaIds
                     progressMap[item.id] = progressMap[item.id]!!.copy(
                         bytesTransferred = item.size,
                         bytesPerSecond = 0L,
                         status = FileTransferStatus.COMPLETED,
                         stageLabel = if (resolvedRootPaths != null) "Zero-FUSE Sent" else "Turbo Sent",
-                        verifiedSha256 = true
+                        verifiedSha256 = itemVerified
                     )
                     onFileCompleted(
                         CompletedTransferRecord(
@@ -2194,7 +2304,7 @@ class ResumableUploadClient(
                             mimeType = item.mimeType,
                             peerAlias = targetAlias,
                             savedUriOrPath = item.uriString,
-                            verifiedSha256 = true,
+                            verifiedSha256 = itemVerified,
                             resumedFromBytes = 0L,
                             completedAtEpochMs = now,
                             peerIp = targetIp,
@@ -2250,5 +2360,7 @@ class ResumableUploadClient(
         private const val CHUNK_SIZE_DEFAULT_BYTES = 16L * 1024 * 1024       // 16 MB
         private const val SMALL_FILE_BATCH_THRESHOLD_BYTES = 2L * 1024 * 1024 // 2 MB
         private const val SMALL_FILE_BATCH_MIN_COUNT = 4
+        private const val ROOT_BATCH_PREHASH_MAX_COUNT = 250
+        private const val PARALLEL_QUICKHASH_MAX_FILES = 1500
     }
 }

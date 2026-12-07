@@ -340,7 +340,8 @@ class FileResolver(
                 )
             } else if (entry.isFile) {
                 val size = entry.length().coerceAtLeast(0L)
-                if (useRootFallback && rootManager != null && size > ROOT_ZERO_FUSE_MIN_BYTES) {
+                val needsRootForFile = isProtectedPathForRoot(absPath) || !entry.canRead()
+                if (useRootFallback && rootManager != null && needsRootForFile) {
                     val safeName = NetworkUtils.sanitizeFileName(entry.name)
                     val rootPath = rootManager.toRootStoragePath(entry.absolutePath)
                     val rootUri = Uri.Builder().scheme("root").path(rootPath).build().toString()
@@ -363,6 +364,13 @@ class FileResolver(
             }
         }
         return results
+    }
+
+    private fun isProtectedPathForRoot(absPath: String): Boolean {
+        val norm = absPath.replace('\\', '/')
+        return norm.contains("/Android/data", ignoreCase = true) ||
+            norm.contains("/Android/obb", ignoreCase = true) ||
+            norm.startsWith("/data/")
     }
 
     /**
@@ -463,7 +471,7 @@ class FileResolver(
                 val size = child.length().coerceAtLeast(0L)
                 val lastMod = child.lastModified()
                 val relPath = "$currentRelativeDir/$safeName"
-                val useRootUri = useRootFallback && rootManager != null && (!child.canRead() || size > ROOT_ZERO_FUSE_MIN_BYTES)
+                val useRootUri = useRootFallback && rootManager != null && (!child.canRead() || isProtectedPathForRoot(child.absolutePath))
                 val uriStr = if (useRootUri) {
                     val rootPath = rootManager!!.toRootStoragePath(child.absolutePath)
                     Uri.Builder().scheme("root").path(rootPath).build().toString()
