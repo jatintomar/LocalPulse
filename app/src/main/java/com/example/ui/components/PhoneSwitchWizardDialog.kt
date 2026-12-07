@@ -44,7 +44,7 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Event
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.Message
+import androidx.compose.material.icons.automirrored.rounded.Message
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -781,7 +781,7 @@ fun PhoneSwitchWizardDialog(
                                     tag = "switch_chk_contacts"
                                 )
                                 SwitchToggleRow(
-                                    icon = Icons.Rounded.Message,
+                                    icon = Icons.AutoMirrored.Rounded.Message,
                                     title = "SMS Messages (${personalCounts.smsCount})",
                                     subtitle = "Text messages with sender, timestamps & read state",
                                     checked = includeSms,
@@ -900,7 +900,7 @@ fun PhoneSwitchWizardDialog(
                                     tag = "switch_restore_contacts"
                                 )
                                 SwitchToggleRow(
-                                    icon = Icons.Rounded.Message,
+                                    icon = Icons.AutoMirrored.Rounded.Message,
                                     title = "Restore SMS Messages (${personalBundle.smsBackedUp})",
                                     subtitle = "Uses Root or temporary Default SMS role",
                                     checked = includeSms,

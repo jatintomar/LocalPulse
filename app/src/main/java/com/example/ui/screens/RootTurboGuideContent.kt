@@ -16,7 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Cable
-import androidx.compose.material.icons.rounded.Chat
+import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Warning
@@ -174,7 +174,7 @@ fun RootTurboGuideSections(modifier: Modifier = Modifier) {
                 text = "Android/data appears empty? In Magisk Manager → Settings → Mount Namespace Mode, select \"Global Namespace\". LocalPulse also requests su -mm automatically."
             )
             GuideBulletRow(
-                icon = Icons.Rounded.Chat,
+                icon = Icons.AutoMirrored.Rounded.Chat,
                 text = "Apps crashing after restore? Reboot the receiver once after a large /data/data clone so PackageManager and MediaStore re-index all restored permissions and media."
             )
             GuideBulletRow(
