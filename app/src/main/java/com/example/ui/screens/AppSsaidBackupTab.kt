@@ -594,6 +594,31 @@ fun AppSsaidBackupTabSection(
                                 .height(6.dp)
                                 .clip(RoundedCornerShape(4.dp))
                         )
+                        if (jobState.expectedTotalBytes > 0L || jobState.bytesProcessed > 0L || jobState.bytesPerSecond > 0L) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (jobState.expectedTotalBytes > 0L) {
+                                        "${NetworkUtils.formatBytes(jobState.bytesProcessed)} / ${NetworkUtils.formatBytes(jobState.expectedTotalBytes)}"
+                                    } else {
+                                        NetworkUtils.formatBytes(jobState.bytesProcessed)
+                                    },
+                                    style = MonoMetricStyle,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                if (jobState.bytesPerSecond > 0L) {
+                                    Text(
+                                        text = NetworkUtils.formatSpeed(jobState.bytesPerSecond),
+                                        style = MonoMetricStyle,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     if (jobState.statusMessage.isNotBlank()) {
@@ -903,7 +928,7 @@ fun AppSsaidBackupTabSection(
                         Icon(Icons.Rounded.Backup, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            if (chosenApps.isEmpty()) "Backup Locally Only (Turbo 3× Workers)"
+                            if (chosenApps.isEmpty()) "Backup Locally Only (Turbo 4× Workers)"
                             else "Backup ${chosenApps.size} App(s) Locally (Turbo)"
                         )
                     }

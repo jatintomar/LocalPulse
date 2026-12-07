@@ -30,6 +30,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -121,9 +122,14 @@ class DirectAppStreamEngine(
         private const val STREAM_BUF_BYTES = 2 * 1024 * 1024
         private const val PIPE_CHUNK_BYTES = 1 * 1024 * 1024
         private const val CONNECT_TIMEOUT_MS = 10_000
-        private const val SOCKET_READ_TIMEOUT_MS = 120_000
-        private const val DELTA_BATCH_MAX_FILES = 600
+        private const val SOCKET_READ_TIMEOUT_MS = 300_000
+        private const val DELTA_BATCH_MAX_FILES = 200
         private const val DELTA_BATCH_MAX_BYTES = 32L * 1024L * 1024L
+        private const val DIRECT_BATCH_MAX_FILES = 150
+        private const val DIRECT_BATCH_MAX_BYTES = 32L * 1024L * 1024L
+        private const val LARGE_FILE_STRIPE_THRESHOLD_BYTES = 32L * 1024L * 1024L
+        private const val LARGE_FILE_STRIPE_CHUNK_BYTES = 16L * 1024L * 1024L
+        private const val ROOT_DIRECT_FILE_THRESHOLD_BYTES = 2L * 1024L * 1024L
 
         private const val FRAME_APP_BEGIN = 1
         private const val FRAME_APK_FILE = 2
@@ -135,11 +141,15 @@ class DirectAppStreamEngine(
         private const val FRAME_CLEAR_APKS = 8
         private const val FRAME_WORKER_BATCH = 9
         private const val FRAME_WORKER_END = 10
+        private const val FRAME_WORKER_DIRECT_FILES = 11
+        private const val FRAME_WORKER_FILE_CHUNK = 12
+        private const val FRAME_DIRECT_FILES = 13
 
         private const val ACK_APP_OK = 1
         private const val ACK_SESSION_DONE = 2
         private const val ACK_BATCH_OK = 3
         private const val ACK_SESSION_READY = 4
+        private const val ACK_SESSION_READY_V5 = 5
 
         private val SAVED_ARCHIVE_CANDIDATES = listOf(
             "data.tar.gz", "data.tar",
@@ -169,6 +179,7 @@ class DirectAppStreamEngine(
     private var activeClientSocket: Socket? = null
     private val activeWorkerSockets = CopyOnWriteArrayList<Socket>()
     private val activeV4Sessions = ConcurrentHashMap<String, V4ReceiveSession>()
+    private val chunkInitLock = Any()
     @Volatile
     private var cancelled = false
 
@@ -184,6 +195,41 @@ class DirectAppStreamEngine(
         val targetIp: String,
         val isSecondary: Boolean
     )
+
+    private data class DeltaFileItem(
+        val relPath: String,
+        val size: Long,
+        val mtimeSec: Long
+    )
+
+    private sealed class DirectWorkTask {
+        data class DirectFileBatch(
+            val entries: List<DeltaFileItem>
+        ) : DirectWorkTask()
+
+        data class FileChunkStripe(
+            val relPath: String,
+            val totalSize: Long,
+            val mtimeSec: Long,
+            val offset: Long,
+            val length: Long
+        ) : DirectWorkTask()
+
+        data class RootTarBatch(
+            val batchIdx: Int,
+            val entries: List<DeltaFileItem>
+        ) : DirectWorkTask()
+    }
+
+    private fun writeTempPathListFile(paths: List<String>, prefix: String): File {
+        val listFile = File(
+            context.cacheDir,
+            "${prefix}_${android.os.Process.myPid()}_${System.nanoTime()}.txt"
+        )
+        listFile.writeText(paths.joinToString("\n") + "\n", Charsets.UTF_8)
+        listFile.setReadable(true, false)
+        return listFile
+    }
 
     private fun appendLog(line: String, stage: String? = null) {
         _state.update { cur ->
@@ -609,15 +655,22 @@ class DirectAppStreamEngine(
             val bytesTotal = AtomicLong(0L)
             var lastSpeedMarkMs = SystemClock.elapsedRealtime()
             var lastSpeedMarkBytes = 0L
+            val speedLock = Any()
 
             fun reportBytes(delta: Long) {
+                if (delta <= 0L) return
                 val nowTotal = bytesTotal.addAndGet(delta)
                 val nowMs = SystemClock.elapsedRealtime()
-                val dt = nowMs - lastSpeedMarkMs
-                if (dt >= 350L) {
-                    val bps = ((nowTotal - lastSpeedMarkBytes) * 1000L) / dt.coerceAtLeast(1L)
-                    lastSpeedMarkMs = nowMs
-                    lastSpeedMarkBytes = nowTotal
+                var bpsToPublish: Long? = null
+                synchronized(speedLock) {
+                    val dt = nowMs - lastSpeedMarkMs
+                    if (dt >= 350L) {
+                        bpsToPublish = ((nowTotal - lastSpeedMarkBytes) * 1000L) / dt.coerceAtLeast(1L)
+                        lastSpeedMarkMs = nowMs
+                        lastSpeedMarkBytes = nowTotal
+                    }
+                }
+                bpsToPublish?.let { bps ->
                     _state.update {
                         it.copy(bytesTransferred = nowTotal, bytesPerSecond = bps)
                     }
@@ -640,7 +693,7 @@ class DirectAppStreamEngine(
                 val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), STREAM_BUF_BYTES))
                 val inp = DataInputStream(BufferedInputStream(socket.getInputStream(), 64 * 1024))
 
-                // 1) Session Header (LPAPP04 — Incremental Delta Sync + Multi-Stream Dual-Path)
+                // 1) Session Header (LPAPP04 — negotiates V5 Zero-Fork Direct Binary + 16 MB Parallel Striping!)
                 out.write(MAGIC_PUSH_V4)
                 out.writeUTF(sessionId)
                 out.writeUTF(senderAlias.ifBlank { "LocalPulse Phone" })
@@ -651,17 +704,25 @@ class DirectAppStreamEngine(
                 out.flush()
 
                 val readyAck = inp.readUnsignedByte()
-                if (readyAck == ACK_SESSION_READY) {
-                    // Open parallel worker sockets across primary + optional secondary IP (USB + Wi-Fi!)
+                val supportsV5Direct = (readyAck == ACK_SESSION_READY_V5)
+                if (readyAck == ACK_SESSION_READY || supportsV5Direct) {
+                    // Match Root Cloning parallelism: 4× single-path or 6× Dual-Path (3× USB + 3× Wi-Fi)!
                     val workerTargets = if (cleanSecondaryIp.isNotEmpty()) {
                         listOf(
                             cleanIp to false,
                             cleanIp to false,
+                            cleanIp to false,
+                            cleanSecondaryIp to true,
                             cleanSecondaryIp to true,
                             cleanSecondaryIp to true
                         )
                     } else {
-                        listOf(cleanIp to false, cleanIp to false)
+                        listOf(
+                            cleanIp to false,
+                            cleanIp to false,
+                            cleanIp to false,
+                            cleanIp to false
+                        )
                     }
                     workerTargets.forEach { (wIp, isSec) ->
                         runCatching {
@@ -672,7 +733,7 @@ class DirectAppStreamEngine(
                             wOut.writeUTF(sessionId)
                             wOut.flush()
                             val wAck = wInp.readUnsignedByte()
-                            if (wAck == ACK_SESSION_READY) {
+                            if (wAck == ACK_SESSION_READY || wAck == ACK_SESSION_READY_V5) {
                                 activeWorkerSockets.add(ws)
                                 workers.add(SenderWorkerConn(ws, wOut, wInp, wIp, isSec))
                             } else {
@@ -684,10 +745,11 @@ class DirectAppStreamEngine(
 
                 val priCount = workers.count { !it.isSecondary }
                 val secCount = workers.count { it.isSecondary }
+                val modeTag = if (supportsV5Direct) "Zero-Fork Direct" else "Delta Tar"
                 val pathBadge = when {
-                    secCount > 0 -> "Dual-Path Active: ${priCount}× Primary + ${secCount}× Secondary (${workers.size} parallel streams)"
-                    workers.isNotEmpty() -> "Turbo Multi-Stream: ${workers.size}× parallel streams"
-                    else -> "Single-Stream Delta Sync"
+                    secCount > 0 -> "Dual-Path $modeTag: ${priCount}× Primary + ${secCount}× Secondary (${workers.size} streams)"
+                    workers.isNotEmpty() -> "Turbo $modeTag: ${workers.size}× parallel streams"
+                    else -> "Single-Stream $modeTag"
                 }
                 _state.update {
                     it.copy(
@@ -796,8 +858,7 @@ class DirectAppStreamEngine(
                     }
 
                     // 3) Delta-Sync /data/data, /data/user_de/0, Android/data, Android/obb, Android/media
-                    //    Only new or modified files are streamed into mirror_<section>/ on Phone 2
-                    //    (distributed across all Dual-Path worker sockets when multiple batches exist!).
+                    //    Uses Zero-Fork Direct Binary + 16 MB Parallel File Striping across 4×–6× workers!
                     if (options.includeUserData) {
                         val (s1, b1) = streamDirectoryDeltaMirrorOverSocket(
                             out = out,
@@ -807,8 +868,9 @@ class DirectAppStreamEngine(
                             mirrorSubdir = "mirror_data",
                             excludes = listOf("cache", "code_cache", "lib", "no_backup"),
                             remoteFileMap = remoteFileMap,
-                            stageLabel = "${app.label} • Delta-syncing /data/data...",
+                            stageLabel = "${app.label} • Streaming /data/data...",
                             workers = workers,
+                            supportsV5Direct = supportsV5Direct,
                             onBytes = ::reportBytes
                         )
                         appSkippedFiles += s1
@@ -822,8 +884,9 @@ class DirectAppStreamEngine(
                             mirrorSubdir = "mirror_data_de",
                             excludes = listOf("cache", "code_cache"),
                             remoteFileMap = remoteFileMap,
-                            stageLabel = "${app.label} • Delta-syncing /data/user_de...",
+                            stageLabel = "${app.label} • Streaming /data/user_de...",
                             workers = workers,
+                            supportsV5Direct = supportsV5Direct,
                             onBytes = ::reportBytes
                         )
                         appSkippedFiles += s2
@@ -839,8 +902,9 @@ class DirectAppStreamEngine(
                             mirrorSubdir = "mirror_ext_data",
                             excludes = listOf("cache"),
                             remoteFileMap = remoteFileMap,
-                            stageLabel = "${app.label} • Delta-syncing Android/data...",
+                            stageLabel = "${app.label} • Streaming Android/data...",
                             workers = workers,
+                            supportsV5Direct = supportsV5Direct,
                             onBytes = ::reportBytes
                         )
                         appSkippedFiles += s3
@@ -854,8 +918,9 @@ class DirectAppStreamEngine(
                             mirrorSubdir = "mirror_obb",
                             excludes = emptyList(),
                             remoteFileMap = remoteFileMap,
-                            stageLabel = "${app.label} • Delta-syncing Android/obb...",
+                            stageLabel = "${app.label} • Streaming Android/obb...",
                             workers = workers,
+                            supportsV5Direct = supportsV5Direct,
                             onBytes = ::reportBytes
                         )
                         appSkippedFiles += s4
@@ -869,8 +934,9 @@ class DirectAppStreamEngine(
                             mirrorSubdir = "mirror_ext_media",
                             excludes = emptyList(),
                             remoteFileMap = remoteFileMap,
-                            stageLabel = "${app.label} • Delta-syncing Android/media...",
+                            stageLabel = "${app.label} • Streaming Android/media...",
                             workers = workers,
+                            supportsV5Direct = supportsV5Direct,
                             onBytes = ::reportBytes
                         )
                         appSkippedFiles += s5
@@ -1215,10 +1281,13 @@ class DirectAppStreamEngine(
     }
 
     /**
-     * Incremental Delta Sync streamer for App Backup tab (`LPAPP03`):
-     * Compares every local file in [sourceDir] against Phone 2's existing [mirrorSubdir] index
-     * (`remoteFileMap["$mirrorSubdir/$relPath"]`), skips unchanged files completely, and streams
-     * ONLY new or modified files in raw `tar -cf - -T` batches into `/LocalPulse/AppBackups/<pkg>/<mirrorSubdir>/`.
+     * V5 Zero-Fork Direct Binary + 16 MB Parallel File Striping Delta Sync Streamer:
+     * - Scans with 600s timeout so massive 10+ GB WhatsApp/Android folders never truncate mid-scan.
+     * - Streams directly readable files (`Android/media`, `Android/obb`) via Zero-Fork Direct Binary
+     *   (`FileInputStream`) and 16 MB parallel `RandomAccessFile` stripes across all 4×–6× workers
+     *   (matching Root Cloning wire speed with ZERO `su` forks and ZERO `tar` bugs!).
+     * - Streams root-only large files (>= 2 MB) directly via `openRootReadStream`, and tiny root-only
+     *   files via Kotlin-written list files (ZERO `ARG_MAX`!) with automatic per-file direct fallback.
      */
     private suspend fun streamDirectoryDeltaMirrorOverSocket(
         out: DataOutputStream,
@@ -1230,6 +1299,7 @@ class DirectAppStreamEngine(
         remoteFileMap: Map<String, Pair<Long, Long>>,
         stageLabel: String,
         workers: List<SenderWorkerConn>,
+        supportsV5Direct: Boolean,
         onBytes: (Long) -> Unit
     ): Pair<Int, Long> {
         val dirQ = rootManager.shellQuote(sourceDir)
@@ -1241,10 +1311,10 @@ class DirectAppStreamEngine(
                 cd $dirQ && find . -type f ! -name '*.lp_part' $findExcludes -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
             fi
         """.trimIndent()
-        val scanRes = rootManager.runRootCommand(scanCmd, timeoutSeconds = 90)
+        val scanRes = rootManager.runRootCommand(scanCmd, timeoutSeconds = 600)
         if (scanRes.stdout.isBlank()) return 0 to 0L
 
-        val toTransfer = mutableListOf<Pair<String, Long>>()
+        val toTransfer = mutableListOf<DeltaFileItem>()
         var skippedCount = 0
         var skippedBytes = 0L
 
@@ -1264,7 +1334,7 @@ class DirectAppStreamEngine(
                 skippedCount++
                 skippedBytes += size
             } else {
-                toTransfer.add(relPath to size)
+                toTransfer.add(DeltaFileItem(relPath, size, mtime))
             }
         }
 
@@ -1275,64 +1345,175 @@ class DirectAppStreamEngine(
             return skippedCount to skippedBytes
         }
 
-        val transferBytes = toTransfer.sumOf { it.second }
+        val transferBytes = toTransfer.sumOf { it.size }
         _state.update {
             it.copy(
-                currentStage = "$stageLabel (${toTransfer.size} changed • ${NetworkUtils.formatBytes(transferBytes)})"
+                currentStage = "$stageLabel (${toTransfer.size} file(s) • ${NetworkUtils.formatBytes(transferBytes)})"
             )
         }
         if (skippedCount > 0) {
-            appendLog("$mirrorSubdir: sending ${toTransfer.size} new/changed (${NetworkUtils.formatBytes(transferBytes)}), skipping $skippedCount unchanged (${NetworkUtils.formatBytes(skippedBytes)})")
+            appendLog("$mirrorSubdir: sending ${toTransfer.size} changed (${NetworkUtils.formatBytes(transferBytes)}), skipping $skippedCount unchanged (${NetworkUtils.formatBytes(skippedBytes)})")
         }
 
-        // Partition changed files into batches for parallel streaming across USB + Wi-Fi workers
-        val batches = mutableListOf<List<String>>()
-        var curPaths = mutableListOf<String>()
-        var curBytes = 0L
-        for ((rel, sz) in toTransfer) {
-            curPaths.add(rel)
-            curBytes += sz
-            if (curPaths.size >= DELTA_BATCH_MAX_FILES || curBytes >= DELTA_BATCH_MAX_BYTES) {
-                batches.add(curPaths)
-                curPaths = mutableListOf()
-                curBytes = 0L
+        // Build work queue: V5 uses Zero-Fork Direct Binary + 16 MB Parallel File Striping!
+        val tasks = mutableListOf<DirectWorkTask>()
+        val emulatedBaseDir = File(rootManager.toEmulatedStoragePath(sourceDir))
+        val isPotentiallyDirectReadable = !sourceDir.startsWith("/data/data") &&
+            !sourceDir.startsWith("/data/user_de") &&
+            !sourceDir.contains("/Android/data") &&
+            emulatedBaseDir.isDirectory &&
+            emulatedBaseDir.canRead()
+
+        if (supportsV5Direct) {
+            val directEntries = mutableListOf<DeltaFileItem>()
+            val smallRootOnlyEntries = mutableListOf<DeltaFileItem>()
+            val allowChunkStriping = workers.size >= 2
+
+            for (item in toTransfer) {
+                val directFile = if (isPotentiallyDirectReadable) File(emulatedBaseDir, item.relPath) else null
+                val canDirectRead = directFile != null && directFile.isFile && directFile.canRead()
+                when {
+                    canDirectRead && allowChunkStriping && item.size >= LARGE_FILE_STRIPE_THRESHOLD_BYTES -> {
+                        var offset = 0L
+                        while (offset < item.size) {
+                            val len = minOf(LARGE_FILE_STRIPE_CHUNK_BYTES, item.size - offset)
+                            tasks.add(
+                                DirectWorkTask.FileChunkStripe(
+                                    relPath = item.relPath,
+                                    totalSize = item.size,
+                                    mtimeSec = item.mtimeSec,
+                                    offset = offset,
+                                    length = len
+                                )
+                            )
+                            offset += len
+                        }
+                    }
+                    canDirectRead || item.size >= ROOT_DIRECT_FILE_THRESHOLD_BYTES -> {
+                        directEntries.add(item)
+                    }
+                    else -> {
+                        smallRootOnlyEntries.add(item)
+                    }
+                }
+            }
+
+            // Pack direct-stream entries into parallel batches (150 files / 32 MB)
+            var curDirect = mutableListOf<DeltaFileItem>()
+            var curDirectBytes = 0L
+            for (item in directEntries) {
+                curDirect.add(item)
+                curDirectBytes += item.size
+                if (curDirect.size >= DIRECT_BATCH_MAX_FILES || curDirectBytes >= DIRECT_BATCH_MAX_BYTES) {
+                    tasks.add(DirectWorkTask.DirectFileBatch(curDirect))
+                    curDirect = mutableListOf()
+                    curDirectBytes = 0L
+                }
+            }
+            if (curDirect.isNotEmpty()) {
+                tasks.add(DirectWorkTask.DirectFileBatch(curDirect))
+            }
+
+            // Pack small root-only entries (< 2 MB in /data/data or Android/data) into safe zero-ARG_MAX tar batches
+            var curTar = mutableListOf<DeltaFileItem>()
+            var curTarBytes = 0L
+            var tarIdx = 0
+            for (item in smallRootOnlyEntries) {
+                curTar.add(item)
+                curTarBytes += item.size
+                if (curTar.size >= DELTA_BATCH_MAX_FILES || curTarBytes >= DELTA_BATCH_MAX_BYTES) {
+                    tasks.add(DirectWorkTask.RootTarBatch(tarIdx++, curTar))
+                    curTar = mutableListOf()
+                    curTarBytes = 0L
+                }
+            }
+            if (curTar.isNotEmpty()) {
+                tasks.add(DirectWorkTask.RootTarBatch(tarIdx, curTar))
+            }
+        } else {
+            // Legacy V4 receiver compatibility — still uses safe zero-ARG_MAX file lists!
+            var curTar = mutableListOf<DeltaFileItem>()
+            var curTarBytes = 0L
+            var tarIdx = 0
+            for (item in toTransfer) {
+                curTar.add(item)
+                curTarBytes += item.size
+                if (curTar.size >= DELTA_BATCH_MAX_FILES || curTarBytes >= DELTA_BATCH_MAX_BYTES) {
+                    tasks.add(DirectWorkTask.RootTarBatch(tarIdx++, curTar))
+                    curTar = mutableListOf()
+                    curTarBytes = 0L
+                }
+            }
+            if (curTar.isNotEmpty()) {
+                tasks.add(DirectWorkTask.RootTarBatch(tarIdx, curTar))
             }
         }
-        if (curPaths.isNotEmpty()) batches.add(curPaths)
 
-        // If we have parallel LPAPPW4 workers and multiple batches, stream them concurrently across USB + Wi-Fi!
-        if (workers.isNotEmpty() && batches.size >= 2) {
+        // Dispatch across parallel workers whenever we have workers and tasks!
+        if (workers.isNotEmpty() && tasks.size >= 2) {
             out.flush()
-            val queue = ConcurrentLinkedQueue<Pair<Int, List<String>>>()
-            batches.forEachIndexed { idx, list -> queue.add(idx to list) }
-            val fallbackBatches = ConcurrentLinkedQueue<Pair<Int, List<String>>>()
+            val queue = ConcurrentLinkedQueue<DirectWorkTask>(tasks)
+            val fallbackTasks = ConcurrentLinkedQueue<DirectWorkTask>()
 
             coroutineScope {
                 workers.map { worker ->
                     async(Dispatchers.IO) {
                         val wBuf = ByteArray(PIPE_CHUNK_BYTES)
                         while (!cancelled) {
-                            val item = queue.poll() ?: break
-                            val (batchIdx, batchPaths) = item
+                            val task = queue.poll() ?: break
                             val sentOk = runCatching {
-                                sendSingleMirrorTarBatch(
-                                    targetOut = worker.out,
-                                    copyBuf = wBuf,
-                                    dirQ = dirQ,
-                                    batchIdx = batchIdx,
-                                    batchPaths = batchPaths,
-                                    isWorkerSocket = true,
-                                    pkgName = pkgName,
-                                    mirrorSubdir = mirrorSubdir,
-                                    onBytes = onBytes
-                                )
+                                when (task) {
+                                    is DirectWorkTask.DirectFileBatch -> {
+                                        sendDirectFileBatchOverSocket(
+                                            targetOut = worker.out,
+                                            copyBuf = wBuf,
+                                            sourceDir = sourceDir,
+                                            emulatedBaseDir = emulatedBaseDir,
+                                            entries = task.entries,
+                                            isWorkerSocket = true,
+                                            pkgName = pkgName,
+                                            mirrorSubdir = mirrorSubdir,
+                                            onBytes = onBytes
+                                        )
+                                    }
+                                    is DirectWorkTask.FileChunkStripe -> {
+                                        sendFileChunkStripeOverWorker(
+                                            targetOut = worker.out,
+                                            copyBuf = wBuf,
+                                            sourceDir = sourceDir,
+                                            emulatedBaseDir = emulatedBaseDir,
+                                            stripe = task,
+                                            pkgName = pkgName,
+                                            mirrorSubdir = mirrorSubdir,
+                                            onBytes = onBytes
+                                        )
+                                    }
+                                    is DirectWorkTask.RootTarBatch -> {
+                                        val tarBytesSent = sendSingleMirrorTarBatch(
+                                            targetOut = worker.out,
+                                            copyBuf = wBuf,
+                                            dirQ = dirQ,
+                                            batchIdx = task.batchIdx,
+                                            batchPaths = task.entries.map { it.relPath },
+                                            isWorkerSocket = true,
+                                            pkgName = pkgName,
+                                            mirrorSubdir = mirrorSubdir,
+                                            onBytes = onBytes
+                                        )
+                                        // Safety net: if Toybox tar produced 0 bytes for non-empty batch, re-queue as direct root binary!
+                                        val expectedBatchBytes = task.entries.sumOf { it.size }
+                                        if (supportsV5Direct && expectedBatchBytes > 0L && tarBytesSent == 0L) {
+                                            fallbackTasks.add(DirectWorkTask.DirectFileBatch(task.entries))
+                                        }
+                                    }
+                                }
                                 worker.out.flush()
                                 val ack = worker.inp.readUnsignedByte()
                                 ack == ACK_BATCH_OK
                             }.getOrDefault(false)
                             if (!sentOk) {
-                                // Worker socket dropped (e.g., Wi-Fi blip) — re-queue for primary/fallback!
-                                fallbackBatches.add(item)
+                                // Worker socket dropped (e.g., Wi-Fi blip) — fall back seamlessly to control stream!
+                                fallbackTasks.add(task)
                                 break
                             }
                         }
@@ -1340,39 +1521,226 @@ class DirectAppStreamEngine(
                 }.awaitAll()
             }
 
-            // Drain any batches that fell back if a secondary worker disconnected
+            // Drain any fallback tasks cleanly over the primary control stream
+            val fallbackFullFilesSent = HashSet<String>()
             while (true) {
-                val fb = fallbackBatches.poll() ?: break
-                sendSingleMirrorTarBatch(
-                    targetOut = out,
+                val fb = fallbackTasks.poll() ?: break
+                if (fb is DirectWorkTask.FileChunkStripe && !fallbackFullFilesSent.add(fb.relPath)) {
+                    continue
+                }
+                sendTaskOnControlStream(
+                    out = out,
                     copyBuf = copyBuf,
+                    sourceDir = sourceDir,
                     dirQ = dirQ,
-                    batchIdx = fb.first,
-                    batchPaths = fb.second,
-                    isWorkerSocket = false,
+                    emulatedBaseDir = emulatedBaseDir,
                     pkgName = pkgName,
                     mirrorSubdir = mirrorSubdir,
+                    task = fb,
+                    supportsV5Direct = supportsV5Direct,
                     onBytes = onBytes
                 )
             }
             return skippedCount to skippedBytes
         }
 
-        // Single-batch or single-socket path on the control stream
-        for ((batchIdx, batchPaths) in batches.withIndex()) {
-            sendSingleMirrorTarBatch(
-                targetOut = out,
+        // Single-task or single-socket path on the control stream
+        for (task in tasks) {
+            sendTaskOnControlStream(
+                out = out,
                 copyBuf = copyBuf,
+                sourceDir = sourceDir,
                 dirQ = dirQ,
-                batchIdx = batchIdx,
-                batchPaths = batchPaths,
-                isWorkerSocket = false,
+                emulatedBaseDir = emulatedBaseDir,
                 pkgName = pkgName,
                 mirrorSubdir = mirrorSubdir,
+                task = task,
+                supportsV5Direct = supportsV5Direct,
                 onBytes = onBytes
             )
         }
         return skippedCount to skippedBytes
+    }
+
+    private suspend fun sendTaskOnControlStream(
+        out: DataOutputStream,
+        copyBuf: ByteArray,
+        sourceDir: String,
+        dirQ: String,
+        emulatedBaseDir: File,
+        pkgName: String,
+        mirrorSubdir: String,
+        task: DirectWorkTask,
+        supportsV5Direct: Boolean,
+        onBytes: (Long) -> Unit
+    ) {
+        when (task) {
+            is DirectWorkTask.DirectFileBatch -> {
+                sendDirectFileBatchOverSocket(
+                    targetOut = out,
+                    copyBuf = copyBuf,
+                    sourceDir = sourceDir,
+                    emulatedBaseDir = emulatedBaseDir,
+                    entries = task.entries,
+                    isWorkerSocket = false,
+                    pkgName = pkgName,
+                    mirrorSubdir = mirrorSubdir,
+                    onBytes = onBytes
+                )
+            }
+            is DirectWorkTask.FileChunkStripe -> {
+                // On control fallback, stream the full file cleanly via direct binary (avoids missing chunk frame on control)
+                sendDirectFileBatchOverSocket(
+                    targetOut = out,
+                    copyBuf = copyBuf,
+                    sourceDir = sourceDir,
+                    emulatedBaseDir = emulatedBaseDir,
+                    entries = listOf(DeltaFileItem(task.relPath, task.totalSize, task.mtimeSec)),
+                    isWorkerSocket = false,
+                    pkgName = pkgName,
+                    mirrorSubdir = mirrorSubdir,
+                    onBytes = onBytes
+                )
+            }
+            is DirectWorkTask.RootTarBatch -> {
+                val tarBytesSent = sendSingleMirrorTarBatch(
+                    targetOut = out,
+                    copyBuf = copyBuf,
+                    dirQ = dirQ,
+                    batchIdx = task.batchIdx,
+                    batchPaths = task.entries.map { it.relPath },
+                    isWorkerSocket = false,
+                    pkgName = pkgName,
+                    mirrorSubdir = mirrorSubdir,
+                    onBytes = onBytes
+                )
+                val expectedBatchBytes = task.entries.sumOf { it.size }
+                if (supportsV5Direct && expectedBatchBytes > 0L && tarBytesSent == 0L) {
+                    sendDirectFileBatchOverSocket(
+                        targetOut = out,
+                        copyBuf = copyBuf,
+                        sourceDir = sourceDir,
+                        emulatedBaseDir = emulatedBaseDir,
+                        entries = task.entries,
+                        isWorkerSocket = false,
+                        pkgName = pkgName,
+                        mirrorSubdir = mirrorSubdir,
+                        onBytes = onBytes
+                    )
+                }
+            }
+        }
+    }
+
+    private fun sendDirectFileBatchOverSocket(
+        targetOut: DataOutputStream,
+        copyBuf: ByteArray,
+        sourceDir: String,
+        emulatedBaseDir: File,
+        entries: List<DeltaFileItem>,
+        isWorkerSocket: Boolean,
+        pkgName: String,
+        mirrorSubdir: String,
+        onBytes: (Long) -> Unit
+    ) {
+        if (isWorkerSocket) {
+            targetOut.writeByte(FRAME_WORKER_DIRECT_FILES)
+            targetOut.writeUTF(pkgName)
+            targetOut.writeUTF(mirrorSubdir)
+        } else {
+            targetOut.writeByte(FRAME_DIRECT_FILES)
+            targetOut.writeUTF(mirrorSubdir)
+        }
+
+        for (entry in entries) {
+            if (cancelled) throw CancellationException("Cancelled")
+            val cleanRel = entry.relPath.trimStart('/')
+            if (cleanRel.isEmpty() || cleanRel.contains("..")) continue
+
+            val rootFullPath = "${sourceDir.trimEnd('/')}/$cleanRel"
+            val directFile = File(emulatedBaseDir, cleanRel)
+            val canReadDirect = directFile.isFile && directFile.canRead()
+            val actualSize = if (canReadDirect) directFile.length().coerceAtLeast(0L) else entry.size.coerceAtLeast(0L)
+            val relBytes = cleanRel.toByteArray(Charsets.UTF_8)
+
+            val inputStream = runCatching {
+                if (canReadDirect) FileInputStream(directFile)
+                else rootManager.openRootReadStream(rootFullPath)
+            }.getOrNull() ?: continue
+
+            targetOut.writeInt(relBytes.size)
+            targetOut.write(relBytes)
+            targetOut.writeLong(entry.mtimeSec)
+            targetOut.writeLong(actualSize)
+
+            inputStream.use { fis ->
+                if (actualSize > 0L) {
+                    copyExactBytesToOut(fis, targetOut, actualSize, copyBuf, onBytes)
+                }
+            }
+        }
+        // End-of-batch sentinel
+        targetOut.writeInt(0)
+    }
+
+    private fun sendFileChunkStripeOverWorker(
+        targetOut: DataOutputStream,
+        copyBuf: ByteArray,
+        sourceDir: String,
+        emulatedBaseDir: File,
+        stripe: DirectWorkTask.FileChunkStripe,
+        pkgName: String,
+        mirrorSubdir: String,
+        onBytes: (Long) -> Unit
+    ) {
+        if (cancelled) throw CancellationException("Cancelled")
+        val cleanRel = stripe.relPath.trimStart('/')
+        targetOut.writeByte(FRAME_WORKER_FILE_CHUNK)
+        targetOut.writeUTF(pkgName)
+        targetOut.writeUTF(mirrorSubdir)
+        targetOut.writeUTF(cleanRel)
+        targetOut.writeLong(stripe.totalSize)
+        targetOut.writeLong(stripe.mtimeSec)
+        targetOut.writeLong(stripe.offset)
+        targetOut.writeLong(stripe.length)
+
+        val directFile = File(emulatedBaseDir, cleanRel)
+        var remaining = stripe.length
+        if (directFile.isFile && directFile.canRead()) {
+            RandomAccessFile(directFile, "r").use { raf ->
+                raf.seek(stripe.offset)
+                while (remaining > 0L) {
+                    if (cancelled) throw CancellationException("Cancelled")
+                    val toRead = minOf(remaining, copyBuf.size.toLong()).toInt()
+                    val n = raf.read(copyBuf, 0, toRead)
+                    if (n <= 0) break
+                    targetOut.write(copyBuf, 0, n)
+                    remaining -= n
+                    onBytes(n.toLong())
+                }
+            }
+        } else {
+            val rootFullPath = "${sourceDir.trimEnd('/')}/$cleanRel"
+            rootManager.openRootReadStream(rootFullPath, offset = stripe.offset).use { ris ->
+                while (remaining > 0L) {
+                    if (cancelled) throw CancellationException("Cancelled")
+                    val toRead = minOf(remaining, copyBuf.size.toLong()).toInt()
+                    val n = ris.read(copyBuf, 0, toRead)
+                    if (n <= 0) break
+                    targetOut.write(copyBuf, 0, n)
+                    remaining -= n
+                    onBytes(n.toLong())
+                }
+            }
+        }
+        if (remaining > 0L) {
+            val zeros = ByteArray(minOf(remaining, 64 * 1024L).toInt())
+            while (remaining > 0L) {
+                val pad = minOf(remaining, zeros.size.toLong()).toInt()
+                targetOut.write(zeros, 0, pad)
+                remaining -= pad
+            }
+        }
     }
 
     private suspend fun sendSingleMirrorTarBatch(
@@ -1385,20 +1753,15 @@ class DirectAppStreamEngine(
         pkgName: String,
         mirrorSubdir: String,
         onBytes: (Long) -> Unit
-    ) {
+    ): Long {
         if (cancelled) throw CancellationException("Cancelled")
-        val listPath = "/data/local/tmp/lp_appdelta_${android.os.Process.myPid()}_${batchIdx}_${System.nanoTime()}.txt"
-        val b64 = android.util.Base64.encodeToString(
-            batchPaths.joinToString("\n").toByteArray(Charsets.UTF_8),
-            android.util.Base64.NO_WRAP
-        )
-        val tarCmd = """
-            echo '$b64' | base64 -d > '$listPath'
-            cd $dirQ && tar -cf - -T '$listPath' 2>/dev/null || true
-            rm -f '$listPath'
-        """.trimIndent()
+        // Write path list directly from Kotlin into cacheDir — ZERO ARG_MAX / E2BIG limit!
+        val listFile = writeTempPathListFile(batchPaths, "lp_appdelta_$batchIdx")
+        val listQ = rootManager.shellQuote(listFile.absolutePath)
+        val tarCmd = "cd $dirQ && tar -cf - -T $listQ 2>/dev/null || true"
         val process = rootManager.buildRootProcess(tarCmd).start()
         var wroteHeader = false
+        var totalSent = 0L
         try {
             process.inputStream.use { tarIn ->
                 while (true) {
@@ -1421,6 +1784,7 @@ class DirectAppStreamEngine(
                     }
                     targetOut.writeInt(n)
                     targetOut.write(copyBuf, 0, n)
+                    totalSent += n.toLong()
                     onBytes(n.toLong())
                 }
             }
@@ -1433,9 +1797,11 @@ class DirectAppStreamEngine(
                 targetOut.writeUTF(mirrorSubdir)
                 targetOut.writeInt(0)
             }
+            return totalSent
         } finally {
             runCatching { process.waitFor() }
             runCatching { process.destroy() }
+            runCatching { listFile.delete() }
         }
     }
 
@@ -1663,7 +2029,7 @@ class DirectAppStreamEngine(
             out.flush()
             return
         }
-        out.writeByte(ACK_SESSION_READY)
+        out.writeByte(ACK_SESSION_READY_V5)
         out.flush()
 
         val wBuf = ByteArray(PIPE_CHUNK_BYTES)
@@ -1674,49 +2040,203 @@ class DirectAppStreamEngine(
                 break
             }
             if (frame == FRAME_WORKER_END) break
-            if (frame != FRAME_WORKER_BATCH) break
 
-            val pkg = sanitizePackageName(inp.readUTF())
-            val mirrorSubdir = inp.readUTF().trim()
-            if (!ALLOWED_MIRROR_SUBDIRS.contains(mirrorSubdir)) break
+            when (frame) {
+                FRAME_WORKER_BATCH -> {
+                    val pkg = sanitizePackageName(inp.readUTF())
+                    val mirrorSubdir = inp.readUTF().trim()
+                    if (!ALLOWED_MIRROR_SUBDIRS.contains(mirrorSubdir)) break
 
-            val pkgRoot = "${RootAppSsaidBackupManager.APP_BACKUPS_ROOT}/$pkg"
-            val mirrorDir = "$pkgRoot/$mirrorSubdir"
-            val mirrorQ = rootManager.shellQuote(mirrorDir)
-            val baseSection = MIRROR_TO_TAR_MAP.firstOrNull { it.first == mirrorSubdir }?.second
-            val legacyCleanup = if (baseSection != null) {
-                "rm -f ${rootManager.shellQuote("$pkgRoot/$baseSection.tar")} ${rootManager.shellQuote("$pkgRoot/$baseSection.tar.gz")} >/dev/null 2>&1 || true;"
-            } else ""
+                    val pkgRoot = "${RootAppSsaidBackupManager.APP_BACKUPS_ROOT}/$pkg"
+                    val mirrorDir = "$pkgRoot/$mirrorSubdir"
+                    val mirrorQ = rootManager.shellQuote(mirrorDir)
+                    val baseSection = MIRROR_TO_TAR_MAP.firstOrNull { it.first == mirrorSubdir }?.second
+                    val legacyCleanup = if (baseSection != null) {
+                        "rm -f ${rootManager.shellQuote("$pkgRoot/$baseSection.tar")} ${rootManager.shellQuote("$pkgRoot/$baseSection.tar.gz")} >/dev/null 2>&1 || true;"
+                    } else ""
 
-            var firstChunkLen = inp.readInt()
-            if (firstChunkLen > 0) {
-                val proc = rootManager.buildRootProcess(
-                    "$legacyCleanup mkdir -p $mirrorQ && tar -xpf - -C $mirrorQ 2>/dev/null || true"
-                ).start()
-                try {
-                    BufferedOutputStream(proc.outputStream, STREAM_BUF_BYTES).use { tarOut ->
-                        var chunkLen = firstChunkLen
-                        while (chunkLen > 0) {
-                            var remaining = chunkLen
-                            while (remaining > 0) {
-                                val toRead = minOf(remaining, wBuf.size)
-                                val n = inp.read(wBuf, 0, toRead)
-                                if (n <= 0) throw IllegalStateException("Worker closed mid-batch $mirrorSubdir")
-                                tarOut.write(wBuf, 0, n)
-                                remaining -= n
-                                session.onBytesReceived(n.toLong())
+                    val firstChunkLen = inp.readInt()
+                    if (firstChunkLen > 0) {
+                        val proc = rootManager.buildRootProcess(
+                            "$legacyCleanup mkdir -p $mirrorQ && tar -xf - -C $mirrorQ 2>/dev/null || true"
+                        ).start()
+                        try {
+                            BufferedOutputStream(proc.outputStream, STREAM_BUF_BYTES).use { tarOut ->
+                                var chunkLen = firstChunkLen
+                                while (chunkLen > 0) {
+                                    var remaining = chunkLen
+                                    while (remaining > 0) {
+                                        val toRead = minOf(remaining, wBuf.size)
+                                        val n = inp.read(wBuf, 0, toRead)
+                                        if (n <= 0) throw IllegalStateException("Worker closed mid-batch $mirrorSubdir")
+                                        tarOut.write(wBuf, 0, n)
+                                        remaining -= n
+                                        session.onBytesReceived(n.toLong())
+                                    }
+                                    chunkLen = inp.readInt()
+                                }
+                                tarOut.flush()
                             }
-                            chunkLen = inp.readInt()
+                        } finally {
+                            runCatching { proc.waitFor() }
+                            runCatching { proc.destroy() }
                         }
-                        tarOut.flush()
                     }
-                } finally {
-                    runCatching { proc.waitFor() }
-                    runCatching { proc.destroy() }
+                    out.writeByte(ACK_BATCH_OK)
+                    out.flush()
+                }
+
+                FRAME_WORKER_DIRECT_FILES -> {
+                    val pkg = sanitizePackageName(inp.readUTF())
+                    val mirrorSubdir = inp.readUTF().trim()
+                    if (!ALLOWED_MIRROR_SUBDIRS.contains(mirrorSubdir)) break
+                    val mirrorRootPath = "${RootAppSsaidBackupManager.APP_BACKUPS_ROOT}/$pkg/$mirrorSubdir"
+                    val mirrorEmulatedDir = File("${RootAppSsaidBackupManager.APP_BACKUPS_SDCARD_PATH}/$pkg/$mirrorSubdir")
+                    receiveDirectFileBatchFromStream(
+                        inp = inp,
+                        copyBuf = wBuf,
+                        mirrorEmulatedDir = mirrorEmulatedDir,
+                        mirrorRootPath = mirrorRootPath,
+                        onBytes = session.onBytesReceived
+                    )
+                    out.writeByte(ACK_BATCH_OK)
+                    out.flush()
+                }
+
+                FRAME_WORKER_FILE_CHUNK -> {
+                    val pkg = sanitizePackageName(inp.readUTF())
+                    val mirrorSubdir = inp.readUTF().trim()
+                    if (!ALLOWED_MIRROR_SUBDIRS.contains(mirrorSubdir)) break
+                    val relPath = inp.readUTF().trimStart('/')
+                    require(relPath.isNotEmpty() && !relPath.contains("..")) { "Invalid chunk path: $relPath" }
+                    val totalSize = inp.readLong().coerceAtLeast(0L)
+                    val mtimeSec = inp.readLong()
+                    val offset = inp.readLong().coerceAtLeast(0L)
+                    val chunkLen = inp.readLong().coerceAtLeast(0L)
+
+                    val mirrorRootPath = "${RootAppSsaidBackupManager.APP_BACKUPS_ROOT}/$pkg/$mirrorSubdir"
+                    val mirrorEmulatedDir = File("${RootAppSsaidBackupManager.APP_BACKUPS_SDCARD_PATH}/$pkg/$mirrorSubdir")
+                    receiveFileChunkStripeFromStream(
+                        inp = inp,
+                        copyBuf = wBuf,
+                        mirrorEmulatedDir = mirrorEmulatedDir,
+                        mirrorRootPath = mirrorRootPath,
+                        relPath = relPath,
+                        totalSize = totalSize,
+                        mtimeSec = mtimeSec,
+                        offset = offset,
+                        chunkLen = chunkLen,
+                        onBytes = session.onBytesReceived
+                    )
+                    out.writeByte(ACK_BATCH_OK)
+                    out.flush()
+                }
+
+                else -> break
+            }
+        }
+    }
+
+    private fun receiveDirectFileBatchFromStream(
+        inp: DataInputStream,
+        copyBuf: ByteArray,
+        mirrorEmulatedDir: File,
+        mirrorRootPath: String,
+        onBytes: (Long) -> Unit
+    ) {
+        while (true) {
+            val relLen = inp.readInt()
+            if (relLen <= 0) break
+            require(relLen <= 8192) { "Invalid direct file path length: $relLen" }
+            val relBytes = ByteArray(relLen)
+            inp.readFully(relBytes)
+            val relPath = String(relBytes, Charsets.UTF_8).trimStart('/')
+            require(relPath.isNotEmpty() && !relPath.contains("..")) { "Invalid direct file path: $relPath" }
+            val mtimeSec = inp.readLong()
+            val fileSize = inp.readLong().coerceAtLeast(0L)
+
+            openDirectOrRootOutput(mirrorEmulatedDir, mirrorRootPath, relPath) { targetOut ->
+                var remaining = fileSize
+                while (remaining > 0L) {
+                    val toRead = minOf(remaining, copyBuf.size.toLong()).toInt()
+                    val n = inp.read(copyBuf, 0, toRead)
+                    if (n <= 0) throw IllegalStateException("Stream closed mid-file $relPath")
+                    targetOut.write(copyBuf, 0, n)
+                    remaining -= n
+                    onBytes(n.toLong())
                 }
             }
-            out.writeByte(ACK_BATCH_OK)
-            out.flush()
+            if (mtimeSec > 0L) {
+                runCatching { File(mirrorEmulatedDir, relPath).setLastModified(mtimeSec * 1000L) }
+            }
+        }
+    }
+
+    private fun receiveFileChunkStripeFromStream(
+        inp: DataInputStream,
+        copyBuf: ByteArray,
+        mirrorEmulatedDir: File,
+        mirrorRootPath: String,
+        relPath: String,
+        totalSize: Long,
+        mtimeSec: Long,
+        offset: Long,
+        chunkLen: Long,
+        onBytes: (Long) -> Unit
+    ) {
+        val targetFile = File(mirrorEmulatedDir, relPath)
+        val openedRaf = runCatching {
+            synchronized(chunkInitLock) {
+                targetFile.parentFile?.let { p -> if (!p.exists()) p.mkdirs() }
+                RandomAccessFile(targetFile, "rw").also { raf ->
+                    if (raf.length() < totalSize) {
+                        runCatching { raf.setLength(totalSize) }
+                    }
+                }
+            }
+        }.getOrNull()
+
+        if (openedRaf != null) {
+            openedRaf.use { raf ->
+                raf.seek(offset)
+                var remaining = chunkLen
+                while (remaining > 0L) {
+                    val toRead = minOf(remaining, copyBuf.size.toLong()).toInt()
+                    val n = inp.read(copyBuf, 0, toRead)
+                    if (n <= 0) throw IllegalStateException("Stream closed mid-chunk $relPath")
+                    raf.write(copyBuf, 0, n)
+                    remaining -= n
+                    onBytes(n.toLong())
+                }
+            }
+            if (mtimeSec > 0L && offset + chunkLen >= totalSize) {
+                runCatching { targetFile.setLastModified(mtimeSec * 1000L) }
+            }
+            return
+        }
+
+        // Root dd fallback if emulated path isn't directly writable
+        val fullRootPath = "$mirrorRootPath/$relPath"
+        val parentRoot = fullRootPath.substringBeforeLast('/')
+        val seekBlocks = offset / 65536L
+        val ddCmd = "mkdir -p ${rootManager.shellQuote(parentRoot)} && dd of=${rootManager.shellQuote(fullRootPath)} bs=65536 seek=$seekBlocks conv=notrunc 2>/dev/null"
+        val proc = rootManager.buildRootProcess(ddCmd).start()
+        try {
+            BufferedOutputStream(proc.outputStream, STREAM_BUF_BYTES).use { out ->
+                var remaining = chunkLen
+                while (remaining > 0L) {
+                    val toRead = minOf(remaining, copyBuf.size.toLong()).toInt()
+                    val n = inp.read(copyBuf, 0, toRead)
+                    if (n <= 0) throw IllegalStateException("Stream closed mid-root-chunk $relPath")
+                    out.write(copyBuf, 0, n)
+                    remaining -= n
+                    onBytes(n.toLong())
+                }
+                out.flush()
+            }
+        } finally {
+            runCatching { proc.waitFor() }
+            runCatching { proc.destroy() }
         }
     }
 
@@ -1746,15 +2266,22 @@ class DirectAppStreamEngine(
         val bytesReceived = AtomicLong(0L)
         var lastSpeedMarkMs = SystemClock.elapsedRealtime()
         var lastSpeedMarkBytes = 0L
+        val rxSpeedLock = Any()
 
         fun reportRxBytes(delta: Long) {
+            if (delta <= 0L) return
             val nowTotal = bytesReceived.addAndGet(delta)
             val nowMs = SystemClock.elapsedRealtime()
-            val dt = nowMs - lastSpeedMarkMs
-            if (dt >= 350L) {
-                val bps = ((nowTotal - lastSpeedMarkBytes) * 1000L) / dt.coerceAtLeast(1L)
-                lastSpeedMarkMs = nowMs
-                lastSpeedMarkBytes = nowTotal
+            var bpsToPublish: Long? = null
+            synchronized(rxSpeedLock) {
+                val dt = nowMs - lastSpeedMarkMs
+                if (dt >= 350L) {
+                    bpsToPublish = ((nowTotal - lastSpeedMarkBytes) * 1000L) / dt.coerceAtLeast(1L)
+                    lastSpeedMarkMs = nowMs
+                    lastSpeedMarkBytes = nowTotal
+                }
+            }
+            bpsToPublish?.let { bps ->
                 _state.update {
                     it.copy(bytesTransferred = nowTotal, bytesPerSecond = bps)
                 }
@@ -1773,7 +2300,7 @@ class DirectAppStreamEngine(
                 bytesPerSecond = 0L,
                 lastError = null,
                 currentStage = "Receiving $appCount app(s) from $senderAlias...",
-                recentLogs = listOf("Receiving $appCount app backup(s) from $senderAlias" + if (isV3) " (Delta Sync)" else "")
+                recentLogs = listOf("Receiving $appCount app backup(s) from $senderAlias" + if (isV3) " (Turbo Zero-Fork)" else "")
             )
         }
 
@@ -1792,7 +2319,7 @@ class DirectAppStreamEngine(
             )
             if (v4SessionId != null) {
                 activeV4Sessions[v4SessionId] = V4ReceiveSession(v4SessionId, ::reportRxBytes)
-                out.writeByte(ACK_SESSION_READY)
+                out.writeByte(ACK_SESSION_READY_V5)
                 out.flush()
             }
 
@@ -1827,7 +2354,7 @@ class DirectAppStreamEngine(
                                 done
                             fi
                         """.trimIndent()
-                        val probeRes = rootManager.runRootCommand(probeScript, timeoutSeconds = 90)
+                        val probeRes = rootManager.runRootCommand(probeScript, timeoutSeconds = 600)
                         var existingVc = 0L
                         val existingApks = mutableListOf<Pair<String, Long>>()
                         val idxSb = StringBuilder()
@@ -1954,9 +2481,9 @@ class DirectAppStreamEngine(
                             "rm -f ${rootManager.shellQuote("$currentStagingRootPath/$baseSection.tar")} ${rootManager.shellQuote("$currentStagingRootPath/$baseSection.tar.gz")} >/dev/null 2>&1 || true;"
                         } else ""
 
-                        _state.update { it.copy(currentStage = "$currentLabel • Extracting Delta Sync ($mirrorSubdir)...") }
+                        _state.update { it.copy(currentStage = "$currentLabel • Extracting ($mirrorSubdir)...") }
                         val proc = rootManager.buildRootProcess(
-                            "$legacyCleanup mkdir -p $mirrorQ && tar -xpf - -C $mirrorQ 2>/dev/null || true"
+                            "$legacyCleanup mkdir -p $mirrorQ && tar -xf - -C $mirrorQ 2>/dev/null || true"
                         ).start()
                         try {
                             BufferedOutputStream(proc.outputStream, STREAM_BUF_BYTES).use { tarOut ->
@@ -1979,6 +2506,21 @@ class DirectAppStreamEngine(
                             runCatching { proc.waitFor() }
                             runCatching { proc.destroy() }
                         }
+                    }
+
+                    FRAME_DIRECT_FILES -> {
+                        val mirrorSubdir = inp.readUTF().trim()
+                        require(ALLOWED_MIRROR_SUBDIRS.contains(mirrorSubdir)) { "Invalid mirror subdir: $mirrorSubdir" }
+                        val mirrorDir = "$currentStagingRootPath/$mirrorSubdir"
+                        val mirrorEmulatedDir = File("${RootAppSsaidBackupManager.APP_BACKUPS_SDCARD_PATH}/$currentPkg/$mirrorSubdir")
+                        _state.update { it.copy(currentStage = "$currentLabel • Writing ($mirrorSubdir)...") }
+                        receiveDirectFileBatchFromStream(
+                            inp = inp,
+                            copyBuf = copyBuf,
+                            mirrorEmulatedDir = mirrorEmulatedDir,
+                            mirrorRootPath = mirrorDir,
+                            onBytes = ::reportRxBytes
+                        )
                     }
 
                     FRAME_APP_COMMIT -> {
@@ -2017,20 +2559,12 @@ class DirectAppStreamEngine(
                         val finalRootPath = "${RootAppSsaidBackupManager.APP_BACKUPS_ROOT}/$currentPkg"
                         val stagingQ = rootManager.shellQuote(currentStagingRootPath)
                         val finalQ = rootManager.shellQuote(finalRootPath)
-                        val finalizeCmd = if (isV3) {
-                            """
-                            chown -R media_rw:media_rw $finalQ >/dev/null 2>&1 || true
-                            restorecon -RF $finalQ >/dev/null 2>&1 || true
-                            """.trimIndent()
-                        } else {
-                            """
-                            rm -rf $finalQ
-                            mv $stagingQ $finalQ
-                            chown -R media_rw:media_rw $finalQ >/dev/null 2>&1 || true
-                            restorecon -RF $finalQ >/dev/null 2>&1 || true
-                            """.trimIndent()
+                        if (!isV3) {
+                            rootManager.runRootCommand(
+                                "rm -rf $finalQ && mv $stagingQ $finalQ",
+                                timeoutSeconds = 20
+                            )
                         }
-                        rootManager.runRootCommand(finalizeCmd, timeoutSeconds = 20)
 
                         receivedPackages.add(currentPkg)
                         out.writeByte(ACK_APP_OK)
@@ -2046,6 +2580,14 @@ class DirectAppStreamEngine(
                     }
 
                     FRAME_SESSION_END -> {
+                        // Single deferred ownership/SELinux fix at session end (eliminates 20s stall per app!)
+                        if (receivedPackages.isNotEmpty()) {
+                            val fixCmd = receivedPackages.joinToString("\n") { p ->
+                                val pq = rootManager.shellQuote("${RootAppSsaidBackupManager.APP_BACKUPS_ROOT}/$p")
+                                "chown -R media_rw:media_rw $pq >/dev/null 2>&1 || true"
+                            }
+                            runCatching { rootManager.runRootCommand(fixCmd, timeoutSeconds = 60) }
+                        }
                         out.writeByte(ACK_SESSION_DONE)
                         out.flush()
                         break

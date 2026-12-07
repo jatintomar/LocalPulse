@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -23,10 +24,14 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import com.example.data.TransferDiagnosticLog
+import com.example.network.NetworkUtils
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.util.Locale
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
@@ -98,6 +103,9 @@ data class AppSsaidJobState(
     val currentAppName: String = "",
     val completedCount: Int = 0,
     val totalCount: Int = 0,
+    val bytesProcessed: Long = 0L,
+    val expectedTotalBytes: Long = 0L,
+    val bytesPerSecond: Long = 0L,
     val statusMessage: String = "",
     val recentLogs: List<String> = emptyList(),
     val ssaidModifiedRequiresReboot: Boolean = false,
@@ -105,7 +113,12 @@ data class AppSsaidJobState(
     val lastError: String? = null
 ) {
     val progressFraction: Float
-        get() = if (totalCount > 0) (completedCount.toFloat() / totalCount.toFloat()).coerceIn(0f, 1f) else 0f
+        get() = when {
+            expectedTotalBytes > 0L && bytesProcessed > 0L ->
+                (bytesProcessed.toDouble() / expectedTotalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+            totalCount > 0 -> (completedCount.toFloat() / totalCount.toFloat()).coerceIn(0f, 1f)
+            else -> 0f
+        }
 }
 
 /**
@@ -593,17 +606,32 @@ class RootAppSsaidBackupManager(
         return false
     }
 
+    private fun writeTempPathListFile(paths: List<String>, prefix: String): File {
+        val listFile = File(
+            context.cacheDir,
+            "${prefix}_${android.os.Process.myPid()}_${System.nanoTime()}.txt"
+        )
+        listFile.writeText(paths.joinToString("\n") + "\n", Charsets.UTF_8)
+        listFile.setReadable(true, false)
+        return listFile
+    }
+
     /**
-     * Zero-FUSE incremental Delta Sync copy from [srcDir] into [dstDir]:
-     * Scans both directories with `stat -c '%s|%Y|%n'`, skips unchanged files completely,
-     * and pipes ONLY new or modified files through raw `tar -cf - -T | tar -xpf - -C` batches.
+     * High-speed Zero-FUSE incremental Delta Sync copy from [srcDir] into [dstDir]:
+     * - Scans with 600s timeout so massive 10+ GB WhatsApp/Android folders never truncate mid-scan.
+     * - Copies directly readable files (e.g., Android/media, Android/obb) across 4× parallel
+     *   Zero-Fork NIO workers (no `su` fork, no `tar` overhead, full UFS speed).
+     * - Copies root-only files (/data/data, Android/data, root USB mounts) across 4× parallel
+     *   root workers using Kotlin-written list files (ZERO ARG_MAX limit!) plus an inline
+     *   per-file verification fallback so Toybox `tar -T` never silently drops a single file.
      * Returns `(copiedFiles, copiedBytes, skippedFiles, skippedBytes)`.
      */
     suspend fun deltaMirrorDirectory(
         srcDir: String,
         dstDir: String,
         excludes: List<String> = emptyList(),
-        isExternalFs: Boolean = false
+        isExternalFs: Boolean = false,
+        onBytesCopied: (Long) -> Unit = {}
     ): DeltaMirrorResult = withContext(Dispatchers.IO) {
         val srcQ = rootManager.shellQuote(srcDir)
         val dstQ = rootManager.shellQuote(dstDir)
@@ -617,7 +645,7 @@ class RootAppSsaidBackupManager(
                 cd $srcQ && find . -type f ! -name '*.lp_part' $findExcludes -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
             fi
             """.trimIndent(),
-            timeoutSeconds = 90
+            timeoutSeconds = 600
         )
         if (scanSrc.stdout.isBlank()) return@withContext DeltaMirrorResult()
 
@@ -627,7 +655,7 @@ class RootAppSsaidBackupManager(
                 cd $dstQ && find . -type f ! -name '*.lp_part' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
             fi
             """.trimIndent(),
-            timeoutSeconds = 90
+            timeoutSeconds = 600
         )
         val dstMap = HashMap<String, Pair<Long, Long>>()
         scanDst.stdout.lineSequence().forEach { line ->
@@ -641,7 +669,7 @@ class RootAppSsaidBackupManager(
             if (rel.isNotBlank()) dstMap[rel] = sz to mt
         }
 
-        val toCopy = mutableListOf<Pair<String, Long>>()
+        val toCopy = mutableListOf<Triple<String, Long, Long>>() // (relPath, size, mtimeSec)
         var skippedFiles = 0
         var skippedBytes = 0L
 
@@ -658,7 +686,7 @@ class RootAppSsaidBackupManager(
                 skippedFiles++
                 skippedBytes += sz
             } else {
-                toCopy.add(rel to sz)
+                toCopy.add(Triple(rel, sz, mt))
             }
         }
 
@@ -671,44 +699,128 @@ class RootAppSsaidBackupManager(
             )
         }
 
-        val tarExtractFlags = if (isExternalFs) "xf" else "xpf"
-        var copiedFiles = 0
-        var copiedBytes = 0L
-        var batch = mutableListOf<String>()
-        var batchBytes = 0L
+        val copiedFilesAtomic = AtomicInteger(0)
+        val copiedBytesAtomic = AtomicLong(0L)
+        val rootFallbackQueue = ConcurrentLinkedQueue<Triple<String, Long, Long>>()
 
-        suspend fun flushBatch(paths: List<String>, bytesInBatch: Long, idx: Int) {
-            if (paths.isEmpty()) return
-            val listFile = "/data/local/tmp/lp_dm_${android.os.Process.myPid()}_${idx}_${System.nanoTime()}.txt"
-            val b64 = Base64.encodeToString(paths.joinToString("\n").toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-            val cmd = """
-                mkdir -p $dstQ
-                echo '$b64' | base64 -d > '$listFile'
-                (cd $srcQ && tar -cf - -T '$listFile' 2>/dev/null) | tar -$tarExtractFlags - -C $dstQ 2>/dev/null || true
-                rm -f '$listFile'
-            """.trimIndent()
-            rootManager.runRootCommand(cmd, timeoutSeconds = 240)
-            copiedFiles += paths.size
-            copiedBytes += bytesInBatch
-        }
+        // Fast-Path A: Zero-Fork 4× Parallel NIO Copy for directly accessible storage (e.g. Android/media, Android/obb)
+        val emulatedSrcRoot = File(rootManager.toEmulatedStoragePath(srcDir))
+        val emulatedDstRoot = File(rootManager.toEmulatedStoragePath(dstDir))
+        val canTryDirectNio = !isExternalFs &&
+            !srcDir.startsWith("/data/data") &&
+            !srcDir.startsWith("/data/user_de") &&
+            !srcDir.contains("/Android/data") &&
+            !dstDir.startsWith("/data/data") &&
+            !dstDir.startsWith("/data/user_de") &&
+            !dstDir.contains("/Android/data") &&
+            emulatedSrcRoot.isDirectory &&
+            emulatedSrcRoot.canRead() &&
+            (emulatedDstRoot.isDirectory || emulatedDstRoot.mkdirs()) &&
+            emulatedDstRoot.canWrite()
 
-        var batchIdx = 0
-        for ((rel, sz) in toCopy) {
-            batch.add(rel)
-            batchBytes += sz
-            if (batch.size >= 800 || batchBytes >= 128L * 1024L * 1024L) {
-                flushBatch(batch, batchBytes, batchIdx++)
-                batch = mutableListOf()
-                batchBytes = 0L
+        if (canTryDirectNio) {
+            val directQueue = ConcurrentLinkedQueue<Triple<String, Long, Long>>(toCopy)
+            val nioWorkers = minOf(4, toCopy.size.coerceAtLeast(1))
+            coroutineScope {
+                List(nioWorkers) {
+                    async(Dispatchers.IO) {
+                        val buf = ByteArray(1024 * 1024) // 1 MB copy buffer
+                        while (true) {
+                            val item = directQueue.poll() ?: break
+                            val (rel, expectedSz, mtimeSec) = item
+                            val srcFile = File(emulatedSrcRoot, rel)
+                            val dstFile = File(emulatedDstRoot, rel)
+                            val ok = runCatching {
+                                if (!srcFile.isFile || !srcFile.canRead()) return@runCatching false
+                                dstFile.parentFile?.let { p -> if (!p.exists()) p.mkdirs() }
+                                var fileBytes = 0L
+                                FileInputStream(srcFile).use { fis ->
+                                    FileOutputStream(dstFile).use { fos ->
+                                        while (true) {
+                                            val n = fis.read(buf)
+                                            if (n <= 0) break
+                                            fos.write(buf, 0, n)
+                                            fileBytes += n
+                                            onBytesCopied(n.toLong())
+                                        }
+                                    }
+                                }
+                                if (mtimeSec > 0L) {
+                                    dstFile.setLastModified(mtimeSec * 1000L)
+                                }
+                                copiedFilesAtomic.incrementAndGet()
+                                copiedBytesAtomic.addAndGet(if (fileBytes > 0L) fileBytes else expectedSz)
+                                true
+                            }.getOrDefault(false)
+                            if (!ok) {
+                                rootFallbackQueue.add(item)
+                            }
+                        }
+                    }
+                }.awaitAll()
             }
+        } else {
+            rootFallbackQueue.addAll(toCopy)
         }
-        if (batch.isNotEmpty()) {
-            flushBatch(batch, batchBytes, batchIdx)
+
+        // Fast-Path B: Zero-ARG_MAX 4× Parallel Root Copy with per-file completeness verification
+        val remainingRootFiles = rootFallbackQueue.toList()
+        if (remainingRootFiles.isNotEmpty()) {
+            rootManager.runRootCommand("mkdir -p $dstQ", timeoutSeconds = 15)
+            val tarExtractFlags = if (isExternalFs) "xf" else "xpf"
+            val cpFlags = if (isExternalFs) "-f" else "-pf"
+
+            val batches = mutableListOf<Pair<List<String>, Long>>()
+            var curPaths = mutableListOf<String>()
+            var curBytes = 0L
+            for ((rel, sz, _) in remainingRootFiles) {
+                curPaths.add(rel)
+                curBytes += sz
+                // Safe batch size (250 files / 64 MB) — fast, parallelizable, and zero timeout risk
+                if (curPaths.size >= 250 || curBytes >= 64L * 1024L * 1024L) {
+                    batches.add(curPaths to curBytes)
+                    curPaths = mutableListOf()
+                    curBytes = 0L
+                }
+            }
+            if (curPaths.isNotEmpty()) {
+                batches.add(curPaths to curBytes)
+            }
+
+            val rootWorkerSem = Semaphore(if (isExternalFs) 2 else 4)
+            coroutineScope {
+                batches.mapIndexed { idx, (paths, bytesInBatch) ->
+                    async(Dispatchers.IO) {
+                        rootWorkerSem.withPermit {
+                            val listFile = writeTempPathListFile(paths, "lp_dm_$idx")
+                            val listQ = rootManager.shellQuote(listFile.absolutePath)
+                            try {
+                                val cmd = """
+                                    (cd $srcQ && tar -cf - -T $listQ 2>/dev/null) | tar -$tarExtractFlags - -C $dstQ 2>/dev/null || true
+                                    while IFS= read -r rel; do
+                                        [ -z "${'$'}rel" ] && continue
+                                        if [ ! -e "$dstDir/${'$'}rel" ] && [ -e "$srcDir/${'$'}rel" ]; then
+                                            mkdir -p "$dstDir/${'$'}(dirname "${'$'}rel")" 2>/dev/null || true
+                                            cp $cpFlags "$srcDir/${'$'}rel" "$dstDir/${'$'}rel" 2>/dev/null || true
+                                        fi
+                                    done < $listQ
+                                """.trimIndent()
+                                rootManager.runRootCommand(cmd, timeoutSeconds = 600)
+                                copiedFilesAtomic.addAndGet(paths.size)
+                                copiedBytesAtomic.addAndGet(bytesInBatch)
+                                onBytesCopied(bytesInBatch)
+                            } finally {
+                                runCatching { listFile.delete() }
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
         }
 
         DeltaMirrorResult(
-            copiedFiles = copiedFiles,
-            copiedBytes = copiedBytes,
+            copiedFiles = copiedFilesAtomic.get(),
+            copiedBytes = copiedBytesAtomic.get(),
             skippedFiles = skippedFiles,
             skippedBytes = skippedBytes
         )
@@ -929,6 +1041,7 @@ class RootAppSsaidBackupManager(
         destBaseRoot: String = APP_BACKUPS_ROOT,
         liveSsaidMap: Map<String, String>,
         isExternalFs: Boolean = !destBaseRoot.startsWith("/data/media/0"),
+        onBytesCopied: (Long) -> Unit = {},
         onDetailLog: (String) -> Unit = {}
     ): Pair<Boolean, DeltaMirrorResult> = withContext(Dispatchers.IO) {
         val pkg = app.packageName
@@ -986,7 +1099,7 @@ class RootAppSsaidBackupManager(
                     echo "APK_COUNT=${'$'}CNT"
                 fi
             """.trimIndent()
-            val apkRes = rootManager.runRootCommand(apkCheckScript, timeoutSeconds = 45)
+            val apkRes = rootManager.runRootCommand(apkCheckScript, timeoutSeconds = 60)
             apkCount = apkRes.stdout.lines()
                 .firstOrNull { it.startsWith("APK_COUNT=") }
                 ?.removePrefix("APK_COUNT=")?.trim()?.toIntOrNull() ?: 0
@@ -996,6 +1109,7 @@ class RootAppSsaidBackupManager(
             } else {
                 totalCopiedFiles += apkCount
                 totalCopiedBytes += app.apkBytes
+                if (app.apkBytes > 0L) onBytesCopied(app.apkBytes)
             }
         }
 
@@ -1024,7 +1138,8 @@ class RootAppSsaidBackupManager(
                     srcDir = srcPath,
                     dstDir = "$destDir/$mirrorName",
                     excludes = excludes,
-                    isExternalFs = isExternalFs
+                    isExternalFs = isExternalFs,
+                    onBytesCopied = onBytesCopied
                 )
                 totalCopiedFiles += res.copiedFiles
                 totalCopiedBytes += res.copiedBytes
@@ -1057,11 +1172,14 @@ class RootAppSsaidBackupManager(
                 }
                 appendLine("echo 'TAR_APP_OK'")
             }
-            val tarRes = rootManager.runRootCommand(tarScript, timeoutSeconds = 300)
+            val tarRes = rootManager.runRootCommand(tarScript, timeoutSeconds = 1800)
             if (!tarRes.stdout.contains("TAR_APP_OK")) {
                 onDetailLog("✗ Failed ${app.label}: ${tarRes.stderr.take(100)}")
                 return@withContext false to DeltaMirrorResult()
             }
+            val approxBytes = (if (options.includeUserData) app.dataBytes else 0L) +
+                (if (options.includeExternalDataAndObb) app.androidFolderBytes else 0L)
+            if (approxBytes > 0L) onBytesCopied(approxBytes)
         }
 
         // 3) Capture Runtime Permissions & AppOps (pm grant / appops set bundle)
@@ -1134,7 +1252,7 @@ class RootAppSsaidBackupManager(
             }
             appendLine("echo 'MANIFEST_OK'")
         }
-        val finRes = rootManager.runRootCommand(finalizeScript, timeoutSeconds = 20)
+        val finRes = rootManager.runRootCommand(finalizeScript, timeoutSeconds = 120)
         val ok = finRes.stdout.contains("MANIFEST_OK")
         val summaryDelta = DeltaMirrorResult(
             copiedFiles = totalCopiedFiles,
@@ -1146,7 +1264,7 @@ class RootAppSsaidBackupManager(
     }
 
     /**
-     * Starts high-speed parallel Zero-FUSE backup (3 concurrent workers + Delta Sync + CPU/I-O boost)
+     * Starts high-speed parallel Zero-FUSE backup (4× NIO + root workers + Delta Sync + CPU/I-O boost)
      * for the selected apps into [customBackupRoot] (defaults to `/data/media/0/LocalPulse/AppBackups/`).
      */
     fun startBackup(
@@ -1158,6 +1276,11 @@ class RootAppSsaidBackupManager(
         if (apps.isEmpty()) return
         val destBase = customBackupRoot?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() } ?: APP_BACKUPS_ROOT
         val isExternal = !destBase.startsWith("/data/media/0")
+        val expectedBytes = apps.sumOf { app ->
+            (if (options.includeApk) app.apkBytes else 0L) +
+                (if (options.includeUserData) app.dataBytes else 0L) +
+                (if (options.includeExternalDataAndObb) app.androidFolderBytes else 0L)
+        }
         activeJob?.cancel()
         activeJob = scope.launch(Dispatchers.IO) {
             _state.value = AppSsaidJobState(
@@ -1165,23 +1288,51 @@ class RootAppSsaidBackupManager(
                 operation = AppSsaidJobOperation.BACKUP,
                 totalCount = apps.size,
                 completedCount = 0,
-                statusMessage = "Turbo Zero-FUSE backup (3× workers) for ${apps.size} app(s)..."
+                bytesProcessed = 0L,
+                expectedTotalBytes = expectedBytes,
+                bytesPerSecond = 0L,
+                statusMessage = "Turbo Zero-FUSE backup (4× parallel workers) for ${apps.size} app(s)..."
             )
             val successCount = AtomicInteger(0)
             val failedCount = AtomicInteger(0)
             val completedCount = AtomicInteger(0)
             val skippedFilesTotal = AtomicInteger(0)
             val skippedBytesTotal = AtomicLong(0L)
+            val bytesTotal = AtomicLong(0L)
+            var lastSpeedMarkMs = SystemClock.elapsedRealtime()
+            var lastSpeedMarkBytes = 0L
+            val speedLock = Any()
+
+            fun reportBytes(delta: Long) {
+                if (delta <= 0L) return
+                val nowTotal = bytesTotal.addAndGet(delta)
+                val nowMs = SystemClock.elapsedRealtime()
+                var bpsToPublish: Long? = null
+                synchronized(speedLock) {
+                    val dt = nowMs - lastSpeedMarkMs
+                    if (dt >= 350L) {
+                        bpsToPublish = ((nowTotal - lastSpeedMarkBytes) * 1000L) / dt.coerceAtLeast(1L)
+                        lastSpeedMarkMs = nowMs
+                        lastSpeedMarkBytes = nowTotal
+                    }
+                }
+                bpsToPublish?.let { bps ->
+                    _state.update {
+                        it.copy(bytesProcessed = nowTotal, bytesPerSecond = bps)
+                    }
+                }
+            }
+
             val boostSession = runCatching { rootManager.boostTransferProcessPriority() }.getOrNull()
 
             try {
                 val liveSsaidMap = if (options.includeSsaid) readAllAppSsaids() else emptyMap()
-                val workerPool = Semaphore(3)
+                val workerPool = Semaphore(4)
                 val destLabel = if (isExternal) destBase.substringAfterLast('/') else "/LocalPulse/AppBackups"
-                appendLog("⚡ Turbo Backup (${if (options.compressArchives) "Gzip" else "Uncompressed Delta Sync"} • 3× parallel workers) → $destLabel")
+                appendLog("⚡ Turbo Backup (${if (options.compressArchives) "Gzip" else "Zero-Fork NIO + Delta Sync"} • 4× parallel workers) → $destLabel")
 
                 coroutineScope {
-                    apps.mapIndexed { index, app ->
+                    apps.map { app ->
                         async(Dispatchers.IO) {
                             workerPool.withPermit {
                                 _state.update {
@@ -1196,6 +1347,7 @@ class RootAppSsaidBackupManager(
                                     destBaseRoot = destBase,
                                     liveSsaidMap = liveSsaidMap,
                                     isExternalFs = isExternal,
+                                    onBytesCopied = ::reportBytes,
                                     onDetailLog = { appendLog(it) }
                                 )
                                 val done = completedCount.incrementAndGet()
@@ -1205,31 +1357,37 @@ class RootAppSsaidBackupManager(
                                     skippedBytesTotal.addAndGet(delta.skippedBytes)
                                     val ssaidVal = if (options.includeSsaid) (liveSsaidMap[app.packageName] ?: app.currentSsaid) else null
                                     val ssaidNote = if (!ssaidVal.isNullOrBlank()) " • SSAID saved" else ""
+                                    val copiedNote = if (delta.copiedBytes > 0L) " • ${NetworkUtils.formatBytes(delta.copiedBytes)}" else ""
                                     val skipNote = if (delta.skippedFiles > 0) " • skipped ${delta.skippedFiles} unchanged" else ""
-                                    appendLog("✓ [${done}/${apps.size}] ${app.label}$skipNote$ssaidNote")
+                                    appendLog("✓ [${done}/${apps.size}] ${app.label}$copiedNote$skipNote$ssaidNote")
                                 } else {
                                     failedCount.incrementAndGet()
                                     appendLog("✗ [${done}/${apps.size}] Failed ${app.label}")
                                 }
-                                _state.update { it.copy(completedCount = done) }
+                                _state.update { it.copy(completedCount = done, bytesProcessed = bytesTotal.get()) }
                             }
                         }
                     }.awaitAll()
                 }
 
                 // Single kernel flush at the very end for maximum speed!
-                rootManager.runRootCommand("sync", timeoutSeconds = 20)
+                rootManager.runRootCommand("sync", timeoutSeconds = 30)
 
                 val okTotal = successCount.get()
                 val errTotal = failedCount.get()
+                val finalBytes = bytesTotal.get()
                 val skippedCount = skippedFilesTotal.get()
-                val skipSummary = if (skippedCount > 0) " • Delta Sync skipped $skippedCount unchanged files" else ""
-                val summary = "Backed up $okTotal/${apps.size} app(s) → $destLabel$skipSummary" +
+                val bytesSummary = if (finalBytes > 0L) " (${NetworkUtils.formatBytes(finalBytes)} written)" else ""
+                val skipSummary = if (skippedCount > 0) " • Delta Sync skipped $skippedCount unchanged (${NetworkUtils.formatBytes(skippedBytesTotal.get())})" else ""
+                val summary = "Backed up $okTotal/${apps.size} app(s)$bytesSummary → $destLabel$skipSummary" +
                     if (errTotal > 0) " ($errTotal failed)" else ""
                 _state.update {
                     it.copy(
                         isRunning = false,
                         completedCount = apps.size,
+                        bytesProcessed = finalBytes,
+                        expectedTotalBytes = finalBytes.coerceAtLeast(expectedBytes),
+                        bytesPerSecond = 0L,
                         statusMessage = summary,
                         lastSummary = summary,
                         lastError = if (errTotal > 0) "$errTotal app(s) had backup errors" else null
@@ -1240,6 +1398,7 @@ class RootAppSsaidBackupManager(
                 _state.update {
                     it.copy(
                         isRunning = false,
+                        bytesPerSecond = 0L,
                         statusMessage = "Backup cancelled",
                         lastError = "Cancelled by user"
                     )
@@ -1250,6 +1409,7 @@ class RootAppSsaidBackupManager(
                 _state.update {
                     it.copy(
                         isRunning = false,
+                        bytesPerSecond = 0L,
                         statusMessage = msg,
                         lastError = msg
                     )
