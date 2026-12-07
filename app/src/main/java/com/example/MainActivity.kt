@@ -1003,6 +1003,7 @@ private fun LocalPulseApp(
                 currentTab = PulseTab.ROOT
                 viewModel.runPostRestoreAppHealthCheck(emptyList(), false)
             },
+            onGrantPermissionsViaRoot = viewModel::grantPersonalPermissionsViaRoot,
             onDismiss = { showPhoneSwitchWizard = false }
         )
     }

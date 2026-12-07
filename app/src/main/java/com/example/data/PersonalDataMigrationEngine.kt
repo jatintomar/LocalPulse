@@ -134,12 +134,81 @@ class PersonalDataMigrationEngine(
         }
     }
 
+    /**
+     * On rooted devices, Android 13+ Restricted Settings can still silently block `READ_SMS`
+     * for sideloaded APKs even after the user taps "Allow" on every popup. Clearing
+     * `ACCESS_RESTRICTED_SETTINGS` and granting the runtime permissions via `pm grant`
+     * + `appops` unblocks full SMS/Call/Contacts/Calendar access in one shot.
+     */
+    suspend fun tryGrantPersonalPermissionsViaRoot(): Boolean = withContext(Dispatchers.IO) {
+        if (!rootManager.checkRootAccessFast()) return@withContext false
+        val pkg = rootManager.shellQuote(context.packageName)
+        val perms = listOf(
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.WRITE_CONTACTS,
+            Manifest.permission.READ_SMS,
+            Manifest.permission.READ_CALL_LOG,
+            Manifest.permission.WRITE_CALL_LOG,
+            Manifest.permission.READ_CALENDAR,
+            Manifest.permission.WRITE_CALENDAR
+        )
+        val appOps = listOf(
+            "ACCESS_RESTRICTED_SETTINGS",
+            "READ_CONTACTS",
+            "WRITE_CONTACTS",
+            "READ_SMS",
+            "READ_CALL_LOG",
+            "WRITE_CALL_LOG",
+            "READ_CALENDAR",
+            "WRITE_CALENDAR"
+        )
+        val script = buildString {
+            appOps.forEach { op ->
+                appendLine("cmd appops set $pkg $op allow >/dev/null 2>&1 || appops set $pkg $op allow >/dev/null 2>&1 || true")
+            }
+            perms.forEach { perm ->
+                appendLine("pm grant $pkg $perm >/dev/null 2>&1 || true")
+            }
+            appendLine("echo ROOT_PERMS_DONE")
+        }
+        val res = rootManager.runRootCommand(script, timeoutSeconds = 12)
+        res.stdout.contains("ROOT_PERMS_DONE")
+    }
+
+    private fun adoptLegacyNestedBundleIfPresent(canonicalDir: File) {
+        val ext = Environment.getExternalStorageDirectory()
+        val legacyNested = File(ext, "LocalPulse/LocalPulse/PersonalBackup")
+        if (!legacyNested.exists() || !legacyNested.isDirectory) return
+        canonicalDir.mkdirs()
+        legacyNested.listFiles()?.forEach { f ->
+            if (f.isFile && f.length() > 0L) {
+                val dest = File(canonicalDir, f.name)
+                if (!dest.exists() || f.lastModified() > dest.lastModified()) {
+                    runCatching { f.copyTo(dest, overwrite = true); f.delete() }
+                } else {
+                    runCatching { f.delete() }
+                }
+            }
+        }
+        runCatching {
+            if (legacyNested.listFiles().isNullOrEmpty()) legacyNested.delete()
+        }
+    }
+
     suspend fun refreshCountsAndBundleStatus(): Pair<PersonalDataDeviceCounts, PersonalBackupBundleStatus> =
         withContext(Dispatchers.IO) {
-            val hasContacts = hasPermission(Manifest.permission.READ_CONTACTS)
-            val hasSms = hasPermission(Manifest.permission.READ_SMS)
-            val hasCalls = hasPermission(Manifest.permission.READ_CALL_LOG)
-            val hasCal = hasPermission(Manifest.permission.READ_CALENDAR)
+            var hasContacts = hasPermission(Manifest.permission.READ_CONTACTS)
+            var hasSms = hasPermission(Manifest.permission.READ_SMS)
+            var hasCalls = hasPermission(Manifest.permission.READ_CALL_LOG)
+            var hasCal = hasPermission(Manifest.permission.READ_CALENDAR)
+
+            if ((!hasContacts || !hasSms || !hasCalls || !hasCal) && rootManager.checkRootAccessFast()) {
+                tryGrantPersonalPermissionsViaRoot()
+                hasContacts = hasPermission(Manifest.permission.READ_CONTACTS)
+                hasSms = hasPermission(Manifest.permission.READ_SMS)
+                hasCalls = hasPermission(Manifest.permission.READ_CALL_LOG)
+                hasCal = hasPermission(Manifest.permission.READ_CALENDAR)
+            }
 
             val cCount = if (hasContacts) queryCount(ContactsContract.Contacts.CONTENT_URI) else 0
             val sCount = if (hasSms) queryCount(Telephony.Sms.CONTENT_URI) else 0
@@ -159,6 +228,7 @@ class PersonalDataMigrationEngine(
             _deviceCounts.value = counts
 
             val dir = getBackupDir()
+            adoptLegacyNestedBundleIfPresent(dir)
             val cBacked = readJsonArrayCount(File(dir, CONTACTS_JSON))
             val sBacked = readJsonArrayCount(File(dir, SMS_JSON))
             val clBacked = readJsonArrayCount(File(dir, CALL_LOGS_JSON))

@@ -2134,10 +2134,13 @@ class RootTurboStreamEngine(
             .distinct()
         if (distinctPaths.isEmpty()) return
 
-        // Group entries by baseDir so paths under /data/media/0 keep their full relative subpath inside LocalPulse
+        // Group entries by baseDir so paths under /data/media/0 keep their relative subpath inside LocalPulse
+        // without creating a nested LocalPulse/LocalPulse/... folder when source paths live in LocalPulse/.
         val groupedByBase = LinkedHashMap<String, MutableList<String>>()
         for (raw in distinctPaths) {
             val (baseDir, relArg) = when {
+                raw == RECEIVER_CLONE_ROOT -> RECEIVER_CLONE_ROOT to "."
+                raw.startsWith("$RECEIVER_CLONE_ROOT/") -> RECEIVER_CLONE_ROOT to raw.removePrefix("$RECEIVER_CLONE_ROOT/")
                 raw == SENDER_STORAGE_ROOT -> SENDER_STORAGE_ROOT to "."
                 raw.startsWith("$SENDER_STORAGE_ROOT/") -> SENDER_STORAGE_ROOT to raw.removePrefix("$SENDER_STORAGE_ROOT/")
                 else -> {

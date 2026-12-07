@@ -2,7 +2,9 @@ package com.example.ui.components
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -71,6 +73,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -78,6 +81,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -172,14 +178,17 @@ fun PhoneSwitchWizardDialog(
     onCancelActive: () -> Unit,
     onEnterAmoledSaver: () -> Unit,
     onOpenRootHealthCheck: () -> Unit,
+    onGrantPermissionsViaRoot: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val pulseColors = LocalPulseColors.current
 
     var step by rememberSaveable { mutableIntStateOf(0) } // 0: Role, 1: Connect, 2: Select, 3: Migrate
     var role by rememberSaveable { mutableStateOf(initialRole) }
     var selectedPeerIp by rememberSaveable { mutableStateOf<String?>(null) }
+    var dismissedPermsBanner by rememberSaveable { mutableStateOf(false) }
 
     var includeContacts by rememberSaveable { mutableStateOf(true) }
     var includeSms by rememberSaveable { mutableStateOf(true) }
@@ -215,6 +224,18 @@ fun PhoneSwitchWizardDialog(
     LaunchedEffect(Unit) {
         onRefreshReadiness()
         onLoadSendableApks()
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                onRefreshReadiness()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     val selectedPeer = remember(discoveredDevices, selectedPeerIp) {
@@ -657,12 +678,32 @@ fun PhoneSwitchWizardDialog(
 
                         // STEP 3: Select / Restore
                         2 -> {
-                            val missingPersonalRead = !personalCounts.hasContactsPermission ||
-                                !personalCounts.hasSmsPermission ||
-                                !personalCounts.hasCallLogPermission ||
-                                !personalCounts.hasCalendarPermission
+                            val missingLabels = buildList {
+                                if (!personalCounts.hasContactsPermission) add("Contacts")
+                                if (!personalCounts.hasSmsPermission) add("SMS")
+                                if (!personalCounts.hasCallLogPermission) add("Call Logs")
+                                if (!personalCounts.hasCalendarPermission) add("Calendar")
+                            }
+                            val missingPermsToRequest = buildList {
+                                if (!personalCounts.hasContactsPermission) {
+                                    add(Manifest.permission.READ_CONTACTS)
+                                    add(Manifest.permission.WRITE_CONTACTS)
+                                }
+                                if (!personalCounts.hasSmsPermission) {
+                                    add(Manifest.permission.READ_SMS)
+                                }
+                                if (!personalCounts.hasCallLogPermission) {
+                                    add(Manifest.permission.READ_CALL_LOG)
+                                    add(Manifest.permission.WRITE_CALL_LOG)
+                                }
+                                if (!personalCounts.hasCalendarPermission) {
+                                    add(Manifest.permission.READ_CALENDAR)
+                                    add(Manifest.permission.WRITE_CALENDAR)
+                                }
+                            }
 
-                            if (missingPersonalRead) {
+                            if (missingLabels.isNotEmpty() && !dismissedPermsBanner) {
+                                val hasRestrictedHint = !personalCounts.hasSmsPermission || !personalCounts.hasCallLogPermission
                                 Surface(
                                     shape = RoundedCornerShape(14.dp),
                                     color = pulseColors.checkpointContainer.copy(alpha = 0.65f),
@@ -673,35 +714,58 @@ fun PhoneSwitchWizardDialog(
                                         verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         Text(
-                                            text = "Grant Contacts, SMS, Call Logs & Calendar Permissions",
+                                            text = "Missing Permission: ${missingLabels.joinToString(", ")}",
                                             style = MaterialTheme.typography.labelLarge,
                                             color = pulseColors.checkpoint
                                         )
                                         Text(
-                                            text = if (role == SwitchPhoneRole.OLD_PHONE_SEND) {
-                                                "Required so LocalPulse can read and migrate your personal history."
+                                            text = if (hasRestrictedHint && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                "Android 13+ Restricted Settings often blocks SMS/Call Logs on sideloaded APKs even after tapping Allow. Use Root Auto-Grant or open App Info -> ⋮ (top right) -> Allow restricted settings."
+                                            } else if (role == SwitchPhoneRole.OLD_PHONE_SEND) {
+                                                "Required so LocalPulse can read and migrate these categories."
                                             } else {
                                                 "Required so LocalPulse can write restored contacts, call history, and events."
                                             },
                                             style = MaterialTheme.typography.bodySmall
                                         )
-                                        Button(
-                                            onClick = {
-                                                personalPermLauncher.launch(
-                                                    arrayOf(
-                                                        Manifest.permission.READ_CONTACTS,
-                                                        Manifest.permission.WRITE_CONTACTS,
-                                                        Manifest.permission.READ_SMS,
-                                                        Manifest.permission.READ_CALL_LOG,
-                                                        Manifest.permission.WRITE_CALL_LOG,
-                                                        Manifest.permission.READ_CALENDAR,
-                                                        Manifest.permission.WRITE_CALENDAR
-                                                    )
-                                                )
-                                            },
-                                            modifier = Modifier.testTag("switch_grant_personal_perms_button")
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
-                                            Text("Grant Permissions")
+                                            Button(
+                                                onClick = {
+                                                    personalPermLauncher.launch(missingPermsToRequest.toTypedArray())
+                                                },
+                                                modifier = Modifier.testTag("switch_grant_personal_perms_button")
+                                            ) {
+                                                Text("Grant")
+                                            }
+                                            if (bridgeState.rootGranted) {
+                                                FilledTonalButton(
+                                                    onClick = onGrantPermissionsViaRoot,
+                                                    modifier = Modifier.testTag("switch_auto_grant_root_perms_button")
+                                                ) {
+                                                    Text("Auto-Grant (Root)")
+                                                }
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val appInfoIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                                        data = Uri.parse("package:${context.packageName}")
+                                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    }
+                                                    runCatching { context.startActivity(appInfoIntent) }
+                                                },
+                                                modifier = Modifier.testTag("switch_open_app_info_button")
+                                            ) {
+                                                Text("App Info")
+                                            }
+                                            TextButton(
+                                                onClick = { dismissedPermsBanner = true },
+                                                modifier = Modifier.testTag("switch_hide_perms_banner_button")
+                                            ) {
+                                                Text("Hide")
+                                            }
                                         }
                                     }
                                 }

@@ -3275,6 +3275,25 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun grantPersonalPermissionsViaRoot() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = personalDataEngine.tryGrantPersonalPermissionsViaRoot()
+            val (counts, _) = personalDataEngine.refreshCountsAndBundleStatus()
+            privilegedBridgeManager.refreshState()
+            val allGranted = counts.hasContactsPermission &&
+                counts.hasSmsPermission &&
+                counts.hasCallLogPermission &&
+                counts.hasCalendarPermission
+            if (allGranted) {
+                emitMessage("All Contacts, SMS, Call Logs & Calendar permissions granted via Root")
+            } else if (ok) {
+                emitMessage("Root applied appops — if SMS stays blocked, open App Info -> Allow restricted settings")
+            } else {
+                emitMessage("Root access not available — open App Info -> Allow restricted settings")
+            }
+        }
+    }
+
     fun requestShizukuPermission() {
         val requested = privilegedBridgeManager.requestShizukuPermission()
         if (!requested) {
@@ -3338,9 +3357,31 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 val srcFile = File(savedLocation)
                 if (srcFile.exists() && srcFile.isFile && srcFile.absolutePath != destFile.absolutePath) {
                     srcFile.copyTo(destFile, overwrite = true)
+                    if (destFile.exists() && destFile.length() == srcFile.length()) {
+                        srcFile.delete()
+                        // Remove redundant Downloads/LocalPulse/PersonalBackup or Downloads/PersonalBackup folder
+                        val parentDir = srcFile.parentFile
+                        if (parentDir != null &&
+                            (parentDir.name == "PersonalBackup" || parentDir.name == "SystemBackup") &&
+                            parentDir.listFiles().isNullOrEmpty()
+                        ) {
+                            val grandParent = parentDir.parentFile
+                            parentDir.delete()
+                            if (grandParent != null &&
+                                grandParent.name == "LocalPulse" &&
+                                grandParent.listFiles().isNullOrEmpty()
+                            ) {
+                                grandParent.delete()
+                            }
+                        }
+                    }
                 } else if (savedLocation.startsWith("content://")) {
-                    appContext.contentResolver.openInputStream(Uri.parse(savedLocation))?.use { inp ->
+                    val uri = Uri.parse(savedLocation)
+                    appContext.contentResolver.openInputStream(uri)?.use { inp ->
                         destFile.outputStream().use { out -> inp.copyTo(out) }
+                    }
+                    if (destFile.exists() && destFile.length() > 0L) {
+                        runCatching { appContext.contentResolver.delete(uri, null, null) }
                     }
                 }
             }
@@ -3370,7 +3411,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 lastError = null
             )
 
-            val personalRes = if (includeContacts || includeSms || includeCallLogs || includeCalendar) {
+            val wantPersonal = includeContacts || includeSms || includeCallLogs || includeCalendar
+            val personalRes = if (wantPersonal) {
                 personalDataEngine.exportPersonalData(
                     PersonalMigrationOptions(
                         includeContacts = includeContacts,
@@ -3383,7 +3425,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 PersonalMigrationResult()
             }
 
-            val sysRes = if (includeWallpaper || includeWifi || includeSystemPrefs || includeLauncher) {
+            val wantSystem = includeWallpaper || includeWifi || includeSystemPrefs || includeLauncher
+            val sysRes = if (wantSystem) {
                 systemStateManager.exportSystemState(
                     includeWifi = includeWifi,
                     includeWallpaper = includeWallpaper,
@@ -3401,27 +3444,35 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             }
             val keystoreWarnings = systemStateManager.classifyKeystoreSensitiveApps(appPairs)
 
-            val personalFiles = personalDataEngine.getAllExportedFiles().map { file ->
-                SelectedTransferItem(
-                    id = NetworkUtils.deterministicId("switch_personal", file.name, file.length().toString()),
-                    fileName = file.name,
-                    relativePath = "PersonalBackup/${file.name}",
-                    size = file.length(),
-                    mimeType = if (file.name.endsWith(".vcf")) "text/vcard" else "application/json",
-                    uriString = Uri.fromFile(file).toString(),
-                    lastModified = file.lastModified()
-                )
+            val personalFiles = if (wantPersonal) {
+                personalDataEngine.getAllExportedFiles().map { file ->
+                    SelectedTransferItem(
+                        id = NetworkUtils.deterministicId("switch_personal", file.name, file.length().toString()),
+                        fileName = file.name,
+                        relativePath = "PersonalBackup/${file.name}",
+                        size = file.length(),
+                        mimeType = if (file.name.endsWith(".vcf")) "text/vcard" else "application/json",
+                        uriString = Uri.fromFile(file).toString(),
+                        lastModified = file.lastModified()
+                    )
+                }
+            } else {
+                emptyList()
             }
-            val systemFiles = systemStateManager.getAllExportedFiles().map { file ->
-                SelectedTransferItem(
-                    id = NetworkUtils.deterministicId("switch_system", file.name, file.length().toString()),
-                    fileName = file.name,
-                    relativePath = "SystemBackup/${file.name}",
-                    size = file.length(),
-                    mimeType = if (file.name.endsWith(".png")) "image/png" else "application/octet-stream",
-                    uriString = Uri.fromFile(file).toString(),
-                    lastModified = file.lastModified()
-                )
+            val systemFiles = if (wantSystem) {
+                systemStateManager.getAllExportedFiles().map { file ->
+                    SelectedTransferItem(
+                        id = NetworkUtils.deterministicId("switch_system", file.name, file.length().toString()),
+                        fileName = file.name,
+                        relativePath = "SystemBackup/${file.name}",
+                        size = file.length(),
+                        mimeType = if (file.name.endsWith(".png")) "image/png" else "application/octet-stream",
+                        uriString = Uri.fromFile(file).toString(),
+                        lastModified = file.lastModified()
+                    )
+                }
+            } else {
+                emptyList()
             }
 
             val apkItems = if (includeApps && selectedApkApps.isNotEmpty()) {
@@ -3449,10 +3500,10 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             val autoPrimaryIp = _rootAutoConnectState.value.primaryIp.ifBlank { peer.ip }
 
             if (rootGranted && (includeMediaFolders || includeApps) && selectedApkApps.isEmpty()) {
-                // Fast Root Turbo engine + include personal/system backup folders
+                // Fast Root Turbo engine + include personal/system backup folders if requested
                 val switchFolders = listOfNotNull(
-                    personalDataEngine.getBackupDir().takeIf { it.exists() }?.absolutePath,
-                    systemStateManager.getSystemBackupDir().takeIf { it.exists() }?.absolutePath
+                    personalDataEngine.getBackupDir().takeIf { wantPersonal && it.exists() }?.absolutePath,
+                    systemStateManager.getSystemBackupDir().takeIf { wantSystem && it.exists() }?.absolutePath
                 )
                 _switchWizardState.value = _switchWizardState.value.copy(
                     isExporting = false,

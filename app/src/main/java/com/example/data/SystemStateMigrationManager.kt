@@ -107,8 +107,31 @@ class SystemStateMigrationManager(
         }
     }
 
+    private fun adoptLegacyNestedSystemDirIfPresent(canonicalDir: File) {
+        val ext = Environment.getExternalStorageDirectory()
+        val legacyNested = File(ext, "LocalPulse/LocalPulse/SystemBackup")
+        if (!legacyNested.exists() || !legacyNested.isDirectory) return
+        canonicalDir.mkdirs()
+        legacyNested.listFiles()?.forEach { f ->
+            if (f.isFile && f.length() > 0L) {
+                val dest = File(canonicalDir, f.name)
+                if (!dest.exists() || f.lastModified() > dest.lastModified()) {
+                    runCatching { f.copyTo(dest, overwrite = true); f.delete() }
+                } else {
+                    runCatching { f.delete() }
+                }
+            }
+        }
+        runCatching {
+            if (legacyNested.listFiles().isNullOrEmpty()) legacyNested.delete()
+            val nestedParent = File(ext, "LocalPulse/LocalPulse")
+            if (nestedParent.exists() && nestedParent.listFiles().isNullOrEmpty()) nestedParent.delete()
+        }
+    }
+
     suspend fun refreshStatus(): SystemStateSummary = withContext(Dispatchers.IO) {
         val dir = getSystemBackupDir()
+        adoptLegacyNestedSystemDirIfPresent(dir)
         val batteryOk = isIgnoringBatteryOptimizations()
         val isRoot = rootManager.checkRootAccessFast()
 
