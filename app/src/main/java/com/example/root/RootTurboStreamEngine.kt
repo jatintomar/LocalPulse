@@ -4515,7 +4515,20 @@ class RootTurboStreamEngine(
 
     private fun parsePullIndex(compressed: ByteArray): List<PullIndexedCandidate> {
         if (compressed.isEmpty()) return emptyList()
-        val text = java.util.zip.GZIPInputStream(compressed.inputStream()).bufferedReader(Charsets.UTF_8).use { it.readText() }
+        val inflater = Inflater(false)
+        val text = try {
+            inflater.setInput(compressed)
+            val out = ByteArrayOutputStream(compressed.size * 3)
+            val buf = ByteArray(32 * 1024)
+            while (!inflater.finished()) {
+                val n = inflater.inflate(buf)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+            }
+            out.toString(Charsets.UTF_8.name())
+        } finally {
+            inflater.end()
+        }
         val result = ArrayList<PullIndexedCandidate>(1024)
         text.lineSequence().forEach { line ->
             if (line.isBlank()) return@forEach
