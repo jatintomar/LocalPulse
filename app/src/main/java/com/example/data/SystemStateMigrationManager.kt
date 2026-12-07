@@ -420,7 +420,7 @@ class SystemStateMigrationManager(
         val script = """
             TARGET=""
             for p in /data/misc/apexdata/com.android.wifi/WifiConfigStore.xml /data/misc/wifi/WifiConfigStore.xml; do
-                if [ -d "\$(dirname "${'$'}p")" ]; then TARGET="${'$'}p"; break; fi
+                if [ -d "${'$'}(dirname "${'$'}p")" ]; then TARGET="${'$'}p"; break; fi
             done
             if [ -z "${'$'}TARGET" ]; then exit 1; fi
             cp -f "${'$'}TARGET" "${'$'}TARGET.bak_lp" >/dev/null 2>&1 || true

@@ -818,7 +818,7 @@ fun AppSsaidBackupTabSection(
                         OutlinedTextField(
                             value = targetPeerIp,
                             onValueChange = {
-                                userEditedPeerIp = it.isNotBlank()
+                                userEditedPeerIp = true
                                 targetPeerIp = it
                             },
                             label = { Text("2nd Phone IP (USB 3.2 NCM or Wi-Fi 6)") },

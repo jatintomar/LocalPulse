@@ -21,6 +21,7 @@ import com.example.model.SessionStatus
 import com.example.network.NetworkUtils
 import com.example.network.ResumableUploadClient
 import com.example.network.TlsCertManager
+import com.example.root.RootTurboManager
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
@@ -41,12 +42,18 @@ class FolderSyncWorker(
 
         val settingsStore = SettingsStore(applicationContext)
         val settings = settingsStore.ensureInitialized()
-        val storage = PartialStorageManager(applicationContext)
-        val fileResolver = FileResolver(applicationContext)
+        val rootManager = RootTurboManager(applicationContext)
+        val storage = PartialStorageManager(
+            context = applicationContext,
+            rootManager = rootManager,
+            useRootWriteProvider = { settings.useRootInNormalMode }
+        )
+        val fileResolver = FileResolver(applicationContext, rootManager)
         val uploadClient = ResumableUploadClient(
             context = applicationContext,
             storage = storage,
-            settingsProvider = { settings }
+            settingsProvider = { settings },
+            rootManager = rootManager
         )
 
         val probeClient = TlsCertManager.configureLanClient(
@@ -67,7 +74,11 @@ class FolderSyncWorker(
             }.getOrDefault(false)
             if (!peerReachable) continue
 
-            val allItems = profileStore.resolveProfileSourceItems(profile, fileResolver)
+            val allItems = profileStore.resolveProfileSourceItems(
+                profile = profile,
+                fileResolver = fileResolver,
+                useRootFallback = settings.useRootInNormalMode
+            )
             val (pendingItems, _) = profileStore.filterPendingItems(allItems, profile)
             if (pendingItems.isEmpty()) continue
 
@@ -87,6 +98,7 @@ class FolderSyncWorker(
             val completedManifest = profile.syncedManifest.toMutableMap()
             var profileSentCount = 0
             var profileSentBytes = 0L
+            val completedKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
             uploadClient.sendItems(
                 target = target,
@@ -100,13 +112,17 @@ class FolderSyncWorker(
                     storage.appendHistory(record)
                     profileSentCount++
                     profileSentBytes += record.size
+                    val key = record.relativePath?.takeIf { it.isNotBlank() } ?: record.fileName
+                    completedKeys.add(key)
                 }
             )
 
             if (finalStatus == SessionStatus.COMPLETED) {
                 pendingItems.forEach { item ->
                     val key = item.relativePath?.takeIf { it.isNotBlank() } ?: item.fileName
-                    completedManifest[key] = SyncedFileStamp(item.size, item.lastModified ?: 0L)
+                    if (completedKeys.contains(key)) {
+                        completedManifest[key] = SyncedFileStamp(item.size, item.lastModified ?: 0L)
+                    }
                 }
                 profileStore.recordSyncResult(
                     profileId = profile.id,

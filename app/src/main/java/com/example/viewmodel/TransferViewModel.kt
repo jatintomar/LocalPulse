@@ -1157,8 +1157,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
         val firstPeerRecord = records.firstOrNull { !it.peerIp.isNullOrBlank() || !it.peerFingerprint.isNullOrBlank() }
         val livePeer = discoveredDevices.value.firstOrNull { dev ->
-            (!firstPeerRecord?.peerFingerprint.isNullOrBlank() && dev.fingerprint == firstPeerRecord?.peerFingerprint) ||
-                (!firstPeerRecord?.peerIp.isNullOrBlank() && dev.ip == firstPeerRecord?.peerIp)
+            (!firstPeerRecord?.peerFingerprint.isNullOrBlank() && dev.fingerprint == firstPeerRecord.peerFingerprint) ||
+                (!firstPeerRecord?.peerIp.isNullOrBlank() && dev.ip == firstPeerRecord.peerIp)
         }
         val targetDevice = livePeer ?: firstPeerRecord?.peerIp?.takeIf { it.isNotBlank() }?.let { ip ->
             DiscoveredDevice(
@@ -1568,6 +1568,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 val manifestAfter = profile.syncedManifest.toMutableMap()
                 var sentCount = 0
                 var sentBytes = 0L
+                val completedKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
                 val isUsbIp: (String) -> Boolean = { ip ->
                     ip.startsWith("192.168.42.") || ip.startsWith("192.168.47.") ||
@@ -1594,9 +1595,15 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         _activeSendSession.value = session
                         syncForegroundService()
                         if (session.status == SessionStatus.COMPLETED) {
+                            val sessionCompletedKeys = session.files
+                                .filter { it.status == com.example.model.FileTransferStatus.COMPLETED }
+                                .mapNotNull { f -> f.relativePath?.takeIf { it.isNotBlank() } ?: f.fileName }
+                                .toSet()
                             pendingItems.forEach { item ->
                                 val key = item.relativePath?.takeIf { it.isNotBlank() } ?: item.fileName
-                                manifestAfter[key] = SyncedFileStamp(item.size, item.lastModified ?: 0L)
+                                if (completedKeys.contains(key) || sessionCompletedKeys.contains(key)) {
+                                    manifestAfter[key] = SyncedFileStamp(item.size, item.lastModified ?: 0L)
+                                }
                             }
                             viewModelScope.launch(Dispatchers.IO) {
                                 _syncProfiles.value = syncProfileStore.recordSyncResult(
@@ -1619,6 +1626,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     onFileCompleted = { record ->
                         sentCount++
                         sentBytes += record.size
+                        val key = record.relativePath?.takeIf { it.isNotBlank() } ?: record.fileName
+                        completedKeys.add(key)
                         storage.appendHistory(record)
                         refreshPersistedState()
                     }
@@ -2459,14 +2468,29 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         packages: List<Pair<String, String>>,
         autoFix: Boolean = false
     ) {
-        if (packages.isEmpty()) {
-            emitMessage("No restored apps selected to verify")
-            return
-        }
         viewModelScope.launch {
             _isRunningAppHealthCheck.value = true
+            val resolvedPackages = if (packages.isNotEmpty()) {
+                packages
+            } else {
+                val fromBackups = _ssaidBackups.value.ifEmpty {
+                    runCatching { appSsaidBackupManager.listAvailableBackups() }.getOrDefault(emptyList())
+                }.map { it.packageName to it.label }
+                if (fromBackups.isNotEmpty()) {
+                    fromBackups
+                } else {
+                    _ssaidInstalledApps.value.ifEmpty {
+                        runCatching { appSsaidBackupManager.listInstalledAppsWithSsaid() }.getOrDefault(emptyList())
+                    }.map { it.packageName to it.label }
+                }
+            }
+            if (resolvedPackages.isEmpty()) {
+                _isRunningAppHealthCheck.value = false
+                emitMessage("No restored or installed apps found to verify")
+                return@launch
+            }
             val items = runCatching {
-                appSsaidBackupManager.runPostRestoreHealthCheck(packages, autoFix = autoFix)
+                appSsaidBackupManager.runPostRestoreHealthCheck(resolvedPackages, autoFix = autoFix)
             }.getOrDefault(emptyList())
             _appRestoreHealthItems.value = items
             _isRunningAppHealthCheck.value = false

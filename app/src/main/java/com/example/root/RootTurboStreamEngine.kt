@@ -1610,15 +1610,22 @@ class RootTurboStreamEngine(
                                 if (writeOk) {
                                     if (destFile.exists()) runCatching { destFile.delete() }
                                     val renamed = runCatching { partFile.renameTo(destFile) }.getOrDefault(false)
+                                    var commitOk = renamed
                                     if (!renamed) {
                                         val qPart = rootManager.shellQuote("$destRoot/${relPath}$partSuffix")
                                         val qDest = rootManager.shellQuote("$destRoot/$relPath")
-                                        rootManager.runRootCommand("mv -f $qPart $qDest >/dev/null 2>&1 || true", timeoutSeconds = 10)
-                                        touchedRootPaths.add(relPath)
+                                        val mvRes = rootManager.runRootCommand("mv -f $qPart $qDest >/dev/null 2>&1", timeoutSeconds = 10)
+                                        commitOk = mvRes.exitCode == 0
+                                        if (commitOk) {
+                                            touchedRootPaths.add(relPath)
+                                        } else {
+                                            rootManager.runRootCommand("rm -f $qPart >/dev/null 2>&1 || true", timeoutSeconds = 5)
+                                            throw java.io.IOException("Failed to move staged file into destination: $relPath")
+                                        }
                                     } else {
                                         touchedNormalPaths.add(relPath)
                                     }
-                                    if (mtimeSec > 0L) {
+                                    if (commitOk && mtimeSec > 0L) {
                                         val applied = runCatching { destFile.setLastModified(mtimeSec * 1000L) }.getOrDefault(false)
                                         if (!applied) pendingMtimeFixes.add(relPath to mtimeSec)
                                     }
@@ -1633,6 +1640,7 @@ class RootTurboStreamEngine(
                                 val proc = rootManager.buildRootProcess("umask 0007; mkdir -p $qParent && cat > $qPart").start()
                                 trackProcess(proc)
                                 var rootOk = false
+                                var commitOk = false
                                 try {
                                     var wOk = false
                                     BufferedOutputStream(proc.outputStream, CHUNK_BUF_BYTES).use { sink ->
@@ -1655,11 +1663,19 @@ class RootTurboStreamEngine(
                                     untrackProcess(proc)
                                     runCatching { proc.destroyForcibly() }
                                     if (rootOk) {
-                                        rootManager.runRootCommand("mv -f $qPart $qDest >/dev/null 2>&1 || true", timeoutSeconds = 10)
-                                        if (mtimeSec > 0L) pendingMtimeFixes.add(relPath to mtimeSec)
+                                        val mvRes = rootManager.runRootCommand("mv -f $qPart $qDest >/dev/null 2>&1", timeoutSeconds = 10)
+                                        commitOk = mvRes.exitCode == 0
+                                        if (commitOk && mtimeSec > 0L) {
+                                            pendingMtimeFixes.add(relPath to mtimeSec)
+                                        } else if (!commitOk) {
+                                            rootManager.runRootCommand("rm -f $qPart >/dev/null 2>&1 || true", timeoutSeconds = 5)
+                                        }
                                     } else {
                                         rootManager.runRootCommand("rm -f $qPart >/dev/null 2>&1 || true", timeoutSeconds = 5)
                                     }
+                                }
+                                if (!commitOk) {
+                                    throw java.io.IOException("Failed to write or commit protected destination file: $relPath")
                                 }
                             }
 
@@ -2046,8 +2062,10 @@ class RootTurboStreamEngine(
                                 APK_B=${'$'}((APK_B + ${'$'}{SZ:-0}))
                             done
                             echo "META|${'$'}{VC:-0}|${'$'}{APK_B:-0}"
-                            if [ -d "/data/data/$safePkg" ]; then
-                                cd "/data/data/$safePkg" && find . -type f ! -path './cache/*' ! -path './code_cache/*' ! -path './lib/*' ! -path './no_backup/*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
+                            DATA_DIR="/data/user/0/$safePkg"
+                            [ -d "${'$'}DATA_DIR" ] || DATA_DIR="/data/data/$safePkg"
+                            if [ -d "${'$'}DATA_DIR" ]; then
+                                cd "${'$'}DATA_DIR" && find . -type f ! -path './cache/*' ! -path './code_cache/*' ! -path './lib/*' ! -path './no_backup/*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
                             fi
                         """.trimIndent()
                         val localRes = rootManager.runRootCommand(localScript, timeoutSeconds = 45)
@@ -2189,8 +2207,10 @@ class RootTurboStreamEngine(
                     SZ=${'$'}(stat -c '%s' "${'$'}ap" 2>/dev/null || wc -c < "${'$'}ap")
                     TOTAL_B=${'$'}((TOTAL_B + ${'$'}{SZ:-0}))
                 done
-                if [ -d "/data/data/${'$'}pkg" ]; then
-                    DB=${'$'}(cd "/data/data/${'$'}pkg" && find . -type f ! -path './cache/*' ! -path './code_cache/*' ! -path './lib/*' ! -path './no_backup/*' -exec stat -c '%s' {} + 2>/dev/null | awk '{s+=$1} END{printf "%.0f\n", s}')
+                DATA_DIR="/data/user/0/${'$'}pkg"
+                [ -d "${'$'}DATA_DIR" ] || DATA_DIR="/data/data/${'$'}pkg"
+                if [ -d "${'$'}DATA_DIR" ]; then
+                    DB=${'$'}(cd "${'$'}DATA_DIR" && find . -type f ! -path './cache/*' ! -path './code_cache/*' ! -path './lib/*' ! -path './no_backup/*' -exec stat -c '%s' {} + 2>/dev/null | awk '{s+=$1} END{printf "%.0f\n", s}')
                     TOTAL_B=${'$'}((TOTAL_B + ${'$'}{DB:-0}))
                 fi
             done
@@ -2243,8 +2263,10 @@ class RootTurboStreamEngine(
                     APK_B=${'$'}((APK_B + ${'$'}{SZ:-0}))
                 done
                 echo "META|${'$'}{VC:-0}|${'$'}{APK_B:-0}"
-                if [ -d "/data/data/$safePkg" ]; then
-                    cd "/data/data/$safePkg" && find . -type f ! -path './cache/*' ! -path './code_cache/*' ! -path './lib/*' ! -path './no_backup/*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
+                DATA_DIR="/data/user/0/$safePkg"
+                [ -d "${'$'}DATA_DIR" ] || DATA_DIR="/data/data/$safePkg"
+                if [ -d "${'$'}DATA_DIR" ]; then
+                    cd "${'$'}DATA_DIR" && find . -type f ! -path './cache/*' ! -path './code_cache/*' ! -path './lib/*' ! -path './no_backup/*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
                 fi
             """.trimIndent()
             val localRes = rootManager.runRootCommand(localScript, timeoutSeconds = 60)
@@ -3074,21 +3096,23 @@ class RootTurboStreamEngine(
         ensureActiveTransfer()
         val rootFullPath = "${task.baseDir.trimEnd('/')}/${task.relativePath}"
         val directFile = File(rootManager.toEmulatedStoragePath(rootFullPath))
-        if (!directFile.isFile || !directFile.canRead()) return
+        val canReadDirect = !needsRootSpecialPermission(rootFullPath) && directFile.isFile && directFile.canRead()
 
         val relBytes = task.relativePath.toByteArray(Charsets.UTF_8)
-        out.writeByte(SECTION_FILE_CHUNK.toInt())
-        out.writeInt(relBytes.size)
-        out.write(relBytes)
-        out.writeLong(task.totalFileSize)
-        out.writeLong(task.mtimeSec)
-        out.writeLong(task.chunkOffset)
-        out.writeLong(task.chunkLen)
-
         var remaining = task.chunkLen
-        runCatching {
+        if (canReadDirect) {
             RandomAccessFile(directFile, "r").use { raf ->
+                if (raf.length() < task.chunkOffset + task.chunkLen) {
+                    throw java.io.IOException("Source file shorter than chunk range for ${task.relativePath}")
+                }
                 raf.seek(task.chunkOffset)
+                out.writeByte(SECTION_FILE_CHUNK.toInt())
+                out.writeInt(relBytes.size)
+                out.write(relBytes)
+                out.writeLong(task.totalFileSize)
+                out.writeLong(task.mtimeSec)
+                out.writeLong(task.chunkOffset)
+                out.writeLong(task.chunkLen)
                 while (remaining > 0L) {
                     ensureActiveTransfer()
                     val toRead = minOf(remaining, readBuf.size.toLong()).toInt()
@@ -3099,14 +3123,41 @@ class RootTurboStreamEngine(
                     onBytes(n.toLong())
                 }
             }
+        } else {
+            val qPath = rootManager.shellQuote(rootFullPath)
+            val skipCmd = if (task.chunkOffset > 0L) {
+                "dd if=$qPath bs=1 skip=${task.chunkOffset} count=${task.chunkLen} status=none 2>/dev/null || tail -c +${task.chunkOffset + 1} $qPath | head -c ${task.chunkLen}"
+            } else {
+                "head -c ${task.chunkLen} $qPath"
+            }
+            val proc = rootManager.buildRootProcess("if [ -f $qPath ]; then $skipCmd; else exit 2; fi").start()
+            trackProcess(proc)
+            try {
+                out.writeByte(SECTION_FILE_CHUNK.toInt())
+                out.writeInt(relBytes.size)
+                out.write(relBytes)
+                out.writeLong(task.totalFileSize)
+                out.writeLong(task.mtimeSec)
+                out.writeLong(task.chunkOffset)
+                out.writeLong(task.chunkLen)
+                proc.inputStream.use { ris ->
+                    while (remaining > 0L) {
+                        ensureActiveTransfer()
+                        val toRead = minOf(remaining, readBuf.size.toLong()).toInt()
+                        val n = ris.read(readBuf, 0, toRead)
+                        if (n <= 0) break
+                        out.write(readBuf, 0, n)
+                        remaining -= n
+                        onBytes(n.toLong())
+                    }
+                }
+            } finally {
+                untrackProcess(proc)
+                runCatching { proc.destroyForcibly() }
+            }
         }
         if (remaining > 0L) {
-            val zeros = ByteArray(minOf(remaining, 64 * 1024L).toInt())
-            while (remaining > 0L) {
-                val pad = minOf(remaining, zeros.size.toLong()).toInt()
-                out.write(zeros, 0, pad)
-                remaining -= pad
-            }
+            throw java.io.IOException("Short read while streaming chunk [${task.chunkOffset}..+${task.chunkLen}) of ${task.relativePath} ($remaining bytes missing)")
         }
         out.flush()
     }
@@ -3458,8 +3509,10 @@ class RootTurboStreamEngine(
                             else
                                 echo "STATE|0|0"
                             fi
-                            if [ -d "/data/data/$safePkg" ]; then
-                                cd "/data/data/$safePkg" && find . -type f ! -path './cache/*' ! -path './code_cache/*' ! -path './lib/*' ! -path './no_backup/*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
+                            DATA_DIR="/data/user/0/$safePkg"
+                            [ -d "${'$'}DATA_DIR" ] || DATA_DIR="/data/data/$safePkg"
+                            if [ -d "${'$'}DATA_DIR" ]; then
+                                cd "${'$'}DATA_DIR" && find . -type f ! -path './cache/*' ! -path './code_cache/*' ! -path './lib/*' ! -path './no_backup/*' -exec stat -c '%s|%Y|%n' {} + 2>/dev/null || true
                             fi
                         """.trimIndent()
                         val probeRes = rootManager.runRootCommand(probeScript, timeoutSeconds = 60)

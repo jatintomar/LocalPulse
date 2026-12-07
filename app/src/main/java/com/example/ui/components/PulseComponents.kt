@@ -88,6 +88,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -901,14 +904,55 @@ fun ActiveTransferCard(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             if (verifyRunAtMs > 0L) {
-                                val diskChecked = completedFiles.count { path ->
-                                    val loc = path.savedLocation
-                                    loc == null || loc.startsWith("content://") || java.io.File(loc).exists()
+                                val context = LocalContext.current
+                                val diskChecked = remember(verifyRunAtMs, completedFiles) {
+                                    completedFiles.count { item ->
+                                        val loc = item.savedLocation
+                                        when {
+                                            item.status == FileTransferStatus.SKIPPED_COMPLETED -> true
+                                            session.direction == com.example.model.TransferDirection.SEND -> {
+                                                item.bytesTransferred == item.size &&
+                                                    (loc == null || runCatching { java.io.File(loc).let { !it.exists() || it.length() == item.size } }.getOrDefault(true))
+                                            }
+                                            loc == null -> false
+                                            loc.startsWith("content://") -> {
+                                                runCatching {
+                                                    val uri = Uri.parse(loc)
+                                                    context.contentResolver.query(
+                                                        uri,
+                                                        arrayOf(OpenableColumns.SIZE),
+                                                        null,
+                                                        null,
+                                                        null
+                                                    )?.use { c ->
+                                                        if (c.moveToFirst()) {
+                                                            val szIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                                                            val sz = if (szIdx >= 0 && !c.isNull(szIdx)) c.getLong(szIdx) else -1L
+                                                            sz < 0L || sz == item.size
+                                                        } else false
+                                                    } ?: false
+                                                }.getOrDefault(false)
+                                            }
+                                            else -> {
+                                                val f = java.io.File(loc)
+                                                f.exists() && f.length() == item.size
+                                            }
+                                        }
+                                    }
                                 }
+                                val allMatched = diskChecked == completedFiles.size && mismatchedFiles.isEmpty()
                                 Text(
-                                    text = "✓ Integrity Re-Verify Passed: $diskChecked/${completedFiles.size} completed file(s) verified on target storage & byte sizes match source.",
+                                    text = if (allMatched) {
+                                        if (session.direction == com.example.model.TransferDirection.SEND) {
+                                            "✓ Integrity Re-Verify Passed: $diskChecked/${completedFiles.size} sent file(s) acknowledged & byte sizes match source."
+                                        } else {
+                                            "✓ Integrity Re-Verify Passed: $diskChecked/${completedFiles.size} completed file(s) verified on target storage & byte sizes match source."
+                                        }
+                                    } else {
+                                        "⚠ Integrity Check: $diskChecked/${completedFiles.size} file(s) verified on storage (${completedFiles.size - diskChecked + mismatchedFiles.size} size mismatch or missing)."
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = pulseColors.verified
+                                    color = if (allMatched) pulseColors.verified else MaterialTheme.colorScheme.error
                                 )
                             }
                             if (mismatchedFiles.isNotEmpty()) {
@@ -927,7 +971,7 @@ fun ActiveTransferCard(
                             ) {
                                 Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text(if (verifyRunAtMs > 0L) "Re-Verify Integrity (100% Match)" else "Verify Integrity & Byte Diff")
+                                Text(if (verifyRunAtMs > 0L) "Re-Verify Integrity & Byte Sizes" else "Verify Integrity & Byte Diff")
                             }
                         }
                     }

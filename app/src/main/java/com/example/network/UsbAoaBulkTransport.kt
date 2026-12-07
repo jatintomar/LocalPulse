@@ -571,10 +571,15 @@ class UsbAoaBulkTransport(
             try {
                 while (isActive && running.get()) {
                     val magic = dis.readInt()
-                    if (magic != FRAME_MAGIC) continue
+                    if (magic != FRAME_MAGIC) {
+                        throw IOException("Invalid USB AOA frame magic: 0x${Integer.toHexString(magic)}")
+                    }
                     val chId = dis.readInt()
                     val type = dis.readByte()
-                    val len = dis.readInt().coerceIn(0, MAX_BULK_PAYLOAD)
+                    val len = dis.readInt()
+                    if (len < 0 || len > MAX_BULK_PAYLOAD) {
+                        throw IOException("Invalid USB AOA frame payload length: $len")
+                    }
                     if (len > 0) {
                         dis.readFully(payloadBuf, 0, len)
                         recordBytes(len.toLong())
@@ -667,10 +672,15 @@ class UsbAoaBulkTransport(
 
             val bb = ByteBuffer.wrap(headerBuf).order(ByteOrder.BIG_ENDIAN)
             val magic = bb.int
-            if (magic != FRAME_MAGIC) continue
+            if (magic != FRAME_MAGIC) {
+                throw IOException("Invalid USB AOA host frame magic: 0x${Integer.toHexString(magic)}")
+            }
             val chId = bb.int
             val type = bb.get()
-            val len = bb.int.coerceIn(0, MAX_BULK_PAYLOAD)
+            val len = bb.int
+            if (len < 0 || len > MAX_BULK_PAYLOAD) {
+                throw IOException("Invalid USB AOA host frame payload length: $len")
+            }
             if (len > 0) {
                 if (!ensureBytes(len)) break
                 System.arraycopy(ringBuf, ringRead, payloadBuf, 0, len)
@@ -702,22 +712,33 @@ class UsbAoaBulkTransport(
         sendOpenHeader: Boolean = true
     ) {
         val buf = ByteArray(MAX_BULK_PAYLOAD)
+        var usbWriteFailed = false
         try {
             if (sendOpenHeader) {
-                writeFrame(chId, FRAME_OPEN, ByteArray(0), 0)
+                runCatching { writeFrame(chId, FRAME_OPEN, ByteArray(0), 0) }.onFailure {
+                    usbWriteFailed = true
+                    throw it
+                }
             }
             val inp = socket.getInputStream()
             while (running.get() && !socket.isClosed) {
                 val n = inp.read(buf)
                 if (n <= 0) break
-                writeFrame(chId, FRAME_DATA, buf, n)
+                runCatching { writeFrame(chId, FRAME_DATA, buf, n) }.onFailure {
+                    usbWriteFailed = true
+                    throw it
+                }
                 recordBytes(n.toLong())
             }
         } catch (_: Exception) {
-            // Socket closed
+            if (usbWriteFailed && running.get()) {
+                disconnect()
+            }
         } finally {
             channels.remove(chId)
-            runCatching { writeFrame(chId, FRAME_CLOSE, ByteArray(0), 0) }
+            if (!usbWriteFailed && running.get()) {
+                runCatching { writeFrame(chId, FRAME_CLOSE, ByteArray(0), 0) }
+            }
             runCatching { socket.close() }
         }
     }

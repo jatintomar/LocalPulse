@@ -135,6 +135,7 @@ fun ExternalUsbBackupSection(
     var bkAppIncludeData by rememberSaveable { mutableStateOf(true) }
     var bkAppIncludeExt by rememberSaveable { mutableStateOf(true) }
     var bkAppIncludeSsaid by rememberSaveable { mutableStateOf(true) }
+    var bkAppIncludePerms by rememberSaveable { mutableStateOf(true) }
     var bkAppSearch by rememberSaveable { mutableStateOf("") }
     var bkSelectedAppPkgs by remember { mutableStateOf<Set<String>>(emptySet()) }
 
@@ -148,6 +149,7 @@ fun ExternalUsbBackupSection(
     var rsData by rememberSaveable { mutableStateOf(true) }
     var rsExt by rememberSaveable { mutableStateOf(true) }
     var rsSsaid by rememberSaveable { mutableStateOf(true) }
+    var rsPerms by rememberSaveable { mutableStateOf(true) }
     var rsDeltaSync by rememberSaveable { mutableStateOf(true) }
     var rsAppSearch by rememberSaveable { mutableStateOf("") }
 
@@ -733,6 +735,7 @@ fun ExternalUsbBackupSection(
                             FilterChip(selected = bkAppIncludeData, onClick = { bkAppIncludeData = !bkAppIncludeData }, label = { Text("/data/data") })
                             FilterChip(selected = bkAppIncludeExt, onClick = { bkAppIncludeExt = !bkAppIncludeExt }, label = { Text("Ext/OBB/Media") })
                             FilterChip(selected = bkAppIncludeSsaid, onClick = { bkAppIncludeSsaid = !bkAppIncludeSsaid }, label = { Text("Same SSAID") })
+                            FilterChip(selected = bkAppIncludePerms, onClick = { bkAppIncludePerms = !bkAppIncludePerms }, label = { Text("Perms & AppOps") })
                         }
 
                         OutlinedTextField(
@@ -757,6 +760,7 @@ fun ExternalUsbBackupSection(
                                 includeUserData = bkAppIncludeData,
                                 includeExternalDataAndObb = bkAppIncludeExt,
                                 includeSsaid = bkAppIncludeSsaid,
+                                includePermissionsAndAppOps = bkAppIncludePerms,
                                 compressArchives = false
                             ),
                             skipExistingDeltaSync = bkDeltaSync
@@ -1040,6 +1044,7 @@ fun ExternalUsbBackupSection(
                                         FilterChip(selected = rsData, onClick = { rsData = !rsData }, label = { Text("/data/data") })
                                         FilterChip(selected = rsExt, onClick = { rsExt = !rsExt }, label = { Text("Ext/OBB/Media") })
                                         FilterChip(selected = rsSsaid, onClick = { rsSsaid = !rsSsaid }, label = { Text("Same SSAID") })
+                                        FilterChip(selected = rsPerms, onClick = { rsPerms = !rsPerms }, label = { Text("Grant Perms & AppOps") })
                                     }
 
                                     if (snap.apps.size > 6) {
@@ -1112,7 +1117,8 @@ fun ExternalUsbBackupSection(
                                         restoreApk = rsApk,
                                         restoreUserData = rsData,
                                         restoreExternalDataAndObb = rsExt,
-                                        restoreSsaid = rsSsaid
+                                        restoreSsaid = rsSsaid,
+                                        restorePermissionsAndAppOps = rsPerms
                                     ),
                                     skipExistingDeltaSync = rsDeltaSync
                                 )

@@ -873,25 +873,44 @@ class LocalSendServer(
             )
             emitSessionUpdate(ctx, SessionStatus.ACTIVE, null)
 
-            writeJsonResponse(
-                output,
-                200,
-                "OK",
-                """{"status":"ok","finalizing":true,"verifiedSha256":${alreadyVerifiedSha || (settings.verifySha256 && expectedSha != null)}}""",
-                keepAlive = canKeepAlive
-            )
-
             val capturedFinalBytes = slot.meta.size.coerceAtLeast(bytesWrittenTotal)
-            scope.launch(Dispatchers.IO) {
-                finalizationSemaphore.withPermit {
-                    finalizeReceivedFileAsync(
-                        ctx = ctx,
-                        fileId = fileId,
-                        slot = slot,
-                        finalBytes = capturedFinalBytes,
-                        expectedSha = if (settings.verifySha256) expectedSha else null,
-                        alreadyVerified = alreadyVerifiedSha,
-                        settingsSnapshot = settings
+            val finResult = finalizeReceivedFileSync(
+                ctx = ctx,
+                fileId = fileId,
+                slot = slot,
+                finalBytes = capturedFinalBytes,
+                expectedSha = if (settings.verifySha256) expectedSha else null,
+                alreadyVerified = alreadyVerifiedSha,
+                settingsSnapshot = settings
+            )
+            when (finResult) {
+                is FinalizationResult.ChecksumMismatch -> {
+                    writeJsonResponse(
+                        output,
+                        422,
+                        "Unprocessable Entity",
+                        simpleErrAdapter.toJson(SimpleErrorDto("SHA-256 checksum mismatch during finalization")),
+                        keepAlive = false
+                    )
+                    return false
+                }
+                null -> {
+                    writeJsonResponse(
+                        output,
+                        500,
+                        "Internal Server Error",
+                        simpleErrAdapter.toJson(SimpleErrorDto("Failed to finalize received file to target storage")),
+                        keepAlive = false
+                    )
+                    return false
+                }
+                is FinalizationResult.Success -> {
+                    writeJsonResponse(
+                        output,
+                        200,
+                        "OK",
+                        """{"status":"ok","finalizing":false,"verifiedSha256":${finResult.verifiedSha256}}""",
+                        keepAlive = canKeepAlive
                     )
                 }
             }
@@ -1274,18 +1293,25 @@ class LocalSendServer(
                     lastEmitMs = now
                 }
 
-                scope.launch(Dispatchers.IO) {
-                    finalizationSemaphore.withPermit {
-                        finalizeReceivedFileAsync(
-                            ctx = ctx,
-                            fileId = fileId,
-                            slot = slot,
-                            finalBytes = fileLen,
-                            expectedSha = if (settings.verifySha256) expectedSha else null,
-                            alreadyVerified = verifiedSha,
-                            settingsSnapshot = settings
-                        )
-                    }
+                val finResult = finalizeReceivedFileSync(
+                    ctx = ctx,
+                    fileId = fileId,
+                    slot = slot,
+                    finalBytes = fileLen,
+                    expectedSha = if (settings.verifySha256) expectedSha else null,
+                    alreadyVerified = verifiedSha,
+                    settingsSnapshot = settings
+                )
+                if (finResult !is FinalizationResult.Success) {
+                    ctx.fileSpeeds.remove("__batch__")
+                    writeJsonResponse(
+                        output,
+                        500,
+                        "Internal Server Error",
+                        simpleErrAdapter.toJson(SimpleErrorDto("Failed to finalize batch item ${slot.meta.fileName}")),
+                        keepAlive = false
+                    )
+                    return false
                 }
             }
 
@@ -1514,29 +1540,48 @@ class LocalSendServer(
             )
             emitSessionUpdate(ctx, SessionStatus.ACTIVE, null)
 
-            val resultDto = DeltaApplyResultDto(
-                status = "delta_ok",
-                copiedBlocks = copiedBlocks,
-                uploadedBlocks = uploadedBlocks,
-                savedBytes = savedBytes,
-                verifiedSha256 = alreadyVerified || (settings.verifySha256 && expectedSha != null)
-            )
-            writeJsonResponse(output, 200, "OK", deltaApplyAdapter.toJson(resultDto), keepAlive = canKeepAlive)
-
             val forceOverwrite = true // Delta upload specifically updates the existing basis file
-            scope.launch(Dispatchers.IO) {
-                finalizationSemaphore.withPermit {
-                    finalizeReceivedFileAsync(
-                        ctx = ctx,
-                        fileId = fileId,
-                        slot = slot,
-                        finalBytes = totalWritten,
-                        expectedSha = if (settings.verifySha256) expectedSha else null,
-                        alreadyVerified = alreadyVerified,
-                        settingsSnapshot = settings,
-                        forceOverwriteExisting = forceOverwrite,
-                        deltaBytesSaved = savedBytes
+            val finResult = finalizeReceivedFileSync(
+                ctx = ctx,
+                fileId = fileId,
+                slot = slot,
+                finalBytes = totalWritten,
+                expectedSha = if (settings.verifySha256) expectedSha else null,
+                alreadyVerified = alreadyVerified,
+                settingsSnapshot = settings,
+                forceOverwriteExisting = forceOverwrite,
+                deltaBytesSaved = savedBytes
+            )
+            when (finResult) {
+                is FinalizationResult.ChecksumMismatch -> {
+                    writeJsonResponse(
+                        output,
+                        422,
+                        "Unprocessable Entity",
+                        simpleErrAdapter.toJson(SimpleErrorDto("Delta SHA-256 mismatch during finalization")),
+                        keepAlive = false
                     )
+                    return false
+                }
+                null -> {
+                    writeJsonResponse(
+                        output,
+                        500,
+                        "Internal Server Error",
+                        simpleErrAdapter.toJson(SimpleErrorDto("Delta finalization failed to save target file")),
+                        keepAlive = false
+                    )
+                    return false
+                }
+                is FinalizationResult.Success -> {
+                    val resultDto = DeltaApplyResultDto(
+                        status = "delta_ok",
+                        copiedBlocks = copiedBlocks,
+                        uploadedBlocks = uploadedBlocks,
+                        savedBytes = savedBytes,
+                        verifiedSha256 = finResult.verifiedSha256
+                    )
+                    writeJsonResponse(output, 200, "OK", deltaApplyAdapter.toJson(resultDto), keepAlive = canKeepAlive)
                 }
             }
             return canKeepAlive

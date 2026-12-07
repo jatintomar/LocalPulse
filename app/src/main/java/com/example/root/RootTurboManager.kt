@@ -1558,7 +1558,8 @@ class RootTurboManager(private val context: Context) {
         srcFile: File,
         targetDirPath: String,
         fileName: String,
-        lastModifiedMs: Long?
+        lastModifiedMs: Long?,
+        overwriteExisting: Boolean = false
     ): String? {
         val rootDir = toRootStoragePath(targetDirPath).trimEnd('/')
         val qSrc = shellQuote(srcFile.absolutePath)
@@ -1592,11 +1593,13 @@ class RootTurboManager(private val context: Context) {
             appendLine("mkdir -p \"\${DIR_PATH}\" || exit 1")
             appendLine("STEM=$qStem; EXT=$qExt")
             appendLine("TARGET=\"\${DIR_PATH}/\"$qName")
-            appendLine("if [ -e \"${'$'}TARGET\" ]; then")
-            appendLine("    IDX=1")
-            appendLine("    while [ -e \"\${DIR_PATH}/${'$'}{STEM} (${'$'}{IDX})${'$'}{EXT}\" ]; do IDX=${'$'}((IDX + 1)); done")
-            appendLine("    TARGET=\"\${DIR_PATH}/${'$'}{STEM} (${'$'}{IDX})${'$'}{EXT}\"")
-            appendLine("fi")
+            if (!overwriteExisting) {
+                appendLine("if [ -e \"${'$'}TARGET\" ]; then")
+                appendLine("    IDX=1")
+                appendLine("    while [ -e \"\${DIR_PATH}/${'$'}{STEM} (${'$'}{IDX})${'$'}{EXT}\" ]; do IDX=${'$'}((IDX + 1)); done")
+                appendLine("    TARGET=\"\${DIR_PATH}/${'$'}{STEM} (${'$'}{IDX})${'$'}{EXT}\"")
+                appendLine("fi")
+            }
             appendLine("cp -f $qSrc \"${'$'}TARGET\" || exit 2")
             appendLine("chmod 0660 \"${'$'}TARGET\" >/dev/null 2>&1 || true")
             if (scopedPkg != null) {

@@ -1438,7 +1438,7 @@ private fun LocalPulseRestoreCard(
     var restoreAndroidData by rememberSaveable { mutableStateOf(true) }
     var restoreWhatsApp by rememberSaveable { mutableStateOf(true) }
     var restoreUserFolders by rememberSaveable { mutableStateOf(true) }
-    val installBackedUpApks = false
+    var installBackedUpApks by rememberSaveable { mutableStateOf(true) }
 
     val collapsedSummary = if (folderStatus.exists) {
         "${folderStatus.totalFiles} file(s) • ${NetworkUtils.formatBytes(folderStatus.totalBytes)} ready in /LocalPulse"
@@ -1600,6 +1600,13 @@ private fun LocalPulseRestoreCard(
                         subtitle = "Restores top-level folders from /LocalPulse into /Internal Storage",
                         testTag = "checkbox_restore_user_folders"
                     )
+                    CloneOptionCheckboxRow(
+                        checked = installBackedUpApks,
+                        onCheckedChange = { installBackedUpApks = it },
+                        title = "Install Backed-Up App APKs (/LocalPulse/AppBackups & /Apps)",
+                        subtitle = "Silently installs base & split APKs via pm install-create before restoring data",
+                        testTag = "checkbox_restore_install_apks"
+                    )
 
                     FilledTonalButton(
                         onClick = {
@@ -1610,7 +1617,7 @@ private fun LocalPulseRestoreCard(
                                 installBackedUpApks
                             )
                         },
-                        enabled = rootGranted && !isRestoring && (restoreAndroidData || restoreWhatsApp || restoreUserFolders),
+                        enabled = rootGranted && !isRestoring && (restoreAndroidData || restoreWhatsApp || restoreUserFolders || installBackedUpApks),
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)

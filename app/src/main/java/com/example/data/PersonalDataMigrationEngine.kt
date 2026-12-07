@@ -765,6 +765,18 @@ class PersonalDataMigrationEngine(
         if (!rootManager.checkRootAccessFast()) return 0
         val arr = runCatching { JSONArray(jsonFile.readText()) }.getOrNull() ?: return 0
         if (arr.length() == 0) return 0
+        val existingKeys = HashSet<String>()
+        runCatching {
+            context.contentResolver.query(
+                Telephony.Sms.CONTENT_URI,
+                arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.DATE, Telephony.Sms.TYPE),
+                null, null, null
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    existingKeys.add("${normalizePhone(c.getString(0).orEmpty())}|${c.getLong(1)}|${c.getInt(2)}")
+                }
+            }
+        }
         var totalInserted = 0
         val chunkSize = 400
         var start = 0
@@ -777,12 +789,20 @@ class PersonalDataMigrationEngine(
                     val addr = o.optString("address", "")
                     val body = o.optString("body", "")
                     val date = o.optLong("date", 0L)
-                    val type = o.optInt("type", 1)
+                    val dateSent = o.optLong("dateSent", date)
+                    val type = o.optInt("type", Telephony.Sms.MESSAGE_TYPE_INBOX)
+                    val read = o.optInt("read", 1)
+                    val seen = o.optInt("seen", 1)
+                    val subject = o.optString("subject", "")
                     if (addr.isBlank() || date <= 0L) continue
+                    val key = "${normalizePhone(addr)}|$date|$type"
+                    if (!existingKeys.add(key)) continue
+                    val subjectBind = if (subject.isNotBlank()) " --bind subject:s:${rootManager.shellQuote(subject)}" else ""
                     appendLine(
                         "content insert --uri content://sms --bind address:s:${rootManager.shellQuote(addr)} " +
                             "--bind body:s:${rootManager.shellQuote(body)} " +
-                            "--bind date:l:$date --bind type:i:$type --bind read:i:1 >/dev/null 2>&1 && INSERTED=\$((INSERTED + 1))"
+                            "--bind date:l:$date --bind date_sent:l:$dateSent --bind type:i:$type " +
+                            "--bind read:i:$read --bind seen:i:$seen$subjectBind >/dev/null 2>&1 && INSERTED=\$((INSERTED + 1))"
                     )
                 }
                 appendLine("echo \$INSERTED")

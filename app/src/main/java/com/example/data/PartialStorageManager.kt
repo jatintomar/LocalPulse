@@ -548,7 +548,8 @@ class PartialStorageManager(
                 srcFile = partFile,
                 targetDirPath = targetDirPath,
                 fileName = safeName,
-                lastModifiedMs = lastModified
+                lastModifiedMs = lastModified,
+                overwriteExisting = overwriteExisting
             ) ?: return null
 
             runCatching {

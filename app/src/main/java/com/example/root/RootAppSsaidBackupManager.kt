@@ -588,7 +588,7 @@ class RootAppSsaidBackupManager(
                 }
             }
 
-            if (hasApk || hasData || hasExt || hasObb || hasExtMedia || ssaid != null || hasPerms) {
+            if (hasApk || hasData || hasDe || hasExt || hasObb || hasExtMedia || ssaid != null || hasPerms) {
                 val candidate = AppSsaidBackupRecord(
                     packageName = pkg,
                     label = label,

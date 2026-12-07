@@ -908,7 +908,8 @@ class ExternalDriveTurboEngine(
         zeroFuseDriveRoot: String
     ): List<CopySourceItem> {
         val out = mutableListOf<CopySourceItem>()
-        val roots = if (config.direction == ExternalCopyDirection.DRIVE_TO_PHONE && config.sourcePaths.isEmpty()) {
+        val isFullDriveRoot = config.direction == ExternalCopyDirection.DRIVE_TO_PHONE && config.sourcePaths.isEmpty()
+        val roots = if (isFullDriveRoot) {
             listOf(zeroFuseDriveRoot)
         } else {
             config.sourcePaths.map { raw ->
@@ -961,9 +962,10 @@ class ExternalDriveTurboEngine(
                     val rel = line.substring(p2 + 1).removePrefix("./")
                     if (rel.isBlank() || rel.contains('\n') || rel.contains('\r')) return@forEach
                     val fileName = rel.substringAfterLast('/')
+                    val itemRelPath = if (isFullDriveRoot) rel else "$baseName/$rel"
                     out.add(
                         CopySourceItem(
-                            relativePath = "$baseName/$rel",
+                            relativePath = itemRelPath,
                             fileName = fileName,
                             size = sz,
                             lastModified = mtSec * 1000L,
@@ -1064,18 +1066,24 @@ class ExternalDriveTurboEngine(
         } else 0L
         val wasResumed = resumeBlocks > 0L
 
-        val copyCmd = if (wasResumed) {
+        val prepCmd = if (wasResumed) {
             val alignedBytes = resumeBlocks * RESUME_BLOCK_BYTES
-            "truncate -s $alignedBytes $partQ 2>/dev/null || true; dd if=$srcQ of=$partQ bs=$RESUME_BLOCK_BYTES skip=$resumeBlocks seek=$resumeBlocks conv=notrunc 2>/dev/null"
+            "truncate -s $alignedBytes $partQ 2>/dev/null || true"
         } else {
-            "rm -f $partQ; cp -f $srcQ $partQ 2>/dev/null"
+            "rm -f $partQ"
+        }
+        val copyExecCmd = if (wasResumed) {
+            "dd if=$srcQ of=$partQ bs=$RESUME_BLOCK_BYTES skip=$resumeBlocks seek=$resumeBlocks conv=notrunc 2>/dev/null"
+        } else {
+            "cp -f $srcQ $partQ 2>/dev/null"
         }
 
         val script = """
             mkdir -p $parentQ || exit 2
+            $prepCmd
             CP_PID=""
-            trap 'if [ -n "${'$'}CP_PID" ]; then kill -TERM "${'$'}CP_PID" 2>/dev/null; fi; exit 130' TERM INT
-            ($copyCmd) &
+            trap 'if [ -n "${'$'}CP_PID" ]; then pkill -TERM -P "${'$'}CP_PID" 2>/dev/null || true; kill -TERM "${'$'}CP_PID" 2>/dev/null || true; fi; exit 130' TERM INT
+            $copyExecCmd &
             CP_PID=${'$'}!
             while kill -0 "${'$'}CP_PID" 2>/dev/null; do
                 SZ=${'$'}(stat -c %s $partQ 2>/dev/null || echo 0)
@@ -1414,13 +1422,20 @@ class ExternalDriveTurboEngine(
         ) ?: return FileCopyOutcome.FAILED
 
         val srcDigest = if (verifySha256) MessageDigest.getInstance("SHA-256") else null
+        var abortedOutcome: FileCopyOutcome? = null
         val ok = runCatching {
             openSourceStream(item).use { input ->
                 resolver.openOutputStream(createdUri, "w")?.use { out ->
                     var copied = 0L
                     while (true) {
-                        if (cancelRequested.get()) return FileCopyOutcome.CANCELLED
-                        if (pauseRequested.get()) return FileCopyOutcome.PAUSED
+                        if (cancelRequested.get()) {
+                            abortedOutcome = FileCopyOutcome.CANCELLED
+                            break
+                        }
+                        if (pauseRequested.get()) {
+                            abortedOutcome = FileCopyOutcome.PAUSED
+                            break
+                        }
                         val read = input.read(buffer)
                         if (read <= 0) break
                         out.write(buffer, 0, read)
@@ -1431,8 +1446,13 @@ class ExternalDriveTurboEngine(
                     out.flush()
                 } ?: throw IOException("Unable to open SAF output stream")
             }
-            true
+            abortedOutcome == null
         }.getOrDefault(false)
+
+        if (abortedOutcome != null) {
+            runCatching { DocumentsContract.deleteDocument(resolver, createdUri) }
+            return abortedOutcome!!
+        }
 
         if (!ok) {
             runCatching { DocumentsContract.deleteDocument(resolver, createdUri) }

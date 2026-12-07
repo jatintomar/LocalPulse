@@ -1001,13 +1001,13 @@ fun PhoneSwitchWizardDialog(
                                     onPause = onPauseActive,
                                     onResume = onResumeActive,
                                     onCancel = onCancelActive,
-                                    onDismiss = {}
+                                    onDismiss = onDismiss
                                 )
                             } else if (activeDownload != null) {
                                 ActiveTransferCard(
                                     session = activeDownload,
                                     onCancel = onCancelActive,
-                                    onDismiss = {}
+                                    onDismiss = onDismiss
                                 )
                             } else if (rootActive || rootTurboState.bytesTransferred > 0L) {
                                 Surface(

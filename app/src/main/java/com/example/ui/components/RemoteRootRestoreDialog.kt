@@ -210,7 +210,7 @@ fun RemoteRootRestoreDialog(
                     }
                 }
 
-                // Peer selector chips or quick IP input if needed
+                // Peer selector chips and manual IP input (both available so USB NCM or alternate IPs can always be entered)
                 if (distinctPeers.isNotEmpty()) {
                     Row(
                         modifier = Modifier
@@ -234,33 +234,32 @@ fun RemoteRootRestoreDialog(
                             )
                         }
                     }
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = manualIpDraft,
+                        onValueChange = { manualIpDraft = it },
+                        label = { Text("2nd Phone IP (Wi-Fi or USB 192.168.77.x)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("remote_restore_manual_ip_input")
+                    )
+                    Button(
+                        onClick = {
+                            peerIp = manualIpDraft.trim()
+                            currentPath = "__AUTO__"
+                            refreshNonce++
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("remote_restore_connect_ip_button")
                     ) {
-                        OutlinedTextField(
-                            value = manualIpDraft,
-                            onValueChange = { manualIpDraft = it },
-                            label = { Text("2nd Phone IP (Wi-Fi or USB 192.168.77.x)") },
-                            singleLine = true,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("remote_restore_manual_ip_input")
-                        )
-                        Button(
-                            onClick = {
-                                peerIp = manualIpDraft.trim()
-                                currentPath = "__AUTO__"
-                                refreshNonce++
-                            },
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("remote_restore_connect_ip_button")
-                        ) {
-                            Text("Connect")
-                        }
+                        Text("Connect")
                     }
                 }
 
