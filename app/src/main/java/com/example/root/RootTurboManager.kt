@@ -2312,7 +2312,8 @@ class RootTurboManager(private val context: Context) {
      */
     suspend fun repairInternalStoragePermissions(
         relativePaths: Collection<String> = emptyList(),
-        baseRoot: String = "/data/media/0"
+        baseRoot: String = "/data/media/0",
+        repairInternalAppSandboxes: Boolean = relativePaths.isEmpty()
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val cleanRoot = baseRoot.trimEnd('/').ifBlank { "/data/media/0" }
         val rootQ = shellQuote(cleanRoot)
@@ -2322,11 +2323,28 @@ class RootTurboManager(private val context: Context) {
         val androidMediaPkgs = LinkedHashSet<String>()
         val topEntries = LinkedHashSet<String>()
         val scanAll = relativePaths.isEmpty()
+        var scanAllAndroidData = scanAll
+        var scanAllAndroidObb = scanAll
+        var scanAllAndroidMedia = scanAll
 
         for (raw in relativePaths) {
-            val clean = raw.trim().trimStart('/').removePrefix("data/media/0/").removePrefix("storage/emulated/0/")
+            val clean = raw.trim().trimStart('/').removePrefix("data/media/0/").removePrefix("storage/emulated/0/").trimEnd('/')
             if (clean.isBlank() || clean.contains("..")) continue
             when {
+                clean == "Android" -> {
+                    scanAllAndroidData = true
+                    scanAllAndroidObb = true
+                    scanAllAndroidMedia = true
+                }
+                clean == "Android/data" -> {
+                    scanAllAndroidData = true
+                }
+                clean == "Android/obb" -> {
+                    scanAllAndroidObb = true
+                }
+                clean == "Android/media" -> {
+                    scanAllAndroidMedia = true
+                }
                 clean.startsWith("Android/data/", ignoreCase = false) -> {
                     val pkg = clean.removePrefix("Android/data/").substringBefore('/').trim()
                     if (pkg.isNotBlank()) androidDataPkgs.add(pkg)
@@ -2339,9 +2357,6 @@ class RootTurboManager(private val context: Context) {
                     val pkg = clean.removePrefix("Android/media/").substringBefore('/').trim()
                     if (pkg.isNotBlank()) androidMediaPkgs.add(pkg)
                 }
-                clean == "Android" || clean == "Android/data" || clean == "Android/obb" || clean == "Android/media" -> {
-                    // Handled via dedicated Android parent/subfolder helpers without clobbering Android/data UIDs
-                }
                 else -> {
                     val top = clean.substringBefore('/').trim()
                     if (top.isNotBlank() && top != "." && top != "Android") {
@@ -2351,39 +2366,63 @@ class RootTurboManager(private val context: Context) {
             }
         }
 
+        val includeSandboxRepair = repairInternalAppSandboxes &&
+            (cleanRoot == "/data/media/0" || cleanRoot == "/storage/emulated/0")
+
         val script = buildString {
             appendLine("""
                 ROOT_DIR=$rootQ
                 [ -d "${'$'}ROOT_DIR" ] || { echo "ERR:Storage root missing"; exit 1; }
                 FIXED_COUNT=0
+                DATA_FIXED=0
+                OBB_FIXED=0
+                MEDIA_FIXED=0
+                USER_FIXED=0
+                SANDBOX_FIXED=0
+
+                ADGID=${'$'}(stat -c '%g' "${'$'}ROOT_DIR/Android/data" 2>/dev/null || echo '')
+                if [ -z "${'$'}ADGID" ] || [ "${'$'}ADGID" = "0" ]; then ADGID=1078; fi
+                AOGID=${'$'}(stat -c '%g' "${'$'}ROOT_DIR/Android/obb" 2>/dev/null || echo '')
+                if [ -z "${'$'}AOGID" ] || [ "${'$'}AOGID" = "0" ]; then AOGID=1079; fi
+                AMGID=${'$'}(stat -c '%g' "${'$'}ROOT_DIR/Android/media" 2>/dev/null || echo '')
+                if [ -z "${'$'}AMGID" ] || [ "${'$'}AMGID" = "0" ]; then AMGID=1023; fi
+
                 resolve_pkg_uid() {
                     P="${'$'}1"
-                    U=${'$'}(stat -L -c '%u' "/data/user/0/${'$'}P" 2>/dev/null || stat -L -c '%u' "/data/data/${'$'}P" 2>/dev/null || echo '')
+                    U=${'$'}(dumpsys package "${'$'}P" 2>/dev/null | grep -m1 -E 'userId=|appId=' | sed -E 's/.*(userId|appId)=([0-9]+).*/\2/' || echo '')
                     if [ -z "${'$'}U" ] || [ "${'$'}U" = "0" ]; then
-                        U=${'$'}(dumpsys package "${'$'}P" 2>/dev/null | grep -m1 -E 'userId=|appId=' | sed -E 's/.*(userId|appId)=([0-9]+).*/\2/' || echo '')
+                        U=${'$'}(stat -L -c '%u' "/data/user/0/${'$'}P" 2>/dev/null || stat -L -c '%u' "/data/data/${'$'}P" 2>/dev/null || echo '')
                     fi
                     if [ -n "${'$'}U" ] && [ "${'$'}U" -gt 0 ] 2>/dev/null; then
                         echo "${'$'}U"
                     fi
                 }
+                grant_pkg_storage_ops() {
+                    P="${'$'}1"; U="${'$'}2"
+                    [ -n "${'$'}U" ] && [ "${'$'}U" -ge 10000 ] 2>/dev/null || return 0
+                    for OP in READ_EXTERNAL_STORAGE WRITE_EXTERNAL_STORAGE LEGACY_STORAGE READ_MEDIA_IMAGES READ_MEDIA_VIDEO READ_MEDIA_AUDIO; do
+                        appops set --uid "${'$'}U" "${'$'}OP" allow >/dev/null 2>&1 || true
+                        appops set --user 0 "${'$'}P" "${'$'}OP" allow >/dev/null 2>&1 || true
+                    done
+                }
                 fix_android_parents() {
                     if [ -d "${'$'}ROOT_DIR/Android" ]; then
-                        chown 1023:1023 "${'$'}ROOT_DIR/Android" >/dev/null 2>&1 || chown media_rw:media_rw "${'$'}ROOT_DIR/Android" >/dev/null 2>&1 || true
+                        chown -h 1023:1023 "${'$'}ROOT_DIR/Android" >/dev/null 2>&1 || chown -h media_rw:media_rw "${'$'}ROOT_DIR/Android" >/dev/null 2>&1 || true
                         chmod 2771 "${'$'}ROOT_DIR/Android" >/dev/null 2>&1 || chmod 0771 "${'$'}ROOT_DIR/Android" >/dev/null 2>&1 || true
                         restorecon "${'$'}ROOT_DIR/Android" >/dev/null 2>&1 || true
                     fi
                     if [ -d "${'$'}ROOT_DIR/Android/media" ]; then
-                        chown 1023:1023 "${'$'}ROOT_DIR/Android/media" >/dev/null 2>&1 || chown media_rw:media_rw "${'$'}ROOT_DIR/Android/media" >/dev/null 2>&1 || true
+                        chown -h "1023:${'$'}AMGID" "${'$'}ROOT_DIR/Android/media" >/dev/null 2>&1 || chown -h 1023:1023 "${'$'}ROOT_DIR/Android/media" >/dev/null 2>&1 || true
                         chmod 2771 "${'$'}ROOT_DIR/Android/media" >/dev/null 2>&1 || chmod 0771 "${'$'}ROOT_DIR/Android/media" >/dev/null 2>&1 || true
                         restorecon "${'$'}ROOT_DIR/Android/media" >/dev/null 2>&1 || true
                     fi
                     if [ -d "${'$'}ROOT_DIR/Android/data" ]; then
-                        chown 1023:ext_data_rw "${'$'}ROOT_DIR/Android/data" >/dev/null 2>&1 || chown 1023:1078 "${'$'}ROOT_DIR/Android/data" >/dev/null 2>&1 || chown 1023:1023 "${'$'}ROOT_DIR/Android/data" >/dev/null 2>&1 || true
+                        chown -h "1023:${'$'}ADGID" "${'$'}ROOT_DIR/Android/data" >/dev/null 2>&1 || chown -h 1023:ext_data_rw "${'$'}ROOT_DIR/Android/data" >/dev/null 2>&1 || chown -h 1023:1078 "${'$'}ROOT_DIR/Android/data" >/dev/null 2>&1 || true
                         chmod 2771 "${'$'}ROOT_DIR/Android/data" >/dev/null 2>&1 || chmod 0771 "${'$'}ROOT_DIR/Android/data" >/dev/null 2>&1 || true
                         restorecon "${'$'}ROOT_DIR/Android/data" >/dev/null 2>&1 || true
                     fi
                     if [ -d "${'$'}ROOT_DIR/Android/obb" ]; then
-                        chown 1023:ext_obb_rw "${'$'}ROOT_DIR/Android/obb" >/dev/null 2>&1 || chown 1023:1079 "${'$'}ROOT_DIR/Android/obb" >/dev/null 2>&1 || chown 1023:1023 "${'$'}ROOT_DIR/Android/obb" >/dev/null 2>&1 || true
+                        chown -h "1023:${'$'}AOGID" "${'$'}ROOT_DIR/Android/obb" >/dev/null 2>&1 || chown -h 1023:ext_obb_rw "${'$'}ROOT_DIR/Android/obb" >/dev/null 2>&1 || chown -h 1023:1079 "${'$'}ROOT_DIR/Android/obb" >/dev/null 2>&1 || true
                         chmod 2771 "${'$'}ROOT_DIR/Android/obb" >/dev/null 2>&1 || chmod 0771 "${'$'}ROOT_DIR/Android/obb" >/dev/null 2>&1 || true
                         restorecon "${'$'}ROOT_DIR/Android/obb" >/dev/null 2>&1 || true
                     fi
@@ -2391,14 +2430,17 @@ class RootTurboManager(private val context: Context) {
                 fix_media_tree() {
                     T="${'$'}1"
                     [ -e "${'$'}T" ] || return 0
-                    chown -R 1023:1023 "${'$'}T" >/dev/null 2>&1 || chown -R media_rw:media_rw "${'$'}T" >/dev/null 2>&1 || true
+                    chown -hR 1023:1023 "${'$'}T" >/dev/null 2>&1 || chown -hR media_rw:media_rw "${'$'}T" >/dev/null 2>&1 || true
                     if [ -d "${'$'}T" ]; then
                         find "${'$'}T" -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 "${'$'}T" >/dev/null 2>&1 || true
                         find "${'$'}T" -type f -exec chmod 0660 {} + 2>/dev/null || true
                     else
                         chmod 0660 "${'$'}T" >/dev/null 2>&1 || true
                     fi
-                    restorecon -RF "${'$'}T" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 "${'$'}T" >/dev/null 2>&1 || true
+                    restorecon -RF "${'$'}T" >/dev/null 2>&1 || chcon -hR u:object_r:media_rw_data_file:s0 "${'$'}T" >/dev/null 2>&1 || true
+                    BN=${'$'}(basename "${'$'}T")
+                    echo "SCAN_PATH:/storage/emulated/0/${'$'}BN"
+                    USER_FIXED=${'$'}((USER_FIXED + 1))
                     FIXED_COUNT=${'$'}((FIXED_COUNT + 1))
                 }
                 fix_android_media_pkg() {
@@ -2406,13 +2448,19 @@ class RootTurboManager(private val context: Context) {
                     [ -d "${'$'}D" ] || return 0
                     U=${'$'}(resolve_pkg_uid "${'$'}P")
                     if [ -n "${'$'}U" ]; then
-                        chown -R "${'$'}U:1023" "${'$'}D" >/dev/null 2>&1 || chown -R "${'$'}U:media_rw" "${'$'}D" >/dev/null 2>&1 || chown -R 1023:1023 "${'$'}D" >/dev/null 2>&1 || true
+                        chown -hR "${'$'}U:${'$'}AMGID" "${'$'}D" >/dev/null 2>&1 || chown -hR "${'$'}U:1023" "${'$'}D" >/dev/null 2>&1 || chown -hR "${'$'}U:media_rw" "${'$'}D" >/dev/null 2>&1 || true
+                        grant_pkg_storage_ops "${'$'}P" "${'$'}U"
                     else
-                        chown -R 1023:1023 "${'$'}D" >/dev/null 2>&1 || chown -R media_rw:media_rw "${'$'}D" >/dev/null 2>&1 || true
+                        chown -hR "1023:${'$'}AMGID" "${'$'}D" >/dev/null 2>&1 || chown -hR 1023:1023 "${'$'}D" >/dev/null 2>&1 || true
                     fi
                     find "${'$'}D" -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 "${'$'}D" >/dev/null 2>&1 || true
                     find "${'$'}D" -type f -exec chmod 0660 {} + 2>/dev/null || true
-                    restorecon -RF "${'$'}D" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 "${'$'}D" >/dev/null 2>&1 || true
+                    restorecon -RF "${'$'}D" >/dev/null 2>&1 || chcon -hR u:object_r:media_rw_data_file:s0 "${'$'}D" >/dev/null 2>&1 || true
+                    if [ -d "/storage/emulated/0/Android/media/${'$'}P" ]; then
+                        restorecon -RF "/storage/emulated/0/Android/media/${'$'}P" >/dev/null 2>&1 || true
+                    fi
+                    echo "SCAN_PATH:/storage/emulated/0/Android/media/${'$'}P"
+                    MEDIA_FIXED=${'$'}((MEDIA_FIXED + 1))
                     FIXED_COUNT=${'$'}((FIXED_COUNT + 1))
                 }
                 fix_android_data_pkg() {
@@ -2420,13 +2468,18 @@ class RootTurboManager(private val context: Context) {
                     [ -d "${'$'}D" ] || return 0
                     U=${'$'}(resolve_pkg_uid "${'$'}P")
                     if [ -n "${'$'}U" ]; then
-                        chown -R "${'$'}U:ext_data_rw" "${'$'}D" >/dev/null 2>&1 || chown -R "${'$'}U:1078" "${'$'}D" >/dev/null 2>&1 || chown -R "${'$'}U:1023" "${'$'}D" >/dev/null 2>&1 || true
+                        chown -hR "${'$'}U:${'$'}ADGID" "${'$'}D" >/dev/null 2>&1 || chown -hR "${'$'}U:ext_data_rw" "${'$'}D" >/dev/null 2>&1 || chown -hR "${'$'}U:1078" "${'$'}D" >/dev/null 2>&1 || chown -hR "${'$'}U:1023" "${'$'}D" >/dev/null 2>&1 || true
+                        grant_pkg_storage_ops "${'$'}P" "${'$'}U"
                     else
-                        chown -R 1023:1023 "${'$'}D" >/dev/null 2>&1 || true
+                        chown -hR "1023:${'$'}ADGID" "${'$'}D" >/dev/null 2>&1 || chown -hR 1023:1023 "${'$'}D" >/dev/null 2>&1 || true
                     fi
                     find "${'$'}D" -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 "${'$'}D" >/dev/null 2>&1 || true
                     find "${'$'}D" -type f -exec chmod 0660 {} + 2>/dev/null || true
-                    restorecon -RF "${'$'}D" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 "${'$'}D" >/dev/null 2>&1 || true
+                    restorecon -RF "${'$'}D" >/dev/null 2>&1 || chcon -hR u:object_r:media_rw_data_file:s0 "${'$'}D" >/dev/null 2>&1 || true
+                    if [ -d "/storage/emulated/0/Android/data/${'$'}P" ]; then
+                        restorecon -RF "/storage/emulated/0/Android/data/${'$'}P" >/dev/null 2>&1 || true
+                    fi
+                    DATA_FIXED=${'$'}((DATA_FIXED + 1))
                     FIXED_COUNT=${'$'}((FIXED_COUNT + 1))
                 }
                 fix_android_obb_pkg() {
@@ -2434,38 +2487,76 @@ class RootTurboManager(private val context: Context) {
                     [ -d "${'$'}D" ] || return 0
                     U=${'$'}(resolve_pkg_uid "${'$'}P")
                     if [ -n "${'$'}U" ]; then
-                        chown -R "${'$'}U:ext_obb_rw" "${'$'}D" >/dev/null 2>&1 || chown -R "${'$'}U:1079" "${'$'}D" >/dev/null 2>&1 || chown -R 1023:obb "${'$'}D" >/dev/null 2>&1 || chown -R 1023:1023 "${'$'}D" >/dev/null 2>&1 || true
+                        chown -hR "${'$'}U:${'$'}AOGID" "${'$'}D" >/dev/null 2>&1 || chown -hR "${'$'}U:ext_obb_rw" "${'$'}D" >/dev/null 2>&1 || chown -hR "${'$'}U:1079" "${'$'}D" >/dev/null 2>&1 || chown -hR 1023:obb "${'$'}D" >/dev/null 2>&1 || true
+                        grant_pkg_storage_ops "${'$'}P" "${'$'}U"
                     else
-                        chown -R 1023:ext_obb_rw "${'$'}D" >/dev/null 2>&1 || chown -R 1023:obb "${'$'}D" >/dev/null 2>&1 || chown -R 1023:1023 "${'$'}D" >/dev/null 2>&1 || true
+                        chown -hR "1023:${'$'}AOGID" "${'$'}D" >/dev/null 2>&1 || chown -hR 1023:ext_obb_rw "${'$'}D" >/dev/null 2>&1 || chown -hR 1023:1023 "${'$'}D" >/dev/null 2>&1 || true
                     fi
                     find "${'$'}D" -type d -exec chmod 2770 {} + 2>/dev/null || chmod -R 0770 "${'$'}D" >/dev/null 2>&1 || true
                     find "${'$'}D" -type f -exec chmod 0660 {} + 2>/dev/null || true
-                    restorecon -RF "${'$'}D" >/dev/null 2>&1 || chcon -R u:object_r:media_rw_data_file:s0 "${'$'}D" >/dev/null 2>&1 || true
+                    restorecon -RF "${'$'}D" >/dev/null 2>&1 || chcon -hR u:object_r:media_rw_data_file:s0 "${'$'}D" >/dev/null 2>&1 || true
+                    if [ -d "/storage/emulated/0/Android/obb/${'$'}P" ]; then
+                        restorecon -RF "/storage/emulated/0/Android/obb/${'$'}P" >/dev/null 2>&1 || true
+                    fi
+                    OBB_FIXED=${'$'}((OBB_FIXED + 1))
                     FIXED_COUNT=${'$'}((FIXED_COUNT + 1))
+                }
+                fix_internal_app_sandbox() {
+                    P="${'$'}1"
+                    [ "${'$'}P" = "com.localpulse.app" ] || [ "${'$'}P" = "com.example" ] || [ "${'$'}P" = "com.termux" ] && return 0
+                    U=${'$'}(resolve_pkg_uid "${'$'}P")
+                    [ -n "${'$'}U" ] && [ "${'$'}U" -ge 10000 ] 2>/dev/null || return 0
+                    CACHE_GID=${'$'}((U + 10000))
+                    TOUCHED_SANDBOX=0
+                    for SB in "/data/user/0/${'$'}P" "/data/user_de/0/${'$'}P"; do
+                        [ -d "${'$'}SB" ] || continue
+                        chown -hR "${'$'}U:${'$'}U" "${'$'}SB" >/dev/null 2>&1 || true
+                        for CDIR in "${'$'}SB/cache" "${'$'}SB/code_cache"; do
+                            if [ -d "${'$'}CDIR" ]; then
+                                chown -hR "${'$'}U:${'$'}CACHE_GID" "${'$'}CDIR" >/dev/null 2>&1 || chown -hR "${'$'}U:${'$'}U" "${'$'}CDIR" >/dev/null 2>&1 || true
+                            fi
+                        done
+                        chmod 0700 "${'$'}SB" >/dev/null 2>&1 || true
+                        for SUB in files shared_prefs databases cache code_cache app_webview no_backup; do
+                            [ -d "${'$'}SB/${'$'}SUB" ] && chmod 0771 "${'$'}SB/${'$'}SUB" >/dev/null 2>&1 || true
+                        done
+                        restorecon -RF "${'$'}SB" >/dev/null 2>&1 || true
+                        TOUCHED_SANDBOX=1
+                    done
+                    if [ -d "/data/data/${'$'}P" ]; then
+                        restorecon -RF "/data/data/${'$'}P" >/dev/null 2>&1 || true
+                    fi
+                    if [ "${'$'}TOUCHED_SANDBOX" -eq 1 ]; then
+                        SANDBOX_FIXED=${'$'}((SANDBOX_FIXED + 1))
+                        FIXED_COUNT=${'$'}((FIXED_COUNT + 1))
+                    fi
                 }
             """.trimIndent())
 
-            if (scanAll) {
+            // 1) Always repair Android parents & Android/{data,obb,media} FIRST so large media trees never starve app folders
+            if (scanAll || scanAllAndroidData || scanAllAndroidObb || scanAllAndroidMedia ||
+                androidMediaPkgs.isNotEmpty() || androidDataPkgs.isNotEmpty() || androidObbPkgs.isNotEmpty()
+            ) {
+                appendLine("fix_android_parents")
+            }
+
+            if (scanAllAndroidData) {
                 appendLine("""
-                    fix_android_parents
-                    for entry in "${'$'}ROOT_DIR"/*; do
-                        [ -e "${'$'}entry" ] || continue
-                        NAME=${'$'}(basename "${'$'}entry")
-                        if [ "${'$'}NAME" = "Android" ]; then continue; fi
-                        fix_media_tree "${'$'}entry"
-                    done
-                    if [ -d "${'$'}ROOT_DIR/Android/media" ]; then
-                        for d in "${'$'}ROOT_DIR/Android/media"/*; do
-                            [ -d "${'$'}d" ] || continue
-                            fix_android_media_pkg "${'$'}(basename "${'$'}d")"
-                        done
-                    fi
                     if [ -d "${'$'}ROOT_DIR/Android/data" ]; then
                         for d in "${'$'}ROOT_DIR/Android/data"/*; do
                             [ -d "${'$'}d" ] || continue
                             fix_android_data_pkg "${'$'}(basename "${'$'}d")"
                         done
                     fi
+                """.trimIndent())
+            } else {
+                for (pkg in androidDataPkgs) {
+                    appendLine("fix_android_data_pkg ${shellQuote(pkg)}")
+                }
+            }
+
+            if (scanAllAndroidObb) {
+                appendLine("""
                     if [ -d "${'$'}ROOT_DIR/Android/obb" ]; then
                         for d in "${'$'}ROOT_DIR/Android/obb"/*; do
                             [ -d "${'$'}d" ] || continue
@@ -2474,53 +2565,106 @@ class RootTurboManager(private val context: Context) {
                     fi
                 """.trimIndent())
             } else {
-                if (androidMediaPkgs.isNotEmpty() || androidDataPkgs.isNotEmpty() || androidObbPkgs.isNotEmpty()) {
-                    appendLine("fix_android_parents")
-                }
-                for (pkg in androidMediaPkgs) {
-                    appendLine("fix_android_media_pkg ${shellQuote(pkg)}")
-                }
-                for (pkg in androidDataPkgs) {
-                    appendLine("fix_android_data_pkg ${shellQuote(pkg)}")
-                }
                 for (pkg in androidObbPkgs) {
                     appendLine("fix_android_obb_pkg ${shellQuote(pkg)}")
                 }
+            }
+
+            if (scanAllAndroidMedia) {
+                appendLine("""
+                    if [ -d "${'$'}ROOT_DIR/Android/media" ]; then
+                        for d in "${'$'}ROOT_DIR/Android/media"/*; do
+                            [ -d "${'$'}d" ] || continue
+                            fix_android_media_pkg "${'$'}(basename "${'$'}d")"
+                        done
+                    fi
+                """.trimIndent())
+            } else {
+                for (pkg in androidMediaPkgs) {
+                    appendLine("fix_android_media_pkg ${shellQuote(pkg)}")
+                }
+            }
+
+            // 2) Repair internal /data/user/0/<pkg> & /data/user_de/0/<pkg> sandboxes for all installed third-party apps when running full repair
+            if (includeSandboxRepair) {
+                appendLine("""
+                    for P in ${'$'}(pm list packages -3 2>/dev/null | sed 's/^package://'); do
+                        [ -n "${'$'}P" ] || continue
+                        fix_internal_app_sandbox "${'$'}P"
+                    done
+                """.trimIndent())
+            }
+
+            // 3) Repair top-level internal storage user folders (DCIM, Pictures, SwiftBackup, WhatsApp, LocalPulse, etc.)
+            if (scanAll) {
+                appendLine("""
+                    for entry in "${'$'}ROOT_DIR"/*; do
+                        [ -e "${'$'}entry" ] || continue
+                        NAME=${'$'}(basename "${'$'}entry")
+                        if [ "${'$'}NAME" = "Android" ]; then continue; fi
+                        fix_media_tree "${'$'}entry"
+                    done
+                """.trimIndent())
+            } else {
                 for (top in topEntries) {
                     appendLine("fix_media_tree ${shellQuote("$cleanRoot/$top")}")
                 }
             }
 
             appendLine("sync")
-            appendLine("echo \"REPAIR_OK:${'$'}FIXED_COUNT\"")
+            appendLine("echo \"REPAIR_OK:${'$'}FIXED_COUNT|DATA:${'$'}DATA_FIXED|OBB:${'$'}OBB_FIXED|MEDIA:${'$'}MEDIA_FIXED|SANDBOX:${'$'}SANDBOX_FIXED|USER:${'$'}USER_FIXED\"")
         }
 
-        val res = runRootCommand(script, timeoutSeconds = 240)
-        // Trigger app-process MediaScanner on repaired folders so Gallery, Files, WhatsApp & Swift Backup detect them immediately
-        val mediaScanPaths = if (scanAll) {
-            listOf(
-                "/storage/emulated/0/DCIM",
-                "/storage/emulated/0/Pictures",
-                "/storage/emulated/0/Movies",
-                "/storage/emulated/0/Download",
-                "/storage/emulated/0/Documents",
-                "/storage/emulated/0/Music",
-                "/storage/emulated/0/WhatsApp",
-                "/storage/emulated/0/SwiftBackup",
-                "/storage/emulated/0/Android/media/com.whatsapp",
-                "/storage/emulated/0/Android/media/com.whatsapp.w4b"
-            )
-        } else {
-            topEntries.map { toEmulatedStoragePath("$cleanRoot/$it") } +
-                androidMediaPkgs.map { toEmulatedStoragePath("$cleanRoot/Android/media/$it") }
+        val res = runRootCommand(script, timeoutSeconds = 420)
+        // Dynamically scan all repaired top-level folders and all Android/media/<pkg> folders with MediaStore
+        val dynamicScanPaths = LinkedHashSet<String>()
+        res.stdout.lineSequence()
+            .filter { it.startsWith("SCAN_PATH:") }
+            .forEach { line ->
+                val p = line.removePrefix("SCAN_PATH:").trim()
+                if (p.isNotEmpty()) dynamicScanPaths.add(p)
+            }
+        if (dynamicScanPaths.isEmpty()) {
+            if (scanAll) {
+                dynamicScanPaths.addAll(
+                    listOf(
+                        "/storage/emulated/0/DCIM",
+                        "/storage/emulated/0/Pictures",
+                        "/storage/emulated/0/Movies",
+                        "/storage/emulated/0/Download",
+                        "/storage/emulated/0/Documents",
+                        "/storage/emulated/0/Music",
+                        "/storage/emulated/0/WhatsApp",
+                        "/storage/emulated/0/SwiftBackup",
+                        "/storage/emulated/0/LocalPulse"
+                    )
+                )
+            } else {
+                topEntries.forEach { dynamicScanPaths.add(toEmulatedStoragePath("$cleanRoot/$it")) }
+                androidMediaPkgs.forEach { dynamicScanPaths.add(toEmulatedStoragePath("$cleanRoot/Android/media/$it")) }
+            }
         }
-        if (mediaScanPaths.isNotEmpty()) {
-            scanRestoredPathsWithMediaStore(mediaScanPaths)
+        if (dynamicScanPaths.isNotEmpty()) {
+            scanRestoredPathsWithMediaStore(dynamicScanPaths.toList())
         }
+
         val okLine = res.stdout.lines().lastOrNull { it.startsWith("REPAIR_OK:") }
         if (okLine != null) {
-            val count = okLine.removePrefix("REPAIR_OK:").trim().toIntOrNull() ?: 0
-            true to "Fixed FUSE permissions (2770/0660), UID ownership & SELinux on $count folder(s) — restart WhatsApp/Swift Backup if open."
+            val payload = okLine.removePrefix("REPAIR_OK:")
+            val totalCount = payload.substringBefore('|').trim().toIntOrNull() ?: 0
+            val dataCnt = payload.substringAfter("|DATA:", "0").substringBefore('|').toIntOrNull() ?: 0
+            val obbCnt = payload.substringAfter("|OBB:", "0").substringBefore('|').toIntOrNull() ?: 0
+            val mediaCnt = payload.substringAfter("|MEDIA:", "0").substringBefore('|').toIntOrNull() ?: 0
+            val sandboxCnt = payload.substringAfter("|SANDBOX:", "0").substringBefore('|').toIntOrNull() ?: 0
+            val userCnt = payload.substringAfter("|USER:", "0").substringBefore('|').toIntOrNull() ?: 0
+            val details = buildList {
+                if (dataCnt > 0) add("$dataCnt Android/data")
+                if (obbCnt > 0) add("$obbCnt Android/obb")
+                if (mediaCnt > 0) add("$mediaCnt Android/media")
+                if (sandboxCnt > 0) add("$sandboxCnt app sandboxes")
+                if (userCnt > 0) add("$userCnt storage folders")
+            }.joinToString(", ").ifBlank { "$totalCount folder(s)" }
+            true to "Repaired permissions, UIDs & SELinux on $details."
         } else {
             val err = res.stdout.lines().lastOrNull { it.startsWith("ERR:") }?.removePrefix("ERR:")
                 ?: res.stderr.take(160).ifBlank { "Storage permission repair failed" }

@@ -2212,24 +2212,12 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         if (_isRepairingStoragePermissions.value) return
         viewModelScope.launch {
             _isRepairingStoragePermissions.value = true
-            emitMessage("Repairing storage FUSE permissions (2770/0660), app UIDs & SELinux...")
+            emitMessage("Repairing Android/data, Android/obb, Android/media, app sandboxes & storage FUSE permissions...")
             val (ok, msg) = rootTurboManager.repairInternalStoragePermissions(
                 relativePaths = emptyList(),
-                baseRoot = "/data/media/0"
+                baseRoot = "/data/media/0",
+                repairInternalAppSandboxes = true
             )
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                rootTurboManager.scanRestoredPathsWithMediaStore(
-                    listOf(
-                        "/storage/emulated/0/SwiftBackup",
-                        "/storage/emulated/0/Android/media/com.whatsapp",
-                        "/storage/emulated/0/Android/media/com.whatsapp.w4b",
-                        "/storage/emulated/0/WhatsApp",
-                        "/storage/emulated/0/WhatsApp Business",
-                        "/storage/emulated/0/LocalPulse",
-                        "/storage/emulated/0/Download/LocalPulse"
-                    )
-                )
-            }
             _isRepairingStoragePermissions.value = false
             emitMessage(if (ok) msg else "Permission repair error: $msg")
         }
